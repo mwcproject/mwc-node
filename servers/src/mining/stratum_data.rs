@@ -148,7 +148,6 @@ impl WorkersMap {
 		}
 	}
 
-	#[allow(dead_code)]
 	fn size(&self) -> usize {
 		self.workers.read().len()
 	}
@@ -369,7 +368,6 @@ impl WorkersList {
 		}
 	}
 
-	#[allow(dead_code)]
 	pub fn count(&self) -> usize {
 		self.workers_map.size()
 	}
