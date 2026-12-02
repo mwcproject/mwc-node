@@ -358,6 +358,13 @@ impl OutputPrintable {
 		let p_vec = util::from_hex(&proof_str).map_err(|e| {
 			ser::Error::HexError(format!("Unable to parse range_proof {}, {}", proof_str, e))
 		})?;
+		if p_vec.len() < util::secp::constants::MAX_PROOF_SIZE {
+			return Err(ser::Error::HexError(format!(
+				"output range_proof is {} bytes, expected {}",
+				p_vec.len(),
+				util::secp::constants::MAX_PROOF_SIZE
+			)));
+		}
 		let mut p_bytes = [0; util::secp::constants::MAX_PROOF_SIZE];
 		p_bytes.clone_from_slice(&p_vec[..util::secp::constants::MAX_PROOF_SIZE]);
 		Ok(pedersen::RangeProof {
@@ -827,6 +834,32 @@ mod test {
 		let deserialized: OutputPrintable = serde_json::from_str(&hex_output).unwrap();
 		let serialized = serde_json::to_string(&deserialized).unwrap();
 		assert_eq!(serialized, hex_output);
+	}
+
+	fn output_printable_json(proof: &str) -> String {
+		format!(
+			"{{\"output_type\":\"Transaction\",\
+			 \"commit\":\"083eafae5d61a85ab07b12e1a51b3918d8e6de11fc6cde641d54af53608aa77b9f\",\
+			 \"spent\":false,\
+			 \"proof\":{},\
+			 \"proof_hash\":\"ed6ba96009b86173bade6a9227ed60422916593fa32dd6d78b25b7a4eeef4946\",\
+			 \"block_height\":1,\
+			 \"merkle_proof\":null,\
+			 \"mmr_index\":1}}",
+			proof
+		)
+	}
+
+	#[test]
+	fn output_printable_range_proof_length() {
+		let short = output_printable_json("\"00\"");
+		let output: OutputPrintable = serde_json::from_str(&short).unwrap();
+		assert!(output.range_proof().is_err());
+
+		let full = format!("\"{}\"", "00".repeat(util::secp::constants::MAX_PROOF_SIZE));
+		let output: OutputPrintable = serde_json::from_str(&output_printable_json(&full)).unwrap();
+		let proof = output.range_proof().unwrap();
+		assert_eq!(proof.plen, util::secp::constants::MAX_PROOF_SIZE);
 	}
 
 	#[test]
