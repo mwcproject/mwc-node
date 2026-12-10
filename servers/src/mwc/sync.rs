@@ -15,16 +15,19 @@
 
 //! Syncing of the chain with the rest of the network
 
-mod body_sync;
 mod header_pibd_hashes_sync;
 mod header_pibd_sync;
-mod header_sync;
 mod state_sync;
 pub mod sync_manager;
-mod sync_peers;
 mod sync_utils;
 mod syncer;
+// Compile the staged peer workflow alongside the active header and body sync.
+#[allow(dead_code)]
+mod peer_sync;
 
 pub use sync_utils::get_locator_heights;
 
 pub use self::syncer::run_sync;
+
+#[cfg(test)]
+pub(crate) use sync_utils::TestPeerStatus;

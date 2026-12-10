@@ -15,152 +15,95 @@
 // sync_utils contain banch of shared between mutiple sync modules routines
 // Normally we would put that into the base class, but rust doesn't support that.
 
-use crate::mwc::sync::body_sync::BodySync;
+#[cfg(test)]
+use super::sync_utils::TestPeerStatus;
 use crate::mwc::sync::header_pibd_hashes_sync::{
 	HeadersPibdHashResponseStatus, HeadersPibdHashSync,
 };
 use crate::mwc::sync::header_pibd_sync::HeaderPibdSync;
-use crate::mwc::sync::header_sync::HeaderSync;
+use crate::mwc::sync::peer_sync::PeerSync;
 use crate::mwc::sync::state_sync::StateSync;
-use crate::mwc::sync::sync_peers::SyncPeers;
 use crate::mwc::sync::sync_utils::{self, SyncRequestResponses, SyncResponse};
 use mwc_chain::txhashset::BitmapChunk;
-use mwc_chain::types::SYNC_STATUS_TIP_DISTANCE;
-use mwc_chain::{Chain, ChainHeadReset, Error, SyncState, SyncStatus};
+use mwc_chain::{Chain, ChainHeadReset, Error, NodeSyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader, OutputIdentifier, Segment, TxKernel};
-use mwc_crates::log::{debug, info, warn};
+use mwc_crates::log::{debug, info};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::RangeProof;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
-use mwc_p2p::{Capabilities, PeerAddr, PeerInfo, Peers};
+use mwc_p2p::{Capabilities, PeerAddr, Peers};
 use mwc_util::StopState;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 const MIN_SYNC_TARGET_RESPONSES: usize = 2;
 const MIN_HEADER_FALLBACK_PEERS: usize = 2;
-const MAX_PIBD_BLOCK_FAILURES: usize = 3;
 
 /// Sync Manager is reponsible for coordination of all syncing process
 pub struct SyncManager {
 	chain: Arc<Chain>,
-	// Distinct failed suppliers for the retained PIBD import. Cleared on reset/completion.
-	pibd_failed_peers: RecursiveRwLock<HashSet<PeerAddr>>,
 	headers_hashes: RecursiveRwLock<HeadersPibdHashSync>,
 	pibd_headers: HeaderPibdSync,
 	state: StateSync,
-	body: BodySync,
-	tip_headers: HeaderSync,
-
-	// Headers has complications with banning. In case of bad hashes, we will found that much later
-	// when we ban many peers. That is why we need to track that separately and unban it in such case.
-	headers_sync_peers: SyncPeers,
-	// state & body sync
-	state_sync_peers: SyncPeers,
-	sync_state: Arc<SyncState>,
+	peer_sync: PeerSync,
+	sync_state: Arc<NodeSyncStatus>,
 	stop_state: Arc<StopState>,
-
-	state_ready: AtomicBool,
-	best_height: AtomicU64,
 }
 
 impl SyncManager {
-	pub fn new(chain: Arc<Chain>, sync_state: Arc<SyncState>, stop_state: Arc<StopState>) -> Self {
+	pub fn new(
+		chain: Arc<Chain>,
+		sync_state: Arc<NodeSyncStatus>,
+		stop_state: Arc<StopState>,
+	) -> Self {
 		SyncManager {
 			chain: chain.clone(),
-			pibd_failed_peers: RecursiveRwLock::new(HashSet::new()),
 			headers_hashes: RecursiveRwLock::new(HeadersPibdHashSync::new(chain.clone())),
 			pibd_headers: HeaderPibdSync::new(chain.clone()),
 			state: StateSync::new(chain.clone()),
-			body: BodySync::new(chain.clone()),
-			tip_headers: HeaderSync::new(chain.clone()),
-
-			headers_sync_peers: SyncPeers::new(),
-			state_sync_peers: SyncPeers::new(),
-			state_ready: AtomicBool::new(!sync_state.is_syncing()),
+			peer_sync: PeerSync::new(chain.clone()),
 			sync_state,
 			stop_state,
-			best_height: AtomicU64::new(0),
 		}
 	}
 
-	#[cfg(all(test, feature = "test-support"))]
-	pub(crate) fn has_block_request(&self, peer: &PeerAddr, hash: &Hash) -> bool {
-		self.body.has_block_request(peer, hash)
-	}
-
-	#[cfg(all(test, feature = "test-support"))]
-	pub(crate) fn header_download_for_test(
-		&self,
-		peer: &PeerAddr,
-	) -> Option<(u64, mwc_core::pow::Difficulty)> {
-		self.tip_headers.download_for_test(peer)
-	}
-
-	#[cfg(all(test, feature = "test-support"))]
-	pub(crate) fn apply_header_scores_for_test(&self, peers: &Arc<Peers>) {
-		self.headers_sync_peers.apply_peers_status(peers);
-	}
-
-	#[cfg(all(test, feature = "test-support"))]
-	pub(crate) fn elapse_header_no_response_merge_interval_for_test(&self, peer: &PeerAddr) {
-		self.headers_sync_peers
-			.elapse_no_response_merge_interval(peer);
-	}
-
-	/// Called before a new connection becomes eligible for sync. Each downloader
-	/// serializes cancellation with timeout reporting, so old requests cannot
-	/// recreate NoResponse events after we clear the previous connection's history.
+	/// Cancel requests owned by the previous connection before scheduling new ones.
 	pub fn peer_connected(&self, peer: &PeerAddr) {
 		self.headers_hashes.write().clear_peer_requests(peer);
 		self.pibd_headers.clear_peer_requests(peer);
-		self.tip_headers.clear_peer_requests(peer);
+		self.peer_sync.clear_peer_requests(peer);
 		self.state.clear_peer_requests(peer);
-		self.body.clear_peer_requests(peer);
-		self.headers_sync_peers.clear_no_response(peer);
-		self.state_sync_peers.clear_no_response(peer);
+	}
+
+	fn reset_peer_sync(&self) {
+		self.peer_sync.reset();
 	}
 
 	pub fn sync_request(&self, peers: &Arc<Peers>) -> Result<SyncResponse, Error> {
-		self.clear_inactive_pibd_failures();
-		if !self.state_is_ready() {
-			self.body.reset(&self.state_sync_peers);
+		if !self.sync_state.is_state_ready() {
+			self.reset_peer_sync();
 		}
-		self.tip_headers
-			.check_header_requests(peers, &self.headers_sync_peers, Instant::now());
-		self.headers_sync_peers.apply_peers_status(peers);
-		self.state_sync_peers.apply_peers_status(peers);
-		if self.sync_state.is_txhashset_validation() {
+		if self.sync_state.get_status().is_txhashset_validation() {
 			return Ok(SyncResponse::new(
 				SyncRequestResponses::Syncing,
 				Capabilities::PIBD_HIST,
 				"Verifying state snapshot".into(),
 			));
 		}
-		if self.state_ready.load(Ordering::Acquire) {
-			let header_height = self.chain.header_head()?.height;
-			// Keep the selected archive period while validating the first body
-			// after an import. Afterwards follow the current canonical tip.
-			let height = if self.state.imported_state().is_some() {
-				self.best_height.load(Ordering::Relaxed).max(header_height)
-			} else {
-				header_height
-			};
-			return self.request_chain(peers, height);
+		// Archive nodes and nodes with a verified state continue with PeerSync.
+		if self.sync_state.is_state_ready() {
+			return self.peer_sync.request(peers, &self.sync_state);
 		}
 		let context_id = peers.get_context_id();
 		let sync_target_votes: Vec<(u64, u64)> = peers
 			.iter()
 			.outbound()
 			.connected()
-			.filter(|peer| peer.info.has_known_tip())
+			.filter(|peer| peer.get_info().has_known_tip())
 			.with_capabilities(Capabilities::HEADERS_HASH)
 			.into_iter()
 			.map(|peer| {
-				let (height, _) = peer.info.get_height_and_difficulty();
+				let (height, _) = peer.get_info().get_height_and_difficulty();
 				(Chain::height_2_archive_height(context_id, height), height)
 			})
 			.collect();
@@ -211,16 +154,14 @@ impl SyncManager {
 			}
 		};
 
-		self.best_height.store(best_height, Ordering::Relaxed);
 		let r = self.headers_hashes.read().request_pre(best_height)?;
 		let headers_hash_resp = match r {
 			Some(resp) => resp,
-			None => self.headers_hashes.write().request_impl(
-				peers,
-				&self.sync_state,
-				&self.headers_sync_peers,
-				best_height,
-			)?,
+			None => {
+				self.headers_hashes
+					.write()
+					.request_impl(peers, &self.sync_state, best_height)?
+			}
 		};
 
 		debug!("headers_hash_resp: {:?}", headers_hash_resp);
@@ -237,20 +178,13 @@ impl SyncManager {
 			.headers_hashes
 			.read()
 			.snapshot_for_best_height(best_height);
-		let headers = self.pibd_headers.request(
-			peers,
-			&self.sync_state,
-			&self.headers_sync_peers,
-			&snapshot,
-			best_height,
-		)?;
+		let headers = self
+			.pibd_headers
+			.request(peers, &self.sync_state, &snapshot, best_height)?;
 		match headers.response {
 			SyncRequestResponses::HeadersPibdReady | SyncRequestResponses::HeadersReady => {}
 			SyncRequestResponses::WaitingForPeers => {
-				self.headers_hashes
-					.write()
-					.reset_ban_commited_to_hash(peers, &self.headers_sync_peers);
-				self.headers_sync_peers.reset();
+				self.headers_hashes.write().ban_commited_to_root_hash(peers);
 				return Ok(headers);
 			}
 			_ => return Ok(headers),
@@ -258,89 +192,19 @@ impl SyncManager {
 		self.request_chain(peers, best_height)
 	}
 
-	/// The snapshot gate is shared by regular header and body synchronization.
+	/// Hand off to PeerSync once the snapshot is ready for regular synchronization.
 	fn request_chain(&self, peers: &Arc<Peers>, best_height: u64) -> Result<SyncResponse, Error> {
-		self.best_height.store(best_height, Ordering::Relaxed);
 		let state = self.state.request(
 			peers,
 			self.sync_state.clone(),
-			&self.state_sync_peers,
 			self.stop_state.clone(),
 			best_height,
 		)?;
-		self.clear_inactive_pibd_failures();
 		if state.response != SyncRequestResponses::StatePibdReady {
-			self.state_ready.store(false, Ordering::Release);
-			self.tip_headers.reset();
-			self.body.reset(&self.state_sync_peers);
+			self.reset_peer_sync();
 			return Ok(state);
 		}
-		self.state_ready.store(true, Ordering::Release);
-		let headers_ready = match self.tip_headers.request(peers, &self.headers_sync_peers) {
-			Ok(ready) => ready,
-			Err(error) => {
-				info!("Header requests failed; will retry: {}", error);
-				false
-			}
-		};
-		let header_target = self.tip_headers.active_target_height(peers);
-		// Always schedule body work too: the visible header status must not pause it.
-		let mut body = self.body.request(
-			peers,
-			&self.sync_state,
-			&self.state_sync_peers,
-			header_target.is_some(),
-		)?;
-		if peers.iter().connected().count() == 0 {
-			return Ok(SyncResponse::new(
-				SyncRequestResponses::WaitingForPeers,
-				body.peers_capabilities,
-				"No connected peers".into(),
-			));
-		}
-		if let Some(target) = header_target {
-			let current_height = self.chain.header_head()?.height;
-			if target.saturating_sub(current_height) >= SYNC_STATUS_TIP_DISTANCE {
-				let start_height = self
-					.sync_state
-					.header_sync_start_height()
-					.unwrap_or(current_height);
-				self.sync_state.update(SyncStatus::HeaderSync {
-					start_height,
-					current_height,
-					target_height: target,
-				});
-				return Ok(SyncResponse::new(
-					SyncRequestResponses::WaitingForHeaders,
-					body.peers_capabilities,
-					"Downloading advertised headers".into(),
-				));
-			}
-			// Small header and body gaps remain Running while both downloaders work.
-			if current_height.saturating_sub(self.chain.head()?.height) < SYNC_STATUS_TIP_DISTANCE {
-				self.sync_state.update(SyncStatus::NoSync);
-				return Ok(SyncResponse::new(
-					SyncRequestResponses::SyncDone,
-					body.peers_capabilities,
-					"Following the tip".into(),
-				));
-			}
-		}
-		match body.response {
-			SyncRequestResponses::BodyReady => {
-				body.response = if headers_ready {
-					SyncRequestResponses::SyncDone
-				} else {
-					SyncRequestResponses::WaitingForPeers
-				};
-			}
-			// Headers are near the tip, but there is still a larger body backlog.
-			SyncRequestResponses::WaitingForHeaders => {
-				body.response = SyncRequestResponses::Syncing
-			}
-			_ => {}
-		}
-		Ok(body)
+		self.peer_sync.request(peers, &self.sync_state)
 	}
 
 	/// Release a header-only branch whose suppliers have disappeared. Leave room
@@ -350,16 +214,19 @@ impl SyncManager {
 	/// Startup runs after local validation and before peer connections or PIBD,
 	/// so it does not require this sync session to have established state readiness.
 	pub fn truncate_header_head(&self, peers: &Arc<Peers>, startup: bool) -> Result<(), Error> {
-		if self.sync_state.is_txhashset_validation()
-			|| (!startup && !self.state_ready.load(Ordering::Acquire))
+		if self.sync_state.get_status().is_txhashset_validation()
+			|| (!startup && !self.sync_state.is_state_ready())
 		{
 			return Ok(());
 		}
 		let headers = self.chain.header_head()?;
 		let body = self.chain.head()?;
-		// Preserve initial header-download progress while the body is still at
-		// genesis, including startup before any peers can advertise their work.
-		if body.height == 0 || headers.last_block_h == body.last_block_h {
+		if headers.last_block_h == body.last_block_h {
+			return Ok(());
+		}
+		// Preserve genesis download progress except on archive startup.
+		// Archive nodes skip PIBD and start PeerSync from the applied body tip.
+		if body.height == 0 && !(startup && self.chain.archive_mode()) {
 			return Ok(());
 		}
 		// A disconnect or an inbound advertisement is not enough evidence to
@@ -367,9 +234,11 @@ impl SyncManager {
 		let peer_tips: Vec<_> = peers
 			.iter()
 			.connected()
-			.filter(move |peer| peer.info.has_known_tip() && (startup || peer.info.is_outbound()))
+			.filter(move |peer| {
+				peer.get_info().has_known_tip() && (startup || peer.get_info().is_outbound())
+			})
 			.into_iter()
-			.map(|peer| peer.info.get_height_and_difficulty())
+			.map(|peer| peer.get_info().get_height_and_difficulty())
 			.collect();
 		if !startup && peer_tips.len() < MIN_HEADER_FALLBACK_PEERS {
 			return Ok(());
@@ -424,7 +293,7 @@ impl SyncManager {
 
 	pub fn receive_headers_hash_response(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		archive_height: u64,
 		headers_hash_root: Hash,
 	) -> Result<(), Error> {
@@ -432,7 +301,6 @@ impl SyncManager {
 			peer,
 			archive_height,
 			headers_hash_root,
-			&self.headers_sync_peers,
 		) {
 			HeadersPibdHashResponseStatus::Accepted | HeadersPibdHashResponseStatus::Ignored => {
 				Ok(())
@@ -443,97 +311,45 @@ impl SyncManager {
 
 	pub fn receive_header_hashes_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		header_hashes_root: Hash,
 		segment: Segment<Hash>,
 	) -> Result<(), Error> {
-		self.headers_hashes.write().receive_header_hashes_segment(
-			peer,
-			header_hashes_root,
-			segment,
-			&self.headers_sync_peers,
-		)
-	}
-
-	/// Regular header and body processing starts only after snapshot validation.
-	pub fn state_is_ready(&self) -> bool {
-		self.state_ready.load(Ordering::Acquire) && !self.sync_state.is_txhashset_validation()
-	}
-
-	/// An unsolicited extension also schedules its body from the announcing peer.
-	pub fn receive_header(
-		&self,
-		header: &BlockHeader,
-		peer: &PeerInfo,
-		peers: &Arc<Peers>,
-	) -> Result<(), Error> {
-		if !self.state_is_ready() {
-			return Ok(());
-		}
-		if self
-			.tip_headers
-			.receive_header(header, peer, &self.headers_sync_peers)?
-		{
-			// An honest announcement can precede Ping/Pong. It may establish the
-			// tip here, but lower work than the handshake leaves its height unknown.
-			// Accept the header and wait for a complete tip before assigning work.
-			if let Some(supplier) = peers
-				.get_connected_peer(&peer.addr)
-				.filter(|supplier| supplier.info.has_known_tip())
-			{
-				self.body
-					.request_header_block(header, &supplier, &self.state_sync_peers)?;
-			}
-		}
-		Ok(())
+		self.headers_hashes
+			.write()
+			.receive_header_hashes_segment(peer, header_hashes_root, segment)
 	}
 
 	pub fn receive_headers(
 		&self,
-		peer: &PeerInfo,
+		peer: &Arc<mwc_p2p::Peer>,
 		bhs: &[BlockHeader],
 		remaining: u64,
 		peers: Arc<Peers>,
 	) -> Result<bool, Error> {
-		if self.sync_state.is_txhashset_validation() {
+		if self.sync_state.get_status().is_txhashset_validation() {
 			return Ok(false);
 		}
-		let regular = if self.state_is_ready() {
-			self.tip_headers.receive_headers(
-				&peer.addr,
+		// A Headers page is a response. Single Header announcements are handled
+		// by the network adapter, independently of either download.
+		let result = if self.sync_state.is_state_ready() {
+			self.peer_sync.receive_headers(peer, bhs, remaining)
+		} else {
+			let desegmenter = self.headers_hashes.read().get_headers_hash_desegmenter();
+			self.pibd_headers.receive_headers(
+				&peer.get_info().addr,
 				bhs,
 				remaining,
-				&self.headers_sync_peers,
+				desegmenter,
 				&peers,
 			)
-		} else {
-			Ok(false)
 		};
-		let result = (|| match regular {
-			Ok(true) => Ok(true),
-			Ok(false) if !self.state_ready.load(Ordering::Acquire) => {
-				let desegmenter = self.headers_hashes.read().get_headers_hash_desegmenter();
-				self.pibd_headers.receive_headers(
-					&peer.addr,
-					bhs,
-					remaining,
-					&self.headers_sync_peers,
-					desegmenter,
-					&peers,
-				)
-			}
-			Ok(false) => {
-				// No requested response owns these headers. Accept direct extensions
-				// independently, without mixing pages or transferring another peer's goal.
-				for header in bhs {
-					self.receive_header(header, peer, &peers)?;
-				}
-				Ok(true)
-			}
-			other => other,
-		})();
 		result.map_err(|e| {
-			info!("receive_headers from {} failed: {}", peer.addr, e);
+			info!(
+				"receive_headers from {} failed: {}",
+				peer.get_info().addr,
+				e
+			);
 			e
 		})
 	}
@@ -566,168 +382,55 @@ impl SyncManager {
 
 	pub fn receive_bitmap_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		archive_header_hash: &Hash,
 		segment: Segment<BitmapChunk>,
-		peers: &Arc<Peers>,
 	) -> Result<(), Error> {
-		self.state.receive_bitmap_segment(
-			peer,
-			archive_header_hash,
-			segment,
-			peers,
-			&self.state_sync_peers,
-		)
+		self.state
+			.receive_bitmap_segment(peer, archive_header_hash, segment)
 	}
 
 	pub fn receive_output_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		bitmap_root_hash: &Hash,
 		segment: Segment<OutputIdentifier>,
-		peers: &Arc<Peers>,
 	) -> Result<(), Error> {
-		self.state.receive_output_segment(
-			peer,
-			bitmap_root_hash,
-			segment,
-			peers,
-			&self.state_sync_peers,
-		)
+		self.state
+			.receive_output_segment(peer, bitmap_root_hash, segment)
 	}
 
 	pub fn receive_rangeproof_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		bitmap_root_hash: &Hash,
 		segment: Segment<RangeProof>,
-		peers: &Arc<Peers>,
 	) -> Result<(), Error> {
-		self.state.receive_rangeproof_segment(
-			peer,
-			bitmap_root_hash,
-			segment,
-			peers,
-			&self.state_sync_peers,
-		)
+		self.state
+			.receive_rangeproof_segment(peer, bitmap_root_hash, segment)
 	}
 
 	pub fn receive_kernel_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		bitmap_root_hash: &Hash,
 		segment: Segment<TxKernel>,
-		peers: &Arc<Peers>,
 	) -> Result<(), Error> {
-		self.state.receive_kernel_segment(
-			peer,
-			bitmap_root_hash,
-			segment,
-			peers,
-			&self.state_sync_peers,
-		)
+		self.state
+			.receive_kernel_segment(peer, bitmap_root_hash, segment)
 	}
 
-	fn clear_inactive_pibd_failures(&self) {
-		// Match report_block_result's lock order so an old session observation
-		// cannot clear failures recorded for a newly completed import.
-		let mut failed_peers = self.pibd_failed_peers.write();
-		if self.state.imported_state().is_none() {
-			failed_peers.clear();
-		}
-	}
-
-	/// Account for accepted blocks or invalid bodies following a PIBD import.
-	pub fn report_block_result(
-		&self,
-		block: &Block,
-		peer: &PeerAddr,
-		outcome: Option<Result<(), &Error>>,
-	) -> Result<(), Error> {
-		let mut failed_peers = self.pibd_failed_peers.write();
-		let session = match self.state.imported_state() {
-			Some(session) => session,
-			None => {
-				failed_peers.clear();
-				return Ok(());
-			}
-		};
-		let head = self.chain.head()?;
-		let archive_height = session.desegmenter.header().height;
-		if head.height > archive_height {
-			// Accepted blocks end this session's
-			// accounting before any later failure can count against its voters.
-			self.state.complete_pibd_sync();
-			failed_peers.clear();
-			return Ok(());
-		}
-		let error = match outcome {
-			Some(Err(error))
-				if error.is_bad_data()
-					&& !error.is_known_block()
-					&& !error.requires_chain_recovery() =>
-			{
-				error
-			}
-			_ => return Ok(()),
-		};
-		if head.last_block_h != session.archive_hash
-			|| block.header.prev_hash != session.archive_hash
-			|| Some(block.header.height) != archive_height.checked_add(1)
-			|| self.chain.get_header_by_height(block.header.height)? != block.header
-		{
-			return Ok(());
-		}
-		if failed_peers.len() < MAX_PIBD_BLOCK_FAILURES && failed_peers.insert(peer.clone()) {
-			warn!(
-				"First block after PIBD failed validation from {} ({}/{}): {}",
-				peer,
-				failed_peers.len(),
-				MAX_PIBD_BLOCK_FAILURES,
-				error
-			);
-			if failed_peers.len() == MAX_PIBD_BLOCK_FAILURES {
-				// Accepted false-ban risk: malicious body suppliers can frame
-				// honest root endorsers. Queue this recovery action immediately;
-				// ordinary sender bans may prevent a later sync-target quorum.
-				self.state
-					.ban_this_session(&session.root_hash, &self.state_sync_peers);
-			}
-		}
-		Ok(())
-	}
-
-	/// Route full and reconstructed bodies through the same bounded task queue.
-	/// Reconstructed bodies contain local guesses and must not implicate their peer.
-	pub fn receive_block(
-		&self,
-		secp: &mut Secp256k1,
-		block: &Block,
-		peer: &PeerInfo,
-		reconstructed: bool,
-	) -> Result<bool, Error> {
-		let state_ready = self.state_is_ready();
-		let accepted = self.body.receive_block(
-			secp,
-			block,
-			peer,
-			reconstructed,
-			state_ready,
-			&self.state_sync_peers,
-		)?;
-		if state_ready {
-			// Application can drain several buffered blocks. The current head,
-			// rather than receipt alone, determines whether PIBD has succeeded.
-			self.report_block_result(block, &peer.addr, None)?;
-		}
-		Ok(accepted)
+	/// False leaves the block to the adapter's normal propagation path.
+	pub fn receive_block(&self, block: &Block, peer: &mwc_p2p::Peer) -> Result<bool, Error> {
+		self.peer_sync.receive_block(block, peer)
 	}
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod pibd_successor_flow {
 	use super::*;
 	use mwc_chain::types::NoopAdapter;
+	use mwc_chain::SyncStatus;
 	use mwc_core::core::hash::Hashed;
 	use mwc_core::core::TransactionBody;
 	use mwc_core::libtx::reward;
@@ -738,14 +441,12 @@ mod pibd_successor_flow {
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_crates::tempfile::TempDir;
 	use mwc_keychain::{ExtKeychain, Keychain};
+	use mwc_p2p::msg::Type;
 	use mwc_p2p::{store::PeerStore, DummyAdapter, P2PConfig, Peers};
+	use std::collections::HashSet;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 	const ARCHIVE_HEIGHT: u64 = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL;
-
-	fn test_hash(value: u8) -> Hash {
-		Hash::from_vec(&[value; 32])
-	}
 
 	struct Fixture {
 		manager: SyncManager,
@@ -753,7 +454,6 @@ mod pibd_successor_flow {
 		block: Block,
 		secp: Secp256k1,
 		peers: Arc<Peers>,
-		root: Hash,
 		_chain_dir: TempDir,
 		_peer_dir: TempDir,
 	}
@@ -767,10 +467,15 @@ mod pibd_successor_flow {
 
 	impl Fixture {
 		fn new(context_id: u32) -> Self {
-			Self::build(context_id, ARCHIVE_HEIGHT, false)
+			Self::build(context_id, ARCHIVE_HEIGHT, false, false)
 		}
 
-		fn build(context_id: u32, body_height: u64, with_genesis_output: bool) -> Self {
+		fn build(
+			context_id: u32,
+			body_height: u64,
+			with_genesis_output: bool,
+			archive_mode: bool,
+		) -> Self {
 			global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 			global::set_local_nrd_enabled(false);
 			global::init_global_chain_type(context_id, global::ChainTypes::AutomatedTesting)
@@ -803,7 +508,7 @@ mod pibd_successor_flow {
 					Arc::new(NoopAdapter {}),
 					genesis,
 					pow::verify_size,
-					false,
+					archive_mode,
 					HashSet::new(),
 					None,
 					None,
@@ -856,9 +561,12 @@ mod pibd_successor_flow {
 				)
 				.unwrap();
 				if height == body_height + 1 {
-					chain
-						.process_block_header(&block.header, mwc_chain::Options::NONE)
-						.unwrap();
+					// Keep a fresh archive node at genesis until it receives header 1.
+					if body_height > 0 {
+						chain
+							.process_block_header(&block.header, mwc_chain::Options::NONE)
+							.unwrap();
+					}
 					break block;
 				}
 				chain
@@ -866,27 +574,17 @@ mod pibd_successor_flow {
 					.unwrap();
 			};
 
-			let root = test_hash(31);
 			let manager = SyncManager::new(
 				chain.clone(),
-				Arc::new(SyncState::new()),
+				Arc::new(NodeSyncStatus::new(archive_mode)),
 				Arc::new(StopState::new()),
 			);
-			manager
-				.state
-				.set_imported_state_for_test(
-					ARCHIVE_HEIGHT,
-					root,
-					(1..=5)
-						.map(|id| (peer(id), if id == 5 { test_hash(32) } else { root }))
-						.collect(),
-				)
-				.unwrap();
 			let peer_dir = TempDir::new().unwrap();
 			let peers = Arc::new(Peers::new(
 				PeerStore::new(context_id, peer_dir.path().to_str().unwrap()).unwrap(),
 				Arc::new(DummyAdapter {}),
 				&P2PConfig::default(),
+				manager.sync_state.clone(),
 			));
 			Self {
 				manager,
@@ -894,7 +592,6 @@ mod pibd_successor_flow {
 				block,
 				secp,
 				peers,
-				root,
 				_chain_dir: chain_dir,
 				_peer_dir: peer_dir,
 			}
@@ -909,7 +606,7 @@ mod pibd_successor_flow {
 			}
 			let result = self.chain.process_block(
 				&mut self.secp,
-				block.clone(),
+				block,
 				mwc_chain::Options::NONE,
 				HashSet::from([source.to_string()]),
 			);
@@ -918,36 +615,19 @@ mod pibd_successor_flow {
 			} else {
 				assert!(result.as_ref().unwrap_err().is_bad_data());
 			}
+		}
+
+		fn poll(&self, archive_height: u64) -> SyncResponse {
 			self.manager
-				.report_block_result(&block, &source, Some(result.as_ref().map(|_| ())))
-				.unwrap();
-		}
-
-		fn failures(&self) -> usize {
-			self.manager.pibd_failed_peers.read().len()
-		}
-
-		fn report_error(&self, block: Block, peer: PeerAddr, error: &Error) {
-			self.manager
-				.report_block_result(&block, &peer, Some(Err(error)))
-				.unwrap();
-		}
-
-		fn poll(&self) -> SyncResponse {
-			let response = self
-				.manager
 				.state
 				.request(
 					&self.peers,
 					self.manager.sync_state.clone(),
-					&self.manager.state_sync_peers,
 					self.manager.stop_state.clone(),
-					ARCHIVE_HEIGHT
+					archive_height
 						+ u64::from(global::state_sync_threshold(self.chain.get_context_id())),
 				)
-				.unwrap();
-			self.manager.clear_inactive_pibd_failures();
-			response
+				.unwrap()
 		}
 	}
 
@@ -998,33 +678,29 @@ mod pibd_successor_flow {
 	}
 
 	#[test]
-	fn reconnect_clears_header_and_state_timeout_history() {
-		let fixture = Fixture::new(961_117);
-		let _receiver = connect_sync_supplier(&fixture, 1, true);
-		let peer = peer(1);
-		let scores = [
-			&fixture.manager.headers_sync_peers,
-			&fixture.manager.state_sync_peers,
-		];
-		for score in scores {
-			for _ in 0..4 {
-				score.elapse_no_response_merge_interval(&peer);
-				score.report_no_response(&peer, "old connection".into());
-			}
-			score.report_error_response(&peer, "invalid data".into());
-		}
-		fixture.manager.peer_connected(&peer);
-		for score in scores {
-			score.report_no_response(&peer, "new connection".into());
-			score.apply_peers_status(&fixture.peers);
-			assert!(!fixture.peers.is_banned(&peer).unwrap());
-			assert!(fixture.peers.get_connected_peer(&peer).is_some());
-		}
-		for score in scores {
-			score.report_error_response(&peer, "more invalid data".into());
-			score.apply_peers_status(&fixture.peers);
-			assert!(score.get_banned_peers().contains(&peer));
-		}
+	fn reconnect_starts_fresh_and_sync_and_protocol_share_one_score() {
+		let f = Fixture::new(961_117);
+		let addr = peer(1);
+		let _old = connect_sync_supplier(&f, 1, true);
+		f.peers
+			.get_connected_peer(&addr)
+			.unwrap()
+			.report_event(mwc_p2p::EventType::Error("old connection".into()));
+		f.peers.remove_connected(&addr).unwrap().stop();
+		let _new = connect_sync_supplier(&f, 1, true);
+		f.manager.peer_connected(&addr);
+		f.peers
+			.get_connected_peer(&addr)
+			.unwrap()
+			.report_event(mwc_p2p::EventType::Error("sync".into()));
+		f.peers.apply_tracker_cleanup();
+		assert!(!f.peers.is_banned(&addr).unwrap());
+		let peer = f.peers.get_connected_peer(&addr).unwrap();
+		peer.tracker()
+			.write()
+			.add_event(mwc_p2p::EventType::Error("protocol".into()).into(), &addr);
+		f.peers.apply_tracker_cleanup();
+		assert!(f.peers.is_banned(&addr).unwrap());
 	}
 
 	#[test]
@@ -1033,110 +709,505 @@ mod pibd_successor_flow {
 		let body_rx = connect_sync_supplier(&fixture, 1, false);
 		let header_rx = connect_sync_supplier(&fixture, 2, true);
 		// PIBD announcements do not create ordinary header tasks.
-		assert!(fixture.manager.header_download_for_test(&peer(2)).is_none());
-		assert_eq!(header_rx.try_iter().count(), 0);
+		assert!(header_rx.is_empty());
 		fixture.manager.sync_request(&fixture.peers).unwrap();
-		assert_eq!(body_rx.try_iter().count(), 0);
-		assert_eq!(header_rx.try_iter().count(), 0);
+		assert!(body_rx.is_empty());
+		assert!(header_rx.is_empty());
 
 		// The original supplier can leave before the verified snapshot is ready.
 		fixture.peers.remove_connected(&peer(2));
 		let replacement_rx = connect_sync_supplier(&fixture, 3, true);
-		// StateSync's imported-state fixture represents a verified snapshot.
+		// The fixture already has the validated chain through the archive height.
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
 		fixture
 			.manager
 			.request_chain(&fixture.peers, best_height)
 			.unwrap();
-		assert_eq!(header_rx.try_iter().count(), 0);
-		assert_eq!(replacement_rx.try_iter().count(), 1);
-		assert!(fixture.manager.header_download_for_test(&peer(2)).is_none());
-		assert_eq!(body_rx.try_iter().count(), 1);
-		assert!(fixture.manager.has_block_request(
-			&peer(1),
-			&fixture.block.hash(fixture.chain.get_context_id()).unwrap()
+		assert!(header_rx.is_empty());
+		assert!(replacement_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		// A header request does not claim an advertised body from the same peer.
+		let supplier = fixture.peers.get_connected_peer(&peer(1)).unwrap();
+		assert!(!fixture
+			.manager
+			.receive_block(&fixture.block, &supplier)
+			.unwrap());
+		fixture
+			.manager
+			.peer_sync
+			.receive_headers(&supplier, std::slice::from_ref(&fixture.block.header), 0)
+			.unwrap();
+		fixture
+			.manager
+			.request_chain(&fixture.peers, best_height)
+			.unwrap();
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
+		assert!(fixture
+			.manager
+			.receive_block(&fixture.block, &supplier)
+			.unwrap());
+		fixture
+			.manager
+			.request_chain(&fixture.peers, best_height)
+			.unwrap();
+		assert_eq!(
+			fixture.chain.head().unwrap().height,
+			fixture.block.header.height
+		);
+	}
+
+	#[test]
+	fn archive_sync_starts_from_genesis_with_one_history_peer() {
+		let f = Fixture::build(961_134, 0, false, true);
+		// Even before activation, a peer without block extras cannot take a
+		// download slot. Ask for a capable supplier before requesting headers.
+		let legacy = connect_supplier(
+			&f,
+			2,
+			true,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST,
+		);
+		let response = f.manager.sync_request(&f.peers).unwrap();
+		assert_eq!(response.response, SyncRequestResponses::WaitingForPeers);
+		assert_eq!(
+			response.peers_capabilities,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA
+		);
+		assert!(legacy.is_empty());
+		let rx = connect_supplier(
+			&f,
+			1,
+			false,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST | Capabilities::BLOCK_EXTRA,
+		);
+		let supplier = f.peers.get_connected_peer(&peer(1)).unwrap();
+		supplier
+			.get_info()
+			.update(f.block.header.height, f.block.header.total_difficulty());
+		assert_eq!(f.chain.header_head().unwrap().height, 0);
+		// One supplier without HEADERS_HASH or PIBD_HIST is enough. Exercise
+		// the coordinator on every pass so a reset would lose the pending reply.
+		assert_eq!(f.chain.head().unwrap().height, 0);
+		f.manager.sync_request(&f.peers).unwrap();
+		assert!(rx
+			.try_iter()
+			.map(|m| m.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		assert!(f
+			.manager
+			.receive_headers(
+				&supplier,
+				std::slice::from_ref(&f.block.header),
+				0,
+				f.peers.clone()
+			)
+			.unwrap());
+		f.manager.sync_request(&f.peers).unwrap();
+		assert!(rx
+			.try_iter()
+			.map(|m| m.message_type_for_test())
+			.eq([Type::GetBlock]));
+		assert!(f.manager.receive_block(&f.block, &supplier).unwrap());
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_eq!(f.chain.head().unwrap().height, 1);
+	}
+
+	#[test]
+	fn archive_sync_uses_one_outbound_median_for_headers_and_blocks() {
+		let f = Fixture::build(961_133, ARCHIVE_HEIGHT, false, true);
+		let poll = || f.manager.sync_request(&f.peers).unwrap();
+		let regular_rx = connect_sync_supplier(&f, 1, false);
+		let archive_rx = connect_supplier(
+			&f,
+			2,
+			false,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST | Capabilities::BLOCK_EXTRA,
+		);
+		let regular = f.peers.get_connected_peer(&peer(1)).unwrap();
+		let archive = f.peers.get_connected_peer(&peer(2)).unwrap();
+		let tip = f.chain.header_head().unwrap();
+		let boundary =
+			tip.height + u64::from(global::cut_through_horizon(f.chain.get_context_id()));
+		archive.get_info().update(
+			boundary,
+			(tip.total_difficulty + Difficulty::from_num(100)).unwrap(),
+		);
+
+		// The next block is exactly at the horizon, so both peers may start.
+		assert_eq!(
+			poll().peers_capabilities,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA
+		);
+		for rx in [&regular_rx, &archive_rx] {
+			assert!(rx
+				.try_iter()
+				.map(|msg| msg.message_type_for_test())
+				.eq([Type::GetHeaders]));
+		}
+		for supplier in [&regular, &archive] {
+			assert!(f
+				.manager
+				.receive_headers(
+					supplier,
+					std::slice::from_ref(&f.block.header),
+					0,
+					f.peers.clone()
+				)
+				.unwrap());
+		}
+
+		// One more block moves both suppliers below the shared cutoff. A low
+		// inbound tip would change the median if it were counted as a vote.
+		archive.get_info().update(
+			boundary + 1,
+			(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
+		);
+		let mut info = regular.get_info().clone();
+		info.addr = peer(3);
+		info.direction = mwc_p2p::types::Direction::Inbound;
+		let (inbound, inbound_rx) = mwc_p2p::Peer::connected_for_test(
+			info,
+			f.chain.get_context_id(),
+			Arc::new(DummyAdapter {}),
+		);
+		f.peers.add_connected(Arc::new(inbound)).unwrap();
+		assert_eq!(
+			poll().peers_capabilities,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST | Capabilities::BLOCK_EXTRA
+		);
+		assert!(
+			matches!(f.manager.sync_state.get_status(), SyncStatus::BodySync { highest_height, .. } if highest_height == boundary + 1)
+		);
+		assert!(archive_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
+		// The shared cutoff retired the regular peer's task. Only the
+		// archive peer owns a request at this point.
+		assert!(!f.manager.receive_block(&f.block, &regular).unwrap());
+		assert!(regular_rx.is_empty() && inbound_rx.is_empty());
+
+		// The remaining outbound tip is near. Both peers start fresh header
+		// requests, including the previously ineligible regular peer.
+		f.peers.remove_connected(&peer(2));
+		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
+		for rx in [&regular_rx, &inbound_rx] {
+			assert!(rx
+				.try_iter()
+				.map(|msg| msg.message_type_for_test())
+				.eq([Type::GetHeaders]));
+		}
+		assert!(f
+			.manager
+			.receive_headers(
+				&regular,
+				std::slice::from_ref(&f.block.header),
+				0,
+				f.peers.clone()
+			)
+			.unwrap());
+		poll();
+		assert!(regular_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
+
+		// The inbound peer can serve the exact horizon without BLOCK_HIST.
+		// Its height cannot set the shared target, even as the only peer.
+		f.peers.remove_connected(&peer(1));
+		let inbound = f.peers.get_connected_peer(&peer(3)).unwrap();
+		inbound.get_info().update(
+			boundary,
+			(tip.total_difficulty + Difficulty::from_num(100)).unwrap(),
+		);
+		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
+		assert_eq!(f.manager.sync_state.get_status(), SyncStatus::NoSync);
+
+		// After losing all peers, an inbound supplier can resume downloads
+		// but cannot establish that the archive node has caught up.
+		f.peers.remove_connected(&peer(3));
+		assert_eq!(poll().response, SyncRequestResponses::WaitingForPeers);
+		f.peers.add_connected(inbound.clone()).unwrap();
+		assert_eq!(poll().response, SyncRequestResponses::WaitingForPeers);
+		assert_eq!(f.manager.sync_state.get_status(), SyncStatus::AwaitingPeers);
+		assert!(inbound_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+
+		// One block farther ahead, only this peer needs BLOCK_HIST.
+		inbound.get_info().update(
+			boundary + 1,
+			(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
+		);
+		let response = poll();
+		assert_eq!(response.response, SyncRequestResponses::WaitingForPeers);
+		assert_eq!(
+			response.peers_capabilities,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA
+		);
+		assert_eq!(f.manager.sync_state.get_status(), SyncStatus::AwaitingPeers);
+
+		// Once the outbound archive peer returns, report its target again.
+		f.peers.add_connected(archive).unwrap();
+		assert_eq!(poll().response, SyncRequestResponses::Syncing);
+		assert!(matches!(
+			f.manager.sync_state.get_status(),
+			SyncStatus::BodySync { highest_height, .. } if highest_height == boundary + 1
 		));
 	}
 
 	#[test]
-	fn header_status_uses_ten_block_gap_and_keeps_body_downloads_active() {
+	fn unsupported_work_claim_cannot_displace_a_peer_at_our_tip() {
+		let mut f = Fixture::new(961_131);
+		f.deliver(1, true);
+		let tip = f.chain.head().unwrap();
+		let poll = || {
+			f.manager
+				.peer_sync
+				.request(&f.peers, &f.manager.sync_state)
+				.unwrap()
+				.response
+		};
+		let honest = connect_sync_supplier(&f, 1, false);
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+
+		// A pruned peer claims more work but cannot supply our next block.
+		// Its advertisement alone must not cause a five-second peer wait.
+		let pruned = connect_sync_supplier(&f, 2, true);
+		let horizon = u64::from(global::cut_through_horizon(f.chain.get_context_id()));
+		f.peers
+			.get_connected_peer(&peer(2))
+			.unwrap()
+			.get_info()
+			.update(
+				tip.height + horizon + 2,
+				(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
+			);
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		assert!(honest.is_empty() && pruned.is_empty());
+
+		// A qualified peer gets a background request. While it stays silent,
+		// the node continues following the tip with the honest peer.
+		let silent = connect_sync_supplier(&f, 3, true);
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		assert!(silent
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		assert!(silent.is_empty());
+
+		// An invalid batch removes its supplier. Losing it or failing to queue
+		// a request to another peer must not change the running status.
+		let supplier = f.peers.get_connected_peer(&peer(3)).unwrap();
+		let known = f.chain.get_header_by_height(tip.height - 1).unwrap();
+		assert!(f
+			.manager
+			.peer_sync
+			.receive_headers(&supplier, &[known.clone(), known], 0)
+			.unwrap());
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		assert!(f.peers.is_banned(&peer(3)).unwrap());
+		drop(connect_sync_supplier(&f, 4, true));
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		assert_eq!(f.manager.sync_state.get_status(), SyncStatus::NoSync);
+
+		// Only the ineligible pruned peer remains.
+		f.peers.remove_connected(&peer(1));
+		assert_eq!(poll(), SyncRequestResponses::WaitingForPeers);
+		assert_eq!(f.manager.sync_state.get_status(), SyncStatus::AwaitingPeers);
+
+		// A peer at our tip cannot complete a fresh sync while the outbound
+		// median is far ahead and no peer can supply the missing blocks.
+		let _at_tip = connect_sync_supplier(&f, 1, false);
+		assert_eq!(poll(), SyncRequestResponses::WaitingForPeers);
+	}
+
+	#[test]
+	fn header_only_branch_does_not_displace_a_peer_at_our_body_tip() {
+		let f = Fixture::new(961_132);
+		let body = f.chain.head_header().unwrap();
+		let headers = f.chain.header_head().unwrap();
+		assert!(f
+			.chain
+			.reset_chain_head(
+				&f.secp,
+				&body,
+				ChainHeadReset::Headers {
+					expected_head: headers.last_block_h
+				},
+			)
+			.unwrap());
+		let _at_tip = connect_sync_supplier(&f, 1, false);
+		let poll = || {
+			f.manager
+				.peer_sync
+				.request(&f.peers, &f.manager.sync_state)
+				.unwrap()
+				.response
+		};
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+
+		// A header without an available body does not invalidate the first peer.
+		f.chain
+			.process_block_header(&f.block.header, mwc_chain::Options::NONE)
+			.unwrap();
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		// A supplier for the extra block can still start a download.
+		let _supplier = connect_sync_supplier(&f, 2, false);
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+
+		// A known prefix causes a deliberate delay. No request is in flight,
+		// but the second peer remains eligible until it disconnects.
+		let supplier = f.peers.get_connected_peer(&peer(2)).unwrap();
+		let known = f.chain.get_header_by_height(body.height - 1).unwrap();
+		assert!(f
+			.manager
+			.peer_sync
+			.receive_headers(&supplier, &[known], 0)
+			.unwrap());
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		f.peers.remove_connected(&peer(2));
+		assert_eq!(poll(), SyncRequestResponses::SyncDone);
+		f.peers.remove_connected(&peer(1));
+		assert_eq!(poll(), SyncRequestResponses::WaitingForPeers);
+	}
+
+	#[test]
+	fn peer_sync_uses_median_height_and_stays_running_across_task_reset() {
 		let fixture = Fixture::new(961_130);
 		let header_rx = connect_sync_supplier(&fixture, 1, true);
 		let tip = fixture.chain.header_head().unwrap();
+		let body_height = fixture.chain.head().unwrap().height;
+		// One unapplied body plus nine missing headers is exactly ten blocks.
+		// Neither gap alone reaches the threshold, but together they must keep us syncing.
+		assert_eq!(tip.height, body_height + 1);
 		let supplier = fixture.peers.get_connected_peer(&peer(1)).unwrap();
-		supplier.info.update(
-			tip.height + 10,
+		supplier.get_info().update(
+			body_height + 10,
 			(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
 		);
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
-		fixture.manager.sync_state.update(SyncStatus::AwaitingPeers);
+		fixture
+			.manager
+			.sync_state
+			.update_status(SyncStatus::AwaitingPeers)
+			.unwrap();
 		let poll = || {
 			fixture
 				.manager
 				.request_chain(&fixture.peers, best_height)
 				.unwrap()
 		};
-		assert_eq!(poll().response, SyncRequestResponses::WaitingForHeaders);
-		assert_eq!(header_rx.try_iter().count(), 1);
-		let downloading = SyncStatus::HeaderSync {
-			start_height: tip.height,
-			current_height: tip.height,
-			target_height: tip.height + 10,
-		};
-		assert_eq!(fixture.manager.sync_state.status(), downloading);
-
-		// A canonical body supplier works concurrently with the higher header target.
-		let body_rx = connect_sync_supplier(&fixture, 2, false);
-		assert_eq!(poll().response, SyncRequestResponses::WaitingForHeaders);
-		assert_eq!(body_rx.try_iter().count(), 1);
-		assert!(fixture.manager.header_download_for_test(&peer(1)).is_some());
-		assert!(fixture.manager.has_block_request(
-			&peer(2),
-			&fixture.block.hash(fixture.chain.get_context_id()).unwrap()
-		));
-		assert_eq!(fixture.manager.sync_state.status(), downloading);
-		fixture.peers.remove_connected(&peer(1));
 		assert_eq!(poll().response, SyncRequestResponses::Syncing);
-		assert!(matches!(
-			fixture.manager.sync_state.status(),
-			SyncStatus::BodySync { .. }
-		));
+		assert!(header_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		// The header head is one block ahead. Even while requesting headers,
+		// progress starts at the last applied block and targets the peer median.
+		let downloading = SyncStatus::BodySync {
+			archive_height: body_height,
+			current_height: body_height,
+			highest_height: body_height + 10,
+		};
+		assert_eq!(fixture.manager.sync_state.get_status(), downloading);
 
-		// A nine-header gap stays Running, even when previously displaying sync.
+		// The highest advertisement must not change the median target while
+		// the first body is being requested.
+		let body_rx = connect_sync_supplier(&fixture, 2, false);
+		let _outlier_rx = connect_sync_supplier(&fixture, 5, true);
+		fixture
+			.peers
+			.get_connected_peer(&peer(5))
+			.unwrap()
+			.get_info()
+			.update(
+				tip.height + 50,
+				(tip.total_difficulty + Difficulty::from_num(500)).unwrap(),
+			);
+		assert_eq!(poll().response, SyncRequestResponses::Syncing);
+		assert_eq!(fixture.manager.sync_state.get_status(), downloading);
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		let body_peer = fixture.peers.get_connected_peer(&peer(2)).unwrap();
+		assert!(fixture
+			.manager
+			.peer_sync
+			.receive_headers(&body_peer, std::slice::from_ref(&fixture.block.header), 0)
+			.unwrap());
+		assert_eq!(poll().response, SyncRequestResponses::Syncing);
+		// The header was already stored, but its missing body is useful work.
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
+		assert!(header_rx.is_empty());
+		assert_eq!(fixture.manager.sync_state.get_status(), downloading);
+		fixture.peers.remove_connected(&peer(5));
+		fixture.peers.remove_connected(&peer(1));
+
+		// A total gap of nine blocks allows the node to start following the tip.
 		let near_rx = connect_sync_supplier(&fixture, 3, true);
 		fixture
 			.peers
 			.get_connected_peer(&peer(3))
 			.unwrap()
-			.info
+			.get_info()
 			.update(
-				tip.height + 9,
+				body_height + 9,
 				(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
 			);
 		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
-		assert_eq!(near_rx.try_iter().count(), 1);
-		assert_eq!(fixture.manager.sync_state.status(), SyncStatus::NoSync);
-		assert!(fixture.manager.has_block_request(
-			&peer(2),
-			&fixture.block.hash(fixture.chain.get_context_id()).unwrap()
-		));
+		assert!(near_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		assert_eq!(fixture.manager.sync_state.get_status(), SyncStatus::NoSync);
+		// Crossing the threshold again while following the tip must not
+		// put a running node back into initial sync.
 		fixture
 			.peers
 			.get_connected_peer(&peer(3))
 			.unwrap()
-			.info
+			.get_info()
 			.update(
-				tip.height + 10,
+				tip.height + 20,
 				(tip.total_difficulty + Difficulty::from_num(300)).unwrap(),
 			);
-		assert_eq!(poll().response, SyncRequestResponses::WaitingForHeaders);
-		assert_eq!(fixture.manager.sync_state.status(), downloading);
+		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
+		assert_eq!(fixture.manager.sync_state.get_status(), SyncStatus::NoSync);
 
-		fixture.peers.remove_connected(&peer(2));
+		// Resetting tasks must preserve NoSync even when a peer advertises a higher tip.
+		fixture.manager.reset_peer_sync();
+		assert_eq!(fixture.manager.sync_state.get_status(), SyncStatus::NoSync);
+		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
+		assert_eq!(fixture.manager.sync_state.get_status(), SyncStatus::NoSync);
+
 		fixture.peers.remove_connected(&peer(3));
+		let _near_rx = connect_sync_supplier(&fixture, 6, true);
+		assert_eq!(poll().response, SyncRequestResponses::SyncDone);
+		fixture.peers.remove_connected(&peer(2));
+		fixture.peers.remove_connected(&peer(6));
 		assert_eq!(poll().response, SyncRequestResponses::WaitingForPeers);
+		assert_eq!(
+			fixture.manager.sync_state.get_status(),
+			SyncStatus::AwaitingPeers
+		);
 		// A failed header send cannot masquerade as an active download.
 		drop(connect_sync_supplier(&fixture, 4, true));
 		assert_eq!(poll().response, SyncRequestResponses::WaitingForPeers);
@@ -1148,21 +1219,46 @@ mod pibd_successor_flow {
 		let body_rx = connect_sync_supplier(&fixture, 1, false);
 		let failed_rx = connect_sync_supplier(&fixture, 2, true);
 		let header_rx = connect_sync_supplier(&fixture, 3, true);
+		let failed = fixture.peers.get_connected_peer(&peer(2)).unwrap();
 		drop(failed_rx);
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
-		fixture
+		let poll = || {
+			fixture
+				.manager
+				.request_chain(&fixture.peers, best_height)
+				.unwrap()
+		};
+		poll();
+		assert!(header_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+
+		// Only a queued request can own this response. Its supplier should
+		// proceed to the body even when another peer's header send failed.
+		let headers = std::slice::from_ref(&fixture.block.header);
+		assert!(!fixture
 			.manager
-			.request_chain(&fixture.peers, best_height)
-			.unwrap();
-		assert_eq!(header_rx.try_iter().count(), 1);
-		assert_eq!(body_rx.try_iter().count(), 1);
-		assert!(fixture.manager.header_download_for_test(&peer(2)).is_none());
-		assert!(fixture.manager.header_download_for_test(&peer(3)).is_some());
-		assert!(fixture.manager.has_block_request(
-			&peer(1),
-			&fixture.block.hash(fixture.chain.get_context_id()).unwrap()
-		));
+			.peer_sync
+			.receive_headers(&failed, headers, 0)
+			.unwrap());
+		let supplier = fixture.peers.get_connected_peer(&peer(1)).unwrap();
+		assert!(fixture
+			.manager
+			.peer_sync
+			.receive_headers(&supplier, headers, 0)
+			.unwrap());
+		poll();
+		assert!(body_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
+		assert!(header_rx.is_empty());
 	}
 
 	#[test]
@@ -1175,7 +1271,6 @@ mod pibd_successor_flow {
 			.chain
 			.reset_pibd_chain(mwc_chain::PibdResetMode::Body)
 			.unwrap();
-		assert!(fixture.manager.header_download_for_test(&peer(2)).is_none());
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
 		let result = fixture
@@ -1183,17 +1278,16 @@ mod pibd_successor_flow {
 			.request_chain(&fixture.peers, best_height)
 			.unwrap();
 		assert_ne!(result.response, SyncRequestResponses::SyncDone);
-		assert!(!fixture.manager.state_ready.load(Ordering::Acquire));
-		assert_eq!(body_rx.try_iter().count(), 0);
-		assert_eq!(header_rx.try_iter().count(), 0);
+		assert!(!fixture.manager.sync_state.is_state_ready());
+		assert!(body_rx.is_empty());
+		assert!(header_rx.is_empty());
 	}
 
-	// Start a normal body request, then pause application for state validation.
-	// SyncManager must still route the old reply to its retained request, while
-	// leaving the body head and snapshot-validation status unchanged.
+	// A manual reset can start snapshot validation again. Outstanding body
+	// requests from the previous sync must be discarded before the next poll.
 	#[test]
-	fn snapshot_validation_still_settles_outstanding_body_responses() {
-		let mut fixture = Fixture::new(961_115);
+	fn snapshot_validation_cancels_outstanding_body_requests() {
+		let fixture = Fixture::new(961_115);
 		let rx = connect_sync_supplier(&fixture, 1, false);
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
@@ -1201,25 +1295,45 @@ mod pibd_successor_flow {
 			.manager
 			.request_chain(&fixture.peers, best_height)
 			.unwrap();
-		assert_eq!(rx.try_iter().count(), 1);
+		let supplier = fixture.peers.get_connected_peer(&peer(1)).unwrap();
+		assert!(rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
+		fixture
+			.manager
+			.peer_sync
+			.receive_headers(&supplier, std::slice::from_ref(&fixture.block.header), 0)
+			.unwrap();
+		fixture
+			.manager
+			.request_chain(&fixture.peers, best_height)
+			.unwrap();
+		assert!(rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetBlock]));
 		let hash = fixture.block.hash(fixture.chain.get_context_id()).unwrap();
 		let head = fixture.chain.head().unwrap();
 		let validating = mwc_chain::SyncStatus::ValidatingKernelsHistory {
 			headers: 0,
 			headers_total: ARCHIVE_HEIGHT,
 		};
-		fixture.manager.sync_state.update(validating.clone());
-		fixture.manager.sync_request(&fixture.peers).unwrap();
-		assert!(fixture.manager.has_block_request(&peer(1), &hash));
-		let supplier = fixture.peers.get_connected_peer(&peer(1)).unwrap();
-		assert!(fixture
+		fixture.manager.sync_state.reset().unwrap();
+		fixture
 			.manager
-			.receive_block(&mut fixture.secp, &fixture.block, &supplier.info, false,)
+			.sync_state
+			.update_status(validating)
+			.unwrap();
+		fixture.manager.sync_request(&fixture.peers).unwrap();
+		// Entering validation clears PeerSync. A late reply cannot advance the chain.
+		assert!(!fixture
+			.manager
+			.receive_block(&fixture.block, &supplier)
 			.unwrap());
-		assert!(!fixture.manager.has_block_request(&peer(1), &hash));
 		assert_eq!(fixture.chain.head().unwrap(), head);
 		assert!(!fixture.chain.block_exists(&hash).unwrap());
-		assert_eq!(fixture.manager.sync_state.status(), validating);
+		assert_eq!(fixture.manager.sync_state.get_status(), validating);
 		assert_eq!(rx.try_iter().count(), 0);
 	}
 
@@ -1233,36 +1347,48 @@ mod pibd_successor_flow {
 		fixture
 			.manager
 			.sync_state
-			.update(mwc_chain::SyncStatus::ValidatingKernelsHistory {
+			.update_status(mwc_chain::SyncStatus::ValidatingKernelsHistory {
 				headers: 0,
 				headers_total: ARCHIVE_HEIGHT,
-			});
+			})
+			.unwrap();
 		fixture.manager.sync_request(&fixture.peers).unwrap();
-		assert!(!fixture.manager.state_ready.load(Ordering::Acquire));
-		assert_eq!(header_rx.try_iter().count(), 0);
-		assert_eq!(body_rx.try_iter().count(), 0);
-		assert!(fixture.manager.header_download_for_test(&peer(1)).is_none());
+		assert!(!fixture.manager.sync_state.is_state_ready());
+		assert!(header_rx.is_empty());
+		assert!(body_rx.is_empty());
 
-		fixture.manager.sync_state.reset();
+		fixture
+			.manager
+			.sync_state
+			.update_status(SyncStatus::AwaitingPeers)
+			.unwrap();
 		// Leaving validation alone does not open the gate. StateSync must confirm readiness.
-		assert!(!fixture.manager.state_ready.load(Ordering::Acquire));
+		assert!(!fixture.manager.sync_state.is_state_ready());
 		fixture
 			.manager
 			.request_chain(&fixture.peers, best_height)
 			.unwrap();
-		assert!(fixture.manager.state_ready.load(Ordering::Acquire));
-		assert_eq!(header_rx.try_iter().count(), 1);
+		assert!(fixture.manager.sync_state.is_state_ready());
+		assert!(header_rx
+			.try_iter()
+			.map(|msg| msg.message_type_for_test())
+			.eq([Type::GetHeaders]));
 		assert_eq!(body_rx.try_iter().count(), 1);
 	}
 
-	#[test]
-	fn failed_snapshot_validation_allows_session_restart() {
+	fn snapshot_ready_for_validation(context_id: u32) -> Fixture {
 		use mwc_chain::txhashset::StateSegment;
 		use mwc_core::core::SegmentType;
 		use mwc_p2p::msg::Type;
 
 		let best_height = ARCHIVE_HEIGHT + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
-		let fixture = Fixture::build(961_116, best_height, true);
+		let mut fixture = Fixture::build(context_id, best_height, true, false);
+		// Keep the first block after the snapshot for ordinary successor validation.
+		let successor = fixture
+			.chain
+			.get_header_by_height(ARCHIVE_HEIGHT + 1)
+			.unwrap();
+		fixture.block = fixture.chain.get_block_for_header(&successor).unwrap();
 		// Save a real snapshot before resetting this chain to act as the receiver.
 		// Applying only its bitmap to the planner derives the remaining layouts
 		// without changing the source txhashset.
@@ -1329,22 +1455,108 @@ mod pibd_successor_flow {
 		}
 		fixture.manager.sync_request(&fixture.peers).unwrap();
 		let state = &fixture.manager.state;
-		let scores = &fixture.manager.state_sync_peers;
 		state
-			.receive_bitmap_segment(&peer(1), &archive_hash, bitmap, &fixture.peers, scores)
+			.receive_bitmap_segment(
+				&fixture.peers.get_connected_peer(&peer(1)).unwrap(),
+				&archive_hash,
+				bitmap,
+			)
 			.unwrap();
 		// The sync loop applies the buffered bitmap before requesting data streams.
 		fixture.manager.sync_request(&fixture.peers).unwrap();
 		state
-			.receive_output_segment(&peer(1), &archive_hash, output, &fixture.peers, scores)
+			.receive_output_segment(
+				&fixture.peers.get_connected_peer(&peer(1)).unwrap(),
+				&archive_hash,
+				output,
+			)
 			.unwrap();
 		state
-			.receive_rangeproof_segment(&peer(1), &archive_hash, rangeproof, &fixture.peers, scores)
+			.receive_rangeproof_segment(
+				&fixture.peers.get_connected_peer(&peer(1)).unwrap(),
+				&archive_hash,
+				rangeproof,
+			)
 			.unwrap();
 		state
-			.receive_kernel_segment(&peer(1), &archive_hash, kernel, &fixture.peers, scores)
+			.receive_kernel_segment(
+				&fixture.peers.get_connected_peer(&peer(1)).unwrap(),
+				&archive_hash,
+				kernel,
+			)
 			.unwrap();
 
+		fixture
+	}
+
+	#[test]
+	fn manual_head_reset_rechecks_the_same_snapshot_target() {
+		let fixture = Fixture::new(961_136);
+		let header = fixture.chain.head_header().unwrap();
+		assert_eq!(
+			fixture.poll(ARCHIVE_HEIGHT).response,
+			SyncRequestResponses::StatePibdReady
+		);
+		assert!(fixture.manager.sync_state.is_state_ready());
+
+		// Rewind both heads as the owner API does, then learn the same header
+		// again. The old completion must not authorize the rewound body.
+		let previous = fixture.chain.get_block_header(&header.prev_hash).unwrap();
+		fixture
+			.chain
+			.reset_chain_head(&fixture.secp, &previous, ChainHeadReset::Both)
+			.unwrap();
+		fixture.manager.sync_state.reset().unwrap();
+		fixture
+			.chain
+			.process_block_header(&header, mwc_chain::Options::NONE)
+			.unwrap();
+		let response = fixture.poll(ARCHIVE_HEIGHT);
+		assert_eq!(response.response, SyncRequestResponses::WaitingForPeers);
+		assert_eq!(response.peers_capabilities, Capabilities::PIBD_HIST);
+		assert!(!fixture.manager.sync_state.is_state_ready());
+	}
+
+	#[test]
+	fn successful_import_stays_ready_when_the_archive_target_changes() {
+		let fixture = snapshot_ready_for_validation(961_135);
+		fixture
+			.manager
+			.request_chain(
+				&fixture.peers,
+				ARCHIVE_HEIGHT + u64::from(global::TESTING_STATE_SYNC_THRESHOLD),
+			)
+			.unwrap();
+		assert!(fixture.manager.sync_state.is_state_ready());
+		let imported = fixture.chain.head().unwrap();
+		assert_eq!(imported.height, ARCHIVE_HEIGHT);
+
+		// Before any successor arrives, a later archive target must leave the import intact.
+		assert_eq!(
+			fixture.poll(ARCHIVE_HEIGHT * 2).response,
+			SyncRequestResponses::StatePibdReady
+		);
+		assert_eq!(fixture.chain.head().unwrap(), imported);
+
+		// With both snapshot suppliers gone, PeerSync can still request ordinary headers.
+		fixture.peers.remove_connected(&peer(1));
+		fixture.peers.remove_connected(&peer(2));
+		let headers = connect_sync_supplier(&fixture, 3, true);
+		fixture.manager.sync_request(&fixture.peers).unwrap();
+		assert!(fixture.manager.sync_state.is_state_ready());
+		assert_eq!(
+			headers.try_recv().unwrap().message_type_for_test(),
+			Type::GetHeaders
+		);
+	}
+
+	#[test]
+	fn failed_snapshot_validation_allows_session_restart() {
+		let fixture = snapshot_ready_for_validation(961_116);
+		let best_height = ARCHIVE_HEIGHT + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
+		let state = &fixture.manager.state;
+		let scores = &fixture.peers;
+		let capabilities = Capabilities::HEADERS_HASH | Capabilities::PIBD_HIST;
 		// Cancellation deterministically fails the real validator after it has
 		// published ValidatingKernelsHistory. Use a separate stop signal so the
 		// coordinator remains running for the recovery check.
@@ -1354,7 +1566,6 @@ mod pibd_successor_flow {
 			.request(
 				&fixture.peers,
 				fixture.manager.sync_state.clone(),
-				scores,
 				validation_stop,
 				best_height,
 			)
@@ -1367,9 +1578,13 @@ mod pibd_successor_flow {
 				Error::Stopped
 			),
 		);
-		assert!(!fixture.manager.sync_state.is_txhashset_validation());
-		assert!(fixture.manager.sync_state.is_syncing());
-		assert!(!fixture.manager.state_ready.load(Ordering::Acquire));
+		assert!(!fixture
+			.manager
+			.sync_state
+			.get_status()
+			.is_txhashset_validation());
+		assert!(fixture.manager.sync_state.get_status().is_syncing());
+		assert!(!fixture.manager.sync_state.is_state_ready());
 
 		// A normal coordinator poll must consume the queued reset and request
 		// fresh root commitments from replacement peers.
@@ -1389,258 +1604,55 @@ mod pibd_successor_flow {
 			);
 		}
 		assert_eq!(scores.get_banned_peers(), HashSet::from([peer(1), peer(2)]));
-		assert!(state.imported_state().is_none());
-		assert!(!fixture.manager.state_ready.load(Ordering::Acquire));
+		assert!(!fixture.manager.sync_state.is_state_ready());
 	}
 
 	#[test]
-	fn three_failed_bodies_from_any_peers_ban_root_endorsers_and_reset_import() {
-		let mut fixture = Fixture::new(961_101);
-		// Peer 5 endorsed another root; peers 6 and 7 never endorsed any root.
-		// Body validation failures count independently of those endorsements.
-		for (attempt, id) in [5, 6, 7].into_iter().enumerate() {
+	fn invalid_successors_do_not_ban_snapshot_endorsers_or_reset_the_import() {
+		let mut fixture = snapshot_ready_for_validation(961_101);
+		assert_eq!(
+			fixture.poll(ARCHIVE_HEIGHT).response,
+			SyncRequestResponses::StatePibdReady
+		);
+		// Three different suppliers send invalid bodies for the first header
+		// after import. Their failures say nothing about the snapshot voters.
+		for id in [5, 6, 7] {
 			fixture.deliver(id, false);
-			assert_eq!(fixture.failures(), attempt + 1);
-			fixture
-				.manager
-				.state_sync_peers
-				.apply_peers_status(&fixture.peers);
-			if attempt < 2 {
-				assert!(fixture
-					.manager
-					.state_sync_peers
-					.get_banned_peers()
-					.is_empty());
-			} else {
-				// Bans are queued by the third failure, before another sync poll.
-				assert_eq!(
-					fixture.manager.state_sync_peers.get_banned_peers(),
-					(1..=4).map(peer).collect::<HashSet<_>>()
-				);
-			}
-		}
-		let response = fixture.poll();
-		assert_eq!(response.response, SyncRequestResponses::Syncing);
-		fixture
-			.manager
-			.state_sync_peers
-			.apply_peers_status(&fixture.peers);
-		// None of the selected-root endorsers supplied a block, and none has a
-		// live connection. Their retained endorsements still select this group.
-		assert_eq!(
-			fixture.manager.state_sync_peers.get_banned_peers(),
-			(1..=4).map(peer).collect::<HashSet<_>>()
-		);
-		for id in 1..=4 {
-			assert!(fixture.peers.is_banned(&peer(id)).unwrap());
-		}
-		// This NoopAdapter fixture isolates collective bans from the ordinary
-		// per-sender rejection policy: suppliers outside the group are excluded.
-		for id in 5..=7 {
-			assert!(!fixture.peers.is_banned(&peer(id)).unwrap());
-		}
-		assert!(fixture.manager.state.imported_state().is_none());
-		assert_eq!(fixture.chain.head().unwrap().height, 0);
-		assert_eq!(fixture.failures(), 0);
-	}
-
-	#[test]
-	fn missing_openings_count_toward_pibd_group_ban() {
-		let mut fixture = Fixture::new(961_110);
-		let mut incomplete = fixture.block.clone();
-		incomplete.coinbase_opening = None;
-		// Keep the canonical header and otherwise valid body. Repeated failures
-		// from one supplier still count only once.
-		for (id, expected_failures) in [(6, 1), (6, 1), (7, 2), (8, 3)] {
-			let source = peer(id);
-			let error = fixture
-				.chain
-				.process_block(
-					&mut fixture.secp,
-					incomplete.clone(),
-					mwc_chain::Options::NONE,
-					HashSet::from([source.to_string()]),
-				)
-				.unwrap_err();
-			assert!(matches!(error, mwc_chain::Error::BlockMissCoinbaseOpening));
-			fixture.report_error(incomplete.clone(), source, &error);
-			assert_eq!(fixture.failures(), expected_failures);
+			assert_eq!(
+				fixture.poll(ARCHIVE_HEIGHT).response,
+				SyncRequestResponses::StatePibdReady
+			);
 			assert_eq!(fixture.chain.head().unwrap().height, ARCHIVE_HEIGHT);
-			fixture
-				.manager
-				.state_sync_peers
-				.apply_peers_status(&fixture.peers);
-			let banned = fixture.manager.state_sync_peers.get_banned_peers();
-			if expected_failures < MAX_PIBD_BLOCK_FAILURES {
-				assert!(banned.is_empty());
-			} else {
-				assert_eq!(banned, (1..=4).map(peer).collect::<HashSet<_>>());
-			}
 		}
-		// The agreed recovery policy applies even when the imported state was
-		// correct and three suppliers merely omitted the required opening.
-		assert_eq!(fixture.poll().response, SyncRequestResponses::Syncing);
-		assert!(fixture.manager.state.imported_state().is_none());
-		assert_eq!(fixture.chain.head().unwrap().height, 0);
-		assert_eq!(fixture.failures(), 0);
-	}
+		fixture.peers.apply_tracker_cleanup();
+		assert!(fixture.peers.get_banned_peers().is_empty());
 
-	#[test]
-	fn valid_successor_after_two_bad_bodies_completes_without_group_ban() {
-		let mut fixture = Fixture::new(961_102);
-		fixture.deliver(1, false);
-		fixture.deliver(2, false);
-		assert_eq!(fixture.failures(), 2);
-		assert_eq!(fixture.chain.head().unwrap().height, ARCHIVE_HEIGHT);
-		assert!(fixture.manager.state.imported_state().is_some());
-
-		// A valid body from a peer outside the root group also completes sync.
-		fixture.deliver(6, true);
+		// A valid successor advances the head through ordinary block validation.
+		fixture.deliver(8, true);
 		assert_eq!(fixture.chain.head().unwrap().height, ARCHIVE_HEIGHT + 1);
-		assert!(fixture.manager.state.imported_state().is_none());
-		let response = fixture.poll();
-		assert_eq!(response.response, SyncRequestResponses::StatePibdReady);
-		assert_eq!(fixture.failures(), 0);
-		assert!(fixture.manager.state.imported_state().is_none());
-		fixture
-			.manager
-			.state_sync_peers
-			.apply_peers_status(&fixture.peers);
-		// This fixture uses NoopAdapter, so individual block rejection does not
-		// ban peers here. The PIBD counter must not add any collective bans.
-		assert!(fixture
-			.manager
-			.state_sync_peers
-			.get_banned_peers()
-			.is_empty());
-		for id in 1..=5 {
-			assert!(!fixture.peers.is_banned(&peer(id)).unwrap());
-		}
-	}
-
-	#[test]
-	fn only_distinct_peers_with_canonical_bad_bodies_count() {
-		let mut fixture = Fixture::new(961_103);
-		fixture.deliver(6, false);
-		fixture.deliver(6, false);
-		assert_eq!(fixture.failures(), 1);
-		let bad = mwc_chain::Error::InvalidCoinbaseBinding("invalid proof".into());
-		let mut other_header = fixture.block.clone();
-		other_header.header.timestamp += chrono::Duration::seconds(1);
 		assert_eq!(
-			other_header.hash(fixture.chain.get_context_id()).unwrap(),
-			fixture.block.hash(fixture.chain.get_context_id()).unwrap()
+			fixture.poll(ARCHIVE_HEIGHT).response,
+			SyncRequestResponses::StatePibdReady
 		);
-		fixture.report_error(other_header, peer(2), &bad);
-		let mut other_height = fixture.block.clone();
-		other_height.header.height += 1;
-		fixture.report_error(other_height, peer(2), &bad);
-		for error in [
-			mwc_chain::Error::Other("local I/O failure".into()),
-			mwc_chain::Error::ChainInSyncing("target changed".into()),
-			mwc_chain::Error::Unfit("already known in store".into()),
-			mwc_chain::Error::TxHashSetDiscardAfterError {
-				context: "local discard failure".into(),
-				primary: Box::new(mwc_chain::Error::InvalidRoot("invalid body".into())),
-				discard: Box::new(mwc_chain::Error::Other("local discard failure".into())),
-			},
-			mwc_chain::Error::CommittedRecoveryFailed {
-				context: "local recovery".into(),
-				source: Box::new(mwc_chain::Error::InvalidRoot("local PMMR failure".into())),
-			},
-		] {
-			fixture.report_error(fixture.block.clone(), peer(2), &error);
-		}
-		assert_eq!(fixture.failures(), 1);
-		let response = fixture.poll();
-		assert_eq!(response.response, SyncRequestResponses::StatePibdReady);
-		assert!(fixture.manager.state.imported_state().is_some());
-		fixture
-			.manager
-			.state_sync_peers
-			.apply_peers_status(&fixture.peers);
-		assert!(fixture
-			.manager
-			.state_sync_peers
-			.get_banned_peers()
-			.is_empty());
 	}
 
 	#[test]
-	fn restarted_sync_session_forgets_voters_and_failures_but_validates_blocks() {
-		let mut fixture = Fixture::new(961_104);
-		fixture.deliver(1, false);
-		fixture.deliver(2, false);
-		assert_eq!(fixture.failures(), 2);
-		assert!(fixture.manager.state.imported_state().is_some());
-
-		// Restarting sync management keeps the chain state, but the preceding
-		// PIBD group's endorsements and failure counter exist only in memory.
+	fn restart_still_validates_the_snapshot_successor() {
+		let mut fixture = snapshot_ready_for_validation(961_104);
+		assert_eq!(
+			fixture.poll(ARCHIVE_HEIGHT).response,
+			SyncRequestResponses::StatePibdReady
+		);
 		fixture.manager = SyncManager::new(
 			fixture.chain.clone(),
-			Arc::new(SyncState::new()),
+			Arc::new(NodeSyncStatus::new(false)),
 			Arc::new(StopState::new()),
 		);
-		assert!(fixture.manager.state.imported_state().is_none());
-		assert!(fixture.manager.pibd_failed_peers.read().is_empty());
 
-		// This is an ordinary rejected block after restart, not a third vote
-		// against the previous PIBD group. It must not recreate the session.
+		// The chain retains the imported state and still rejects an invalid body.
 		fixture.deliver(3, false);
-		assert_eq!(fixture.failures(), 0);
-		assert!(fixture.manager.state.imported_state().is_none());
-		assert!(fixture.manager.pibd_failed_peers.read().is_empty());
-		fixture
-			.manager
-			.state_sync_peers
-			.apply_peers_status(&fixture.peers);
-		assert!(fixture
-			.manager
-			.state_sync_peers
-			.get_banned_peers()
-			.is_empty());
-		for id in 1..=5 {
-			assert!(!fixture.peers.is_banned(&peer(id)).unwrap());
-		}
-
-		// Coinbase binding is still enforced by normal block processing, and
-		// the honest body advances the retained state without another PIBD.
+		assert_eq!(fixture.chain.head().unwrap().height, ARCHIVE_HEIGHT);
 		fixture.deliver(4, true);
 		assert_eq!(fixture.chain.head().unwrap().height, ARCHIVE_HEIGHT + 1);
-		assert!(fixture.manager.state.imported_state().is_none());
-		assert_eq!(fixture.failures(), 0);
-	}
-	#[test]
-	fn replacement_import_does_not_inherit_first_block_failures() {
-		let mut fixture = Fixture::new(961_105);
-		fixture.deliver(6, false);
-		fixture.deliver(7, false);
-		assert_eq!(fixture.failures(), 2);
-
-		// Production replacements pass through a reset before another import
-		// completes. Let the ordinary sync entry point clear the old suppliers.
-		fixture.manager.state.reset_desegmenter_data();
-		fixture.manager.sync_request(&fixture.peers).unwrap();
-		assert_eq!(fixture.failures(), 0);
-		fixture
-			.manager
-			.state
-			.set_imported_state_for_test(
-				ARCHIVE_HEIGHT,
-				fixture.root,
-				(1..=4).map(|id| (peer(id), fixture.root)).collect(),
-			)
-			.unwrap();
-		fixture.deliver(8, false);
-		assert_eq!(fixture.failures(), 1);
-		fixture
-			.manager
-			.state_sync_peers
-			.apply_peers_status(&fixture.peers);
-		assert!(fixture
-			.manager
-			.state_sync_peers
-			.get_banned_peers()
-			.is_empty());
 	}
 }

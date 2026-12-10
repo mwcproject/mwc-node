@@ -33,7 +33,7 @@ impl PeersConnectedHandler {
 			.iter()
 			.connected()
 			.into_iter()
-			.map(|p| p.info.clone().into())
+			.map(|p| p.get_info().clone().into())
 			.collect::<Vec<PeerInfoDisplay>>();
 
 		let mut peers_ret: Vec<PeerInfoDisplayLegacy> = Vec::new();

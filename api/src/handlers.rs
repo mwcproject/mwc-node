@@ -34,7 +34,7 @@ use crate::router::Router;
 use crate::stratum::Stratum;
 use crate::stratum_rpc::StratumRpc;
 use crate::web::*;
-use mwc_chain::{Chain, SyncState};
+use mwc_chain::{Chain, NodeSyncStatus};
 use mwc_core::global;
 use mwc_core::stratum;
 use mwc_crates::bytes::Bytes;
@@ -67,7 +67,7 @@ pub fn build_node_router<B, P>(
 	chain: Arc<Chain>,
 	tx_pool: Arc<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
 	peers: Arc<mwc_p2p::Peers>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	api_secret: Option<Zeroizing<String>>,
 	foreign_api_secret: Option<Zeroizing<String>>,
 	stratum_ip_pool: Arc<stratum::connections::StratumIpPool>,
@@ -139,7 +139,7 @@ pub fn node_apis<B, P>(
 	chain: Arc<Chain>,
 	tx_pool: Arc<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
 	peers: Arc<mwc_p2p::Peers>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	api_secret: Option<Zeroizing<String>>,
 	foreign_api_secret: Option<Zeroizing<String>>,
 	tls_config: Option<TLSConfig>,
@@ -200,7 +200,7 @@ where
 pub struct OwnerAPIHandlerV2 {
 	pub chain: Weak<Chain>,
 	pub peers: Weak<mwc_p2p::Peers>,
-	pub sync_state: Weak<SyncState>,
+	pub sync_state: Weak<NodeSyncStatus>,
 	pub stop_state: Weak<StopState>,
 }
 
@@ -209,7 +209,7 @@ impl OwnerAPIHandlerV2 {
 	pub fn new(
 		chain: Weak<Chain>,
 		peers: Weak<mwc_p2p::Peers>,
-		sync_state: Weak<SyncState>,
+		sync_state: Weak<NodeSyncStatus>,
 		stop_state: Weak<StopState>,
 	) -> Self {
 		OwnerAPIHandlerV2 {
@@ -266,7 +266,7 @@ where
 	pub peers: Weak<mwc_p2p::Peers>,
 	pub chain: Weak<Chain>,
 	pub tx_pool: Weak<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
-	pub sync_state: Weak<SyncState>,
+	pub sync_state: Weak<NodeSyncStatus>,
 	start_time: Instant,
 	process_status_cache: Arc<Mutex<ProcessStatusCache>>,
 }
@@ -281,7 +281,7 @@ where
 		peers: Weak<mwc_p2p::Peers>,
 		chain: Weak<Chain>,
 		tx_pool: Weak<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
-		sync_state: Weak<SyncState>,
+		sync_state: Weak<NodeSyncStatus>,
 	) -> Self {
 		ForeignAPIHandlerV2 {
 			peers,

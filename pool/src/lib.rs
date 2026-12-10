@@ -25,7 +25,7 @@ mod pool;
 pub mod transaction_pool;
 pub mod types;
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod promotion_tests;
 
 pub use crate::pool::{MiningSnapshot, Pool, PromotionBudget};

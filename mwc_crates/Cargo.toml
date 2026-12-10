@@ -101,7 +101,6 @@ uuid = { version = "1.22", features = ["serde", "v4"] }
 
 # Storage, filesystem, and process-environment helpers for chain state and packaging.
 croaring = "2.5"
-filetime = "0.2"
 fs2 = "0.4"
 lmdb_zero = { package = "lmdb-zero", version = "0.4.4" }
 memmap2 = "0.9"
@@ -112,9 +111,9 @@ walkdir = "2.5"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Secp256k1
-secp256k1zkp = { package = "mwc_secp256k1zkp", git = "https://github.com/mwcproject/rust-secp256k1-zkp", version = "0.8.1", tag = "0.8.1", features = ["bullet-proof-sizing"] }
+#secp256k1zkp = { package = "mwc_secp256k1zkp", git = "https://github.com/mwcproject/rust-secp256k1-zkp", version = "0.8.1", tag = "0.8.1", features = ["bullet-proof-sizing"] }
 #secp256k1zkp = { package = "mwc_secp256k1zkp", git = "https://github.com/mwcproject/rust-secp256k1-zkp", branch = "audit", features = ["bullet-proof-sizing"]}
-#secp256k1zkp = { package = "mwc_secp256k1zkp", path = "../../rust-secp256k1-zkp", features = ["bullet-proof-sizing"]}
+secp256k1zkp = { package = "mwc_secp256k1zkp", path = "../../rust-secp256k1-zkp", features = ["bullet-proof-sizing"]}
 # Dalek based encryption
 ed25519_dalek = { package = "ed25519-dalek", version = "3" }
 # Slatepack requires StaticSecret independently of the features enabled by Arti.

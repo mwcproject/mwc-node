@@ -33,6 +33,9 @@ mod protocol;
 mod serv;
 pub mod store;
 pub mod tor;
+mod tracker;
+mod tracker_message;
+mod tracker_requests;
 pub mod types;
 
 pub use crate::conn::SEND_CHANNEL_CAP;
@@ -40,6 +43,7 @@ pub use crate::peer::Peer;
 pub use crate::peers::{PeerCleanupSummary, Peers};
 pub use crate::serv::{DummyAdapter, Server};
 pub use crate::store::{PeerData, State};
+pub use crate::tracker::{EventType, RequestType};
 pub use crate::types::{
 	BroadcastError, Capabilities, ChainAdapter, Direction, Error, P2PConfig, PeerAddr, PeerInfo,
 	ReasonForBan, Seeding, TorBridgeConfig, TorConfig, TorTransportConfig, MAX_BLOCK_HEADERS,

@@ -23,7 +23,7 @@ use crate::txhashset::{BitmapAccumulator, BitmapChunk, TxHashSet};
 use crate::types::{SyncStatusUpdateThrottle, Tip, TxHashsetStateValidationStage};
 use crate::validation;
 use crate::{pibd_params, store};
-use crate::{Chain, SyncState, SyncStatus};
+use crate::{Chain, NodeSyncStatus, SyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::pmmr;
 use mwc_core::core::{
@@ -451,17 +451,17 @@ impl Desegmenter {
 
 	fn validate_kernel_history_parallel(
 		&self,
-		status: Arc<SyncState>,
+		status: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
 		thread_name_prefix: &str,
 	) -> Result<(), Error> {
 		let txhashset = self.txhashset.clone();
 		let current = self.archive_header.clone();
 		let total = current.height;
-		status.update(SyncStatus::ValidatingKernelsHistory {
+		status.update_status(SyncStatus::ValidatingKernelsHistory {
 			headers: 0,
 			headers_total: total,
-		});
+		})?;
 
 		let num_cores = num_cpus::get();
 		if num_cores == 0 {
@@ -532,10 +532,12 @@ impl Desegmenter {
 									let completed =
 										processed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
 									if status_throttle.should_update(completed == total) {
-										status.update(SyncStatus::ValidatingKernelsHistory {
-											headers: completed,
-											headers_total: total,
-										});
+										status.update_status(
+											SyncStatus::ValidatingKernelsHistory {
+												headers: completed,
+												headers_total: total,
+											},
+										)?;
 									}
 									if stop_state.is_stopped() {
 										return Err(Error::Stopped);
@@ -590,7 +592,7 @@ impl Desegmenter {
 	/// the idea being that the txhashset version will eventually be removed
 	pub fn validate_complete_state(
 		&self,
-		status: Arc<SyncState>,
+		status: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
 	) -> Result<(), Error> {
 		self.ensure_robust()?;
@@ -662,11 +664,11 @@ impl Desegmenter {
 							let total = total.max(1);
 							let current = current.min(total);
 							if status_throttle.should_update(current == total) {
-								status.update(SyncStatus::TxHashsetStateValidation {
+								status.update_status(SyncStatus::TxHashsetStateValidation {
 									stage: TxHashsetStateValidationStage::Rewind,
 									current,
 									total,
-								});
+								})?;
 							}
 							if stop_state.is_stopped() {
 								return Err(Error::Stopped);

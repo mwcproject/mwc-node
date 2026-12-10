@@ -43,8 +43,8 @@ pub use crate::chain::{Chain, OutputReadSnapshot};
 pub use crate::error::Error;
 pub use crate::store::ChainStore;
 pub use crate::types::{
-	BlockStatus, ChainAdapter, ChainHeadReset, Options, PibdResetMode, SyncState, SyncStatus, Tip,
-	TxHashsetStateValidationStage,
+	BlockStatus, ChainAdapter, ChainHeadReset, NodeSyncStatus, Options, PibdResetMode, SyncStatus,
+	Tip, TxHashsetStateValidationStage,
 };
 
 use mwc_core::core::hash::{Hash, Hashed};

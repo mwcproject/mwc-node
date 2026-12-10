@@ -21,7 +21,7 @@ use crate::handlers::server_api::StatusHandler;
 use crate::handlers::utils::w;
 use crate::rest::*;
 use crate::types::Status;
-use mwc_chain::{Chain, SyncState};
+use mwc_chain::{Chain, NodeSyncStatus};
 use mwc_core::core::hash::Hash;
 use mwc_crates::secp::Secp256k1;
 use mwc_p2p::types::PeerInfoDisplayLegacy;
@@ -41,7 +41,7 @@ use std::sync::Weak;
 pub struct Owner {
 	pub chain: Weak<Chain>,
 	pub peers: Weak<mwc_p2p::Peers>,
-	pub sync_state: Weak<SyncState>,
+	pub sync_state: Weak<NodeSyncStatus>,
 	pub stop_state: Weak<StopState>,
 }
 
@@ -62,7 +62,7 @@ impl Owner {
 	pub fn new(
 		chain: Weak<Chain>,
 		peers: Weak<mwc_p2p::Peers>,
-		sync_state: Weak<SyncState>,
+		sync_state: Weak<NodeSyncStatus>,
 		stop_state: Weak<StopState>,
 	) -> Self {
 		Owner {
@@ -123,7 +123,6 @@ impl Owner {
 	pub fn compact_chain(&self) -> Result<(), Error> {
 		let chain_compact_handler = ChainCompactHandler {
 			chain: self.chain.clone(),
-			sync_state: self.sync_state.clone(),
 			stop_state: w(&self.stop_state)?,
 		};
 		chain_compact_handler.compact_chain()
@@ -141,8 +140,8 @@ impl Owner {
 		let sync_state = w(&self.sync_state)?;
 		chain.reset_chain_head(secp, &header, mwc_chain::ChainHeadReset::Both)?;
 
-		// Reset the sync status and clear out any sync error.
-		sync_state.reset();
+		// Re-evaluate the snapshot after a manual rewind.
+		sync_state.reset()?;
 		Ok(())
 	}
 

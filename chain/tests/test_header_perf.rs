@@ -105,20 +105,15 @@ fn test_header_perf_impl(
 					"Copying headers to {} of {}",
 					copied_header_index, horizon_header.height
 				);
-				let base_time =
-					u64::try_from(src_headers.last().unwrap().timestamp.timestamp_micros())
-						.unwrap();
 				dest_chain
-					.sync_block_headers(&src_headers, Options::NONE, base_time)
+					.sync_block_headers(&src_headers, Options::NONE)
 					.unwrap();
 				src_headers = vec![];
 			}
 		}
 		if !src_headers.is_empty() {
-			let base_time =
-				u64::try_from(src_headers.last().unwrap().timestamp.timestamp_micros()).unwrap();
 			dest_chain
-				.sync_block_headers(&src_headers, Options::NONE, base_time)
+				.sync_block_headers(&src_headers, Options::NONE)
 				.unwrap();
 		}
 	}

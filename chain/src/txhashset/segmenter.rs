@@ -101,7 +101,8 @@ fn bitmap_mmr_size(output_mmr_size: u64) -> Result<u64, Error> {
 				"Segmenter::bitmap_mmr_size, output_leaves={} bitmap_chunk_bits={}",
 				output_leaves, bitmap_chunk_bits
 			))
-		})? / bitmap_chunk_bits;
+		})?
+		/ bitmap_chunk_bits;
 	if bitmap_mmr_leaf_count == 0 {
 		return Ok(0);
 	}

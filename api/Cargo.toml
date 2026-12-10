@@ -19,6 +19,7 @@ mwc_util = { path = "../util", version = "7.2.0" }
 thiserror.workspace = true
 
 [dev-dependencies]
+mwc_chain = { path = "../chain", version = "7.2.0", features = ["test-support"] }
 mwc_keychain = { path = "../keychain", version = "7.2.0" }
 
 [features]

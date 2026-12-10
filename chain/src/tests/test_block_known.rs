@@ -164,9 +164,19 @@ fn sync_headers_rejects_known_hash_with_different_header() {
 	mwc_util::init_test_logger().unwrap();
 	clean_output_dir(chain_dir);
 
-	let chain = mine_chain(chain_dir, 2);
+	let chain = mine_chain(chain_dir, 3);
 	let original = chain.get_header_by_height(1).unwrap();
+	let tip = chain.get_header_by_height(2).unwrap();
 	let original_hash = original.hash(0).unwrap();
+
+	// The canonical tip is known, but every preceding header must match too.
+	assert!(!chain
+		.sync_block_headers(&[original.clone(), tip.clone()], Options::SKIP_POW)
+		.unwrap());
+	assert!(matches!(
+		chain.sync_block_headers(&[tip.clone(), tip.clone()], Options::SKIP_POW),
+		Err(Error::InvalidBlocksSeries(_))
+	));
 
 	let mut conflicting = original.clone();
 	conflicting.timestamp = conflicting.timestamp + Duration::seconds(1);
@@ -174,13 +184,14 @@ fn sync_headers_rejects_known_hash_with_different_header() {
 	assert_ne!(conflicting, original);
 	assert_eq!(conflicting.hash(0).unwrap(), original_hash);
 
-	let base_time = crate::store::header_creation_time(&conflicting).unwrap();
-	let res = chain.sync_block_headers(&[conflicting], Options::SKIP_POW, base_time);
-	assert!(matches!(
-		res,
-		Err(Error::Block(block::Error::Other(ref s)))
-			if s == "known header hash matches a different header"
-	));
+	for batch in [vec![conflicting.clone()], vec![conflicting, tip]] {
+		let res = chain.sync_block_headers(&batch, Options::SKIP_POW);
+		assert!(matches!(
+			res,
+			Err(Error::Block(block::Error::Other(ref s)))
+				if s == "known header hash matches a different header"
+		));
+	}
 
 	clean_output_dir(chain_dir);
 }

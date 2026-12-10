@@ -15,10 +15,10 @@
 
 use crate::mwc::sync::sync_manager::SyncManager;
 use crate::mwc::sync::sync_utils::SyncRequestResponses;
-use mwc_chain::{self, SyncState, SyncStatus};
+use mwc_chain::{self, NodeSyncStatus, SyncStatus};
 use mwc_crates::chrono::Utc;
 use mwc_crates::log::{debug, error, info, warn};
-use mwc_p2p::{Capabilities, Peer, Peers};
+use mwc_p2p::{Peer, Peers};
 use mwc_util::StopState;
 use std::sync::Arc;
 use std::thread;
@@ -27,7 +27,7 @@ use std::time;
 const SYNC_LOOP_INTERVAL_MS: u64 = 200;
 
 pub fn run_sync(
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	peers: Arc<Peers>,
 	chain: Arc<mwc_chain::Chain>,
 	stop_state: Arc<StopState>,
@@ -42,7 +42,7 @@ pub fn run_sync(
 }
 
 pub struct SyncRunner {
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	peers: Arc<Peers>,
 	chain: Arc<mwc_chain::Chain>,
 	stop_state: Arc<StopState>,
@@ -51,7 +51,7 @@ pub struct SyncRunner {
 
 impl SyncRunner {
 	fn new(
-		sync_state: Arc<SyncState>,
+		sync_state: Arc<NodeSyncStatus>,
 		peers: Arc<Peers>,
 		chain: Arc<mwc_chain::Chain>,
 		stop_state: Arc<StopState>,
@@ -67,15 +67,9 @@ impl SyncRunner {
 	}
 
 	fn wait_for_min_peers(&self) -> Result<(), mwc_chain::Error> {
-		let wait_secs = if let SyncStatus::AwaitingPeers = self.sync_state.status() {
-			30
-		} else {
-			3
-		};
-
+		let timeout = self.sync_state.get_status().initial_peer_wait_timeout();
 		let head = self.chain.head()?;
-
-		let mut n = 0;
+		let start = time::Instant::now();
 		const MIN_PEERS: usize = 3;
 		loop {
 			if self.stop_state.is_stopped() {
@@ -95,15 +89,11 @@ impl SyncRunner {
 				MIN_PEERS, wp
 			);
 
-			// exit loop when:
-			// * we have more than MIN_PEERS more_or_same_work peers
-			// * we are synced already, e.g. mwc was quickly restarted
-			// * timeout
-			if wp >= MIN_PEERS || n > wait_secs {
+			let remaining = timeout.saturating_sub(start.elapsed());
+			if wp >= MIN_PEERS || remaining.is_zero() {
 				break;
 			}
-			thread::sleep(time::Duration::from_secs(1));
-			n += 1;
+			thread::sleep(remaining.min(time::Duration::from_secs(1)));
 		}
 		Ok(())
 	}
@@ -140,16 +130,17 @@ impl SyncRunner {
 				let peers: Vec<Arc<Peer>> = self.peers.iter().connected().into_iter().collect();
 				info!("Has connected peers: {}", peers.len());
 				for p in peers {
-					let last_seen_seconds_ago = (Utc::now() - p.info.last_seen()).num_seconds();
-					let (height, difficulty) = p.info.get_height_and_difficulty();
+					let last_seen_seconds_ago =
+						(Utc::now() - p.get_info().last_seen()).num_seconds();
+					let (height, difficulty) = p.get_info().get_height_and_difficulty();
 					info!(
 						"Peer: {:?} {:?} H:{}  Diff:{} Cap: {} BFee: {}  Last seen (sec): {}",
-						p.info.addr,
-						p.info.direction,
+						p.get_info().addr,
+						p.get_info().direction,
 						height,
 						difficulty.to_num(),
-						p.info.capabilities.bits(),
-						p.info.tx_base_fee,
+						p.get_info().capabilities.bits(),
+						p.get_info().tx_base_fee,
 						last_seen_seconds_ago,
 					);
 				}
@@ -162,22 +153,30 @@ impl SyncRunner {
 				continue;
 			}
 			// The coordinator completes PIBD before running regular header/body sync.
-			let sync_reponse = match self.sync_manager.sync_request(&self.peers) {
+			let sync_response = match self.sync_manager.sync_request(&self.peers) {
 				Ok(resp) => resp,
 				Err(e) => {
 					error!("Sync request error: {}", e);
 					continue;
 				}
 			};
-			debug!("sync_manager responsed with {:?}", sync_reponse);
+			debug!("sync_manager responded with {:?}", sync_response);
 
-			let prev_state = self.sync_state.status();
-			match sync_reponse.response {
+			// SyncDone clears the required capabilities.
+			self.peers
+				.set_required_peer_capabilities(sync_response.peers_capabilities);
+			let prev_state = self.sync_state.get_status();
+			match sync_response.response {
 				SyncRequestResponses::WaitingForPeers => {
 					info!("Waiting for the peers");
-					self.sync_state.update(SyncStatus::AwaitingPeers);
-					self.peers
-						.set_boost_peers_capabilities(sync_reponse.peers_capabilities);
+					// Only terminal shutdown can reject AwaitingPeers.
+					if self
+						.sync_state
+						.update_status(SyncStatus::AwaitingPeers)
+						.is_err()
+					{
+						break;
+					}
 					// Spend some extra time, not to flood logs
 					for _ in 0..5 {
 						if !self.stop_state.is_stopped() {
@@ -187,19 +186,12 @@ impl SyncRunner {
 				}
 				SyncRequestResponses::Syncing
 				| SyncRequestResponses::WaitingForHeaders
-				| SyncRequestResponses::WaitingForHeadersHash => {
-					//debug_assert!(self.sync_state.is_syncing());
-					self.peers
-						.set_boost_peers_capabilities(sync_reponse.peers_capabilities);
-				}
+				| SyncRequestResponses::WaitingForHeadersHash => {}
 				SyncRequestResponses::HasMoreHeadersToApply => {
 					debug!("Has more headers to apply, will continue soon");
-					self.peers
-						.set_boost_peers_capabilities(sync_reponse.peers_capabilities);
 					sleep_time = SYNC_LOOP_INTERVAL_MS;
 				}
 				SyncRequestResponses::SyncDone => {
-					self.sync_state.update(SyncStatus::NoSync);
 					// Report the current tip on each completed outer pass. The polling
 					// loop below spaces these messages about 20 seconds apart while synced.
 					match self.chain.head() {
@@ -214,18 +206,11 @@ impl SyncRunner {
 							error
 						),
 					}
-					// reset the boost mode
-					self.peers
-						.set_boost_peers_capabilities(Capabilities::UNKNOWN);
-
 					if self.stop_state.is_stopped() {
 						break;
 					}
 
-					if let Err(e) = self
-						.chain
-						.compact(Some(self.sync_state.clone()), self.stop_state.clone())
-					{
+					if let Err(e) = self.chain.compact(self.stop_state.clone()) {
 						if matches!(e, mwc_chain::Error::Stopped) {
 							debug!("Compact chain stopped during shutdown");
 							break;
@@ -251,17 +236,16 @@ impl SyncRunner {
 				response @ (SyncRequestResponses::HeadersHashReady
 				| SyncRequestResponses::HeadersPibdReady
 				| SyncRequestResponses::HeadersReady
-				| SyncRequestResponses::StatePibdReady
-				| SyncRequestResponses::BodyReady) => {
+				| SyncRequestResponses::StatePibdReady) => {
 					debug_assert!(false);
 					error!(
 						"sync_manager returned internal sync response {:?}: {}",
-						response, sync_reponse.message
+						response, sync_response.message
 					);
 				}
 			}
 
-			let new_state = self.sync_state.status();
+			let new_state = self.sync_state.get_status();
 			if prev_state != new_state {
 				info!(
 					"Sync status was changed from {:?}  to  {:?}",

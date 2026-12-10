@@ -43,7 +43,7 @@ use crate::mining::mine_block;
 use crate::Error;
 use crate::ServerTxPool;
 use mwc_api::client::HttpClient;
-use mwc_chain::{self, SyncState};
+use mwc_chain::{self, NodeSyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::Block;
 use mwc_core::global;
@@ -513,7 +513,7 @@ fn ensure_rpc_method_authorized(
 struct Handler {
 	id: String,
 	workers: Arc<WorkersList>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	stop_state: Arc<StopState>,
 	chain: Arc<mwc_chain::Chain>,
 	current_state: Arc<RecursiveRwLock<State>>,
@@ -635,7 +635,7 @@ impl Handler {
 			}
 			"keepalive" => self.handle_keepalive(),
 			"getjobtemplate" => {
-				if self.sync_state.is_syncing() {
+				if self.sync_state.get_status().is_syncing() {
 					Err(RpcError::node_is_syncing())
 				} else {
 					self.handle_getjobtemplate()
@@ -1150,10 +1150,10 @@ impl Handler {
 			})?;
 			let latest_hash = head.last_block_h;
 
-			// Build a new block if there is at least one worker and
-			// There is a new block on the chain or its time to rebuild
-			// the current one to include new transactions
-			if current_hash != latest_hash || Instant::now() >= block_rebuild_deadline {
+			// While syncing, skip new jobs but keep worker maintenance running.
+			if !self.sync_state.get_status().is_syncing()
+				&& (current_hash != latest_hash || Instant::now() >= block_rebuild_deadline)
+			{
 				{
 					debug!("resend updated block");
 					let wallet_listener_url = if !config.burn_reward {
@@ -1325,7 +1325,8 @@ impl Handler {
 						}
 
 						if enforce_login_timeout
-							&& w.login.is_none() && !w.authenticated
+							&& w.login.is_none()
+							&& !w.authenticated
 							&& w.create_time.elapsed() > login_timeout
 						{
 							let Some(w) = self
@@ -1699,7 +1700,7 @@ pub struct StratumServer {
 	config: StratumServerConfig,
 	chain: Arc<mwc_chain::Chain>,
 	pub tx_pool: ServerTxPool,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	stop_state: Arc<StopState>,
 	stratum_stats: Arc<StratumStats>,
 	ip_pool: Arc<connections::StratumIpPool>,
@@ -1715,7 +1716,7 @@ impl StratumServer {
 		tx_pool: ServerTxPool,
 		stratum_stats: Arc<StratumStats>,
 		ip_pool: Arc<connections::StratumIpPool>,
-		sync_state: Arc<SyncState>,
+		sync_state: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
 	) -> StratumServer {
 		StratumServer {
@@ -1879,7 +1880,7 @@ impl StratumServer {
 		report_startup_status(&mut startup_status_tx, Ok(()));
 
 		// Initial Loop. Waiting node complete syncing
-		while self.sync_state.is_syncing() && !self.stop_state.is_stopped() {
+		while self.sync_state.get_status().is_syncing() && !self.stop_state.is_stopped() {
 			thread::sleep(Duration::from_millis(50));
 		}
 
@@ -2000,7 +2001,7 @@ mod tests {
 			let handler = Handler {
 				id: "share-test".into(),
 				workers: Arc::new(WorkersList::new(Arc::new(StratumStats::default()))),
-				sync_state: Arc::new(SyncState::new()),
+				sync_state: Arc::new(NodeSyncStatus::new(false)),
 				stop_state: Arc::new(StopState::new()),
 				chain,
 				current_state: Arc::new(RecursiveRwLock::new(state)),

@@ -427,7 +427,9 @@ impl DandelionEpoch {
 		self.relay_peer = peers
 			.iter()
 			.filter(move |p| {
-				p.is_connected() && p.info.is_outbound() && p.info.tx_base_fee <= my_fee_base
+				p.is_connected()
+					&& p.get_info().is_outbound()
+					&& p.get_info().tx_base_fee <= my_fee_base
 			})
 			.choose_random();
 
@@ -436,7 +438,7 @@ impl DandelionEpoch {
 		let mut rng = rng();
 		self.is_stem = rng.random_range(0..100) < stem_probability;
 
-		let addr = self.relay_peer.clone().map(|p| p.info.addr.clone());
+		let addr = self.relay_peer.clone().map(|p| p.get_info().addr.clone());
 		info!(
 			"DandelionEpoch: next_epoch: is_stem: {} ({}%), relay: {:?}",
 			self.is_stem, stem_probability, addr
@@ -461,7 +463,7 @@ impl DandelionEpoch {
 			if !peer.is_connected() {
 				info!(
 					"DandelionEpoch: relay_peer: {:?} not connected, choosing a new one.",
-					peer.info.addr
+					peer.get_info().addr
 				);
 				update_relay = true;
 			}
@@ -474,12 +476,14 @@ impl DandelionEpoch {
 			self.relay_peer = peers
 				.iter()
 				.filter(move |p| {
-					p.is_connected() && p.info.is_outbound() && p.info.tx_base_fee <= my_fee_base
+					p.is_connected()
+						&& p.get_info().is_outbound()
+						&& p.get_info().tx_base_fee <= my_fee_base
 				})
 				.choose_random();
 			info!(
 				"DandelionEpoch: relay_peer: new peer chosen: {:?}",
-				self.relay_peer.clone().map(|p| p.info.addr.clone())
+				self.relay_peer.clone().map(|p| p.get_info().addr.clone())
 			);
 		}
 

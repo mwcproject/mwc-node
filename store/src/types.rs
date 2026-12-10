@@ -1370,7 +1370,7 @@ mod tests {
 
 	#[test]
 	fn clean_flush_preserves_files_while_append_and_rewind_are_persisted() {
-		use mwc_crates::filetime::{set_file_mtime, FileTime};
+		use std::time::{Duration, UNIX_EPOCH};
 		for variable_size in [false, true] {
 			let dir = mwc_crates::tempfile::tempdir().unwrap();
 			let path = dir.path().join("data.bin");
@@ -1389,19 +1389,21 @@ mod tests {
 			if variable_size {
 				paths.push(path.with_extension("size"));
 			}
-			let old_time = FileTime::from_unix_time(1, 0);
+			let old_time = UNIX_EPOCH + Duration::from_secs(1);
 			for path in &paths {
-				set_file_mtime(path, old_time).unwrap();
+				fs::File::options()
+					.write(true)
+					.open(path)
+					.unwrap()
+					.set_modified(old_time)
+					.unwrap();
 			}
 			file.flush().unwrap();
 			drop(file);
 			let mut file = test_file(&path, variable_size);
 			file.flush().unwrap();
 			for path in &paths {
-				assert_eq!(
-					FileTime::from_last_modification_time(&fs::metadata(path).unwrap()),
-					old_time
-				);
+				assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), old_time);
 			}
 			assert!(file.read(1).unwrap().is_some());
 			file.rewind(1).unwrap();

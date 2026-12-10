@@ -18,7 +18,7 @@ use mwc_chain::txhashset::StateSegment;
 use mwc_chain::txhashset::{Desegmenter, HeaderHashesDesegmenter};
 use mwc_chain::types::NoopAdapter;
 use mwc_chain::types::HEADERS_PER_BATCH;
-use mwc_chain::{Error, Options, SyncState};
+use mwc_chain::{Error, NodeSyncStatus, Options};
 use mwc_core::core::{
 	hash::{Hash, Hashed},
 	pmmr::segment::{Segment, SegmentIdentifier, SegmentType},
@@ -223,9 +223,8 @@ impl DesegmenterRequestor {
 		let headers = ((start + 1)..=(start + HEADERS_PER_BATCH as u64).min(target))
 			.map(|height| src_chain.get_header_by_height(height).unwrap())
 			.collect::<Vec<_>>();
-		let time = crate::store::header_creation_time(headers.last().unwrap()).unwrap();
 		self.chain
-			.sync_block_headers(&headers, Options::NONE, time)
+			.sync_block_headers(&headers, Options::NONE)
 			.unwrap();
 		false
 	}
@@ -293,7 +292,7 @@ impl DesegmenterRequestor {
 	}
 
 	pub fn validate_complete_state(&self, desegmenter: &Desegmenter) {
-		let status = Arc::new(SyncState::new());
+		let status = Arc::new(NodeSyncStatus::new(false));
 		let stop_state = Arc::new(StopState::new());
 
 		desegmenter.check_update_leaf_set_state().unwrap();
@@ -477,10 +476,8 @@ fn test_chain_validation() {
 			);
 
 			if !headers.is_empty() {
-				let base_time =
-					crate::store::header_creation_time(headers.last().unwrap()).unwrap();
 				dst_chain
-					.sync_block_headers(&headers, Options::NONE, base_time)
+					.sync_block_headers(&headers, Options::NONE)
 					.unwrap();
 				headers_are_done = false;
 			} else {

@@ -24,15 +24,15 @@
 use crate::codec::{Codec, BODY_IO_TIMEOUT};
 use crate::msg::{write_message, Consumed, Message, Msg};
 use crate::tor::tcp_data_stream::TcpDataStream;
+use crate::tracker::Tracker;
 use crate::types::Error;
-use mwc_chain::SyncState;
+use mwc_chain::NodeSyncStatus;
 use mwc_core::ser::ProtocolVersion;
 use mwc_crates::crossbeam;
 use mwc_crates::crossbeam::channel::{RecvTimeoutError, TryRecvError};
 use mwc_crates::log::{debug, error, info, trace, warn};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
-use mwc_util::RateCounter;
 use std::any::Any;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,13 +251,6 @@ impl ConnHandle {
 	}
 }
 
-#[cfg(test)]
-pub(crate) fn disconnected_test_handles() -> (ConnHandle, StopHandle) {
-	let (send, stop, receiver) = test_handles();
-	drop(receiver);
-	(send, stop)
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_handles() -> (ConnHandle, StopHandle, crossbeam::channel::Receiver<Msg>) {
 	let (send_tx, send_rx) = crossbeam::channel::bounded(SEND_CHANNEL_CAP);
@@ -274,32 +267,6 @@ pub(crate) fn test_handles() -> (ConnHandle, StopHandle, crossbeam::channel::Rec
 	)
 }
 
-pub struct Tracker {
-	/// Bytes we've sent.
-	pub sent_bytes: Arc<RecursiveRwLock<RateCounter>>,
-	/// Bytes we've received.
-	pub received_bytes: Arc<RecursiveRwLock<RateCounter>>,
-}
-
-impl Tracker {
-	pub fn new() -> Tracker {
-		let received_bytes = Arc::new(RecursiveRwLock::new(RateCounter::new()));
-		let sent_bytes = Arc::new(RecursiveRwLock::new(RateCounter::new()));
-		Tracker {
-			received_bytes,
-			sent_bytes,
-		}
-	}
-
-	pub fn inc_received(&self, size: u64) {
-		self.received_bytes.write().inc(size);
-	}
-
-	pub fn inc_sent(&self, size: u64) {
-		self.sent_bytes.write().inc(size);
-	}
-}
-
 /// Start listening on the provided connection and wraps it. Does not hang
 /// the current thread, instead just returns a future and the Connection
 /// itself.
@@ -308,9 +275,9 @@ pub fn listen<H>(
 	version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
-	tracker: Arc<Tracker>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	peer_name: String,
+	tracker: &Arc<RecursiveRwLock<Tracker>>,
 	handler: H,
 ) -> io::Result<(ConnHandle, StopHandle)>
 where
@@ -333,9 +300,9 @@ where
 		handler,
 		send_rx,
 		stopped.clone(),
-		tracker,
 		sync_state,
 		peer_name,
+		tracker,
 	)?;
 
 	Ok((
@@ -357,9 +324,9 @@ fn poll<H>(
 	handler: H,
 	send_rx: crossbeam::channel::Receiver<Msg>,
 	stopped: Arc<AtomicBool>,
-	tracker: Arc<Tracker>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	peer_name: String,
+	tracker: &Arc<RecursiveRwLock<Tracker>>,
 ) -> io::Result<(JoinHandle<Result<(), Error>>, JoinHandle<Result<(), Error>>)>
 where
 	H: MessageHandler,
@@ -367,8 +334,6 @@ where
 	// Split out tcp stream out into separate reader/writer halves.
 	let reader_stopped = stopped.clone();
 
-	let reader_tracker = tracker.clone();
-	let writer_tracker = tracker;
 	let writer_stopped = stopped.clone();
 
 	let (reader, mut writer) = conn
@@ -376,6 +341,7 @@ where
 		.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 	let peer_name1 = peer_name.clone();
 	let peer_name_for_cleanup = peer_name.clone();
+	let tracker1 = tracker.clone();
 
 	let reader_thread = thread::Builder::new()
 		.name(format!("peer_read_{}", peer_name1))
@@ -425,9 +391,9 @@ where
 				}
 
 				// During sync process we don't want to ban peers because of abuse. It is expected to maintain high traffic for fast sync
-				if !sync_state.is_syncing() {
+				if !sync_state.get_status().is_syncing() {
 					// increase the appropriate counter
-					reader_tracker.inc_received(bytes_read as u64)
+					tracker1.write().inc_received(bytes_read as u64)
 				}
 
 				let message = match try_return!(next, "read income message", peer_name1) {
@@ -477,6 +443,7 @@ where
 			Ok(())
 		})?;
 
+	let tracker2 = tracker.clone();
 	let writer_thread = match thread::Builder::new()
 		.name(format!("peer_write_{}", peer_name))
 		.spawn(move || -> Result<(), Error> {
@@ -493,7 +460,7 @@ where
 					match maybe_data {
 						Ok(data) => {
 							let written = try_return!(
-								write_message(&mut writer, &data, writer_tracker.clone()),
+								write_message(&mut writer, &data, Some(&tracker2)),
 								"write_message",
 								peer_name
 							);

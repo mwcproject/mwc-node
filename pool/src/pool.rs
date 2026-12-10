@@ -20,7 +20,7 @@ use crate::types::{BlockChain, PoolEntry, PoolError, TxSource};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::id::{ShortId, ShortIdentifiable};
 use mwc_core::core::transaction;
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 use mwc_core::core::Output;
 use mwc_core::core::{
 	Block, BlockHeader, BlockSums, Committed, HeaderVersion, Inputs, OutputFeatures,
@@ -2030,7 +2030,7 @@ impl Bucket {
 	}
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::transaction_pool::TransactionPool;

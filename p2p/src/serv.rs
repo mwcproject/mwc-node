@@ -19,6 +19,7 @@ use crate::peers::Peers;
 use crate::store::PeerStore;
 use crate::tor::arti;
 use crate::tor::tcp_data_stream::TcpDataStream;
+use crate::tracker_requests::RequestScheduler;
 use crate::types::PeerAddr::Onion;
 use crate::types::{
 	Capabilities, ChainAdapter, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan,
@@ -28,7 +29,7 @@ use crate::PeerAddr::Ip;
 use mwc_chain;
 use mwc_chain::txhashset::BitmapChunk;
 use mwc_chain::txhashset::Segmenter;
-use mwc_chain::SyncState;
+use mwc_chain::{NodeSyncStatus, SyncStatus};
 use mwc_core::core;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::{OutputIdentifier, Segment, SegmentIdentifier, TxKernel};
@@ -55,6 +56,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 /// P2P server implementation, handling bootstrapping to find and connect to
 /// peers, receiving connections from other peers and keep track of all of them.
@@ -64,11 +66,12 @@ pub struct Server {
 	tor_config: TorConfig,
 	capabilities: Capabilities,
 	pub peers: Arc<Peers>,
-	sync_state: Arc<SyncState>,
+	sync_state: Arc<NodeSyncStatus>,
 	stop_state: Arc<StopState>,
 	genesis: Hash,
 	db_root: String,
 	handshake: Arc<RecursiveRwLock<Option<Arc<Handshake>>>>,
+	request_scheduler: Arc<RecursiveRwLock<RequestScheduler>>,
 	context_id: u32,
 }
 
@@ -119,7 +122,7 @@ impl Server {
 		tor_config: &TorConfig,
 		adapter: Arc<dyn ChainAdapter>,
 		genesis: Hash,
-		sync_state: Arc<SyncState>,
+		sync_state: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
 	) -> Result<Server, Error> {
 		Ok(Server {
@@ -130,6 +133,7 @@ impl Server {
 				PeerStore::new(context_id, db_root)?,
 				adapter,
 				config,
+				sync_state.clone(),
 			)),
 			sync_state,
 			stop_state,
@@ -137,6 +141,7 @@ impl Server {
 			db_root: String::from(db_root),
 			handshake: Arc::new(RecursiveRwLock::new(None)),
 			context_id,
+			request_scheduler: Arc::new(RecursiveRwLock::new(RequestScheduler::new())),
 		})
 	}
 
@@ -266,6 +271,17 @@ impl Server {
 			handle_new_connection_callback,
 		);
 		result
+	}
+
+	pub fn request_scheduler(
+		&self,
+		id: &Option<u64>,
+		peer: &PeerAddr,
+		duration: &Duration,
+	) -> Option<(u64, Instant)> {
+		self.request_scheduler
+			.write()
+			.schedule(&id, peer, &duration)
 	}
 
 	fn read_tor_key_file(torkey_path: &Path) -> io::Result<Zeroizing<[u8; 64]>> {
@@ -428,7 +444,7 @@ impl Server {
 		)
 		.unwrap_or(usize::MAX)
 		.saturating_add(
-			usize::try_from(self.config.peer_max_outbound_count(true)).unwrap_or(usize::MAX),
+			usize::try_from(SyncStatus::MAX_OUTBOUND_PEERS_DURING_SYNC).unwrap_or(usize::MAX),
 		)
 		.saturating_add(10);
 		// This is a soft admission guard, not a strict live-map invariant.
@@ -606,7 +622,7 @@ impl Server {
 			return Err(e.into());
 		}
 
-		let persisted_banned = match self.peers.is_banned(&peer.info.addr) {
+		let persisted_banned = match self.peers.is_banned(&peer.get_info().addr) {
 			Ok(banned) => banned,
 			Err(e) => {
 				self.peers.remove_connected_if_same(&peer);
@@ -622,7 +638,7 @@ impl Server {
 			|| persisted_banned
 		{
 			self.peers.remove_connected_if_same(&peer);
-			let peer_addr = peer.info.addr.clone();
+			let peer_addr = peer.get_info().addr.clone();
 			// `start_listening` may already have spawned peer_read/peer_write.
 			// Route startup cancellation through the reaper so those threads are
 			// joined and any Tor read-half registration is released.
@@ -687,7 +703,7 @@ impl Server {
 		)
 		.unwrap_or(usize::MAX)
 		.saturating_add(
-			usize::try_from(self.config.peer_max_outbound_count(true)).unwrap_or(usize::MAX),
+			usize::try_from(SyncStatus::MAX_OUTBOUND_PEERS_DURING_SYNC).unwrap_or(usize::MAX),
 		)
 		.saturating_add(10);
 		// This is a soft admission guard, not a strict live-map invariant.
@@ -784,7 +800,7 @@ impl Server {
 
 	/// Check if server in syning state
 	pub fn is_syncing(&self) -> bool {
-		self.sync_state.is_syncing()
+		self.sync_state.get_status().is_syncing()
 	}
 
 	pub fn stop(&self) -> Result<(), Error> {
@@ -900,14 +916,14 @@ impl ChainAdapter for DummyAdapter {
 		&self,
 		_secp: &mut Secp256k1,
 		_cb: core::CompactBlock,
-		_peer_info: &PeerInfo,
+		_peer: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error> {
 		Ok(true)
 	}
 	fn header_received(
 		&self,
 		_bh: core::BlockHeader,
-		_peer_info: &PeerInfo,
+		_peer: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error> {
 		Ok(true)
 	}
@@ -915,7 +931,7 @@ impl ChainAdapter for DummyAdapter {
 		&self,
 		_secp: &mut Secp256k1,
 		_: core::Block,
-		_: &PeerInfo,
+		_: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error> {
 		Ok(true)
 	}
@@ -923,7 +939,7 @@ impl ChainAdapter for DummyAdapter {
 		&self,
 		_: &[core::BlockHeader],
 		_remaining: u64,
-		_: &PeerInfo,
+		_: &Arc<crate::Peer>,
 	) -> Result<(), mwc_chain::Error> {
 		Ok(())
 	}
@@ -1010,7 +1026,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_bitmap_segment(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_archive_header_hash: Hash,
 		_segment: Segment<BitmapChunk>,
 	) -> Result<(), mwc_chain::Error> {
@@ -1021,7 +1037,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_output_segment(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_archive_header_hash: Hash,
 		_segment: Segment<OutputIdentifier>,
 	) -> Result<(), mwc_chain::Error> {
@@ -1032,7 +1048,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_rangeproof_segment(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_archive_header_hash: Hash,
 		_segment: Segment<RangeProof>,
 	) -> Result<(), mwc_chain::Error> {
@@ -1043,7 +1059,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_kernel_segment(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_archive_header_hash: Hash,
 		_segment: Segment<TxKernel>,
 	) -> Result<(), mwc_chain::Error> {
@@ -1073,7 +1089,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_headers_hash_response(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_archive_height: u64,
 		_headers_hash_root: Hash,
 	) -> Result<(), mwc_chain::Error> {
@@ -1092,7 +1108,7 @@ impl ChainAdapter for DummyAdapter {
 
 	fn receive_header_hashes_segment(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_header_hashes_root: Hash,
 		_segment: Segment<Hash>,
 	) -> Result<(), mwc_chain::Error> {
@@ -1139,7 +1155,7 @@ fn stop_cancels_arti_context_for_tor_server() {
 		&TorConfig::arti_tor_config(),
 		Arc::new(DummyAdapter {}),
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		Arc::new(StopState::new()),
 	)
 	.unwrap();
@@ -1165,7 +1181,7 @@ fn stop_keeps_arti_context_for_non_tor_server() {
 		&TorConfig::no_tor_config(),
 		Arc::new(DummyAdapter {}),
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		Arc::new(StopState::new()),
 	)
 	.unwrap();

@@ -21,16 +21,17 @@ use mwc_crates::serde::{self, Deserialize, Serialize};
 use crate::error::Error;
 use mwc_core::core::hash::{Hash, Hashed, ZERO_HASH};
 use mwc_core::core::{Block, BlockHeader};
+use mwc_core::global;
 use mwc_core::pow::Difficulty;
 use mwc_core::ser::{self, Readable, Reader, Writeable, Writer};
-use mwc_crates::log::{debug, info};
-use mwc_crates::parking_lot::{RecursiveRwLock, RecursiveRwLockWriteGuard};
+use mwc_crates::log::{debug, error, info};
+use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::Commitment;
 use mwc_crates::secp::Secp256k1;
 use std::collections::HashSet;
 use std::convert::TryFrom;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 bitflags! {
 	/// Options for block validation
@@ -177,8 +178,7 @@ pub enum SyncStatus {
 	Initial,
 	/// Not syncing
 	NoSync,
-	/// Not enough peers to do anything yet, boolean indicates whether
-	/// we should wait at all or ignore and start ASAP
+	/// Waiting for enough suitable peers to continue synchronization.
 	AwaitingPeers,
 	/// Downloading block header hashes
 	HeaderHashSync {
@@ -194,7 +194,7 @@ pub enum SyncStatus {
 		start_height: u64,
 		/// current sync head
 		current_height: u64,
-		/// height of the most advanced peer
+		/// Height of the selected PIBD checkpoint.
 		target_height: u64,
 	},
 	/// Performing PIBD reconstruction of txhashset
@@ -264,73 +264,111 @@ pub enum SyncStatus {
 		archive_height: u64,
 		/// current node height
 		current_height: u64,
-		/// height of the most advanced peer
+		/// Target block height, based on the median peer height during peer sync.
 		highest_height: u64,
 	},
 	/// Shutdown
 	Shutdown,
 }
 
-/// Current sync state. Encapsulates the current SyncStatus.
-pub struct SyncState {
-	current: RecursiveRwLock<SyncStateData>,
-}
+impl SyncStatus {
+	/// The P2P admission guard also uses this ceiling outside sync.
+	pub const MAX_OUTBOUND_PEERS_DURING_SYNC: u32 = 28;
+	/// Startup and the fastest retries use the same connection interval.
+	pub const MIN_PEER_CONNECT_INTERVAL: Duration = Duration::from_secs(10);
+	/// Delay between connection checks when the node has enough peers.
+	pub const REGULAR_PEER_CONNECT_INTERVAL: Duration = Duration::from_secs(60);
 
-struct SyncStateData {
-	status: SyncStatus,
-	// Keep both baselines while header and body downloads run in parallel.
-	header_start: Option<u64>,
-	body_start: Option<u64>,
-}
-
-impl SyncState {
-	/// Return a new SyncState initialize to NoSync
-	pub fn new() -> SyncState {
-		SyncState {
-			current: RecursiveRwLock::new(SyncStateData {
-				status: SyncStatus::Initial,
-				header_start: None,
-				body_start: None,
-			}),
-		}
+	/// A node exactly ten blocks behind is still downloading.
+	pub fn is_near_tip(current_height: u64, target_height: u64) -> bool {
+		target_height.saturating_sub(current_height) < SYNC_STATUS_TIP_DISTANCE
 	}
 
-	/// Reset sync status to NoSync.
-	pub fn reset(&self) {
-		self.update(SyncStatus::NoSync);
-	}
-
-	/// Whether the current state matches any active syncing operation.
-	/// Note: This includes our "initial" state.
+	/// Whether normal node operations are restricted, including during startup.
 	pub fn is_syncing(&self) -> bool {
-		match self.current.read().status {
-			SyncStatus::NoSync => false,
-			SyncStatus::BodySync {
-				archive_height: _,
+		match *self {
+			Self::NoSync => false,
+			Self::BodySync {
 				current_height,
 				highest_height,
-			} => highest_height.saturating_sub(current_height) > SYNC_STATUS_TIP_DISTANCE,
+				..
+			} => !Self::is_near_tip(current_height, highest_height),
 			_ => true,
 		}
 	}
 
-	/// Check if headers download process is done. In this case it make sense to request more top headers
-	pub fn are_headers_done(&self) -> bool {
-		match self.current.read().status {
-			SyncStatus::Initial => false,
-			SyncStatus::HeaderHashSync {
-				completed_blocks: _,
-				total_blocks: _,
-			} => false,
-			SyncStatus::HeaderSync { .. } => false,
-			_ => true,
+	/// Apply sync peer limits until the download explicitly finishes.
+	fn uses_sync_peer_limits(&self) -> bool {
+		!matches!(self, Self::Initial | Self::NoSync | Self::Shutdown)
+	}
+
+	/// Preferred outbound count. None selects the regular P2P configuration.
+	pub fn preferred_outbound_peer_count(&self, context_id: u32) -> Option<u32> {
+		if !self.uses_sync_peer_limits() {
+			return None;
+		}
+		match self {
+			_ if !global::is_mainnet(context_id) => Some(8),
+			// Ten active body downloads and two spare outbound peers.
+			Self::BodySync { .. } => Some(12),
+			_ => Some(20),
+		}
+	}
+
+	/// Maximum outbound count. None selects the regular P2P configuration.
+	pub fn max_outbound_peer_count(&self) -> Option<u32> {
+		self.uses_sync_peer_limits()
+			.then_some(Self::MAX_OUTBOUND_PEERS_DURING_SYNC)
+	}
+
+	// Scale from the minimum to the regular interval, preserving whole-second scheduling.
+	fn cpu_adjusted_interval(minimum: Duration, regular: Duration, cpu_usage: f64) -> Duration {
+		let range = (regular - minimum).as_secs_f64();
+		minimum + Duration::from_secs((range * cpu_usage.clamp(0.0, 1.0)) as u64)
+	}
+
+	/// Monitor more often during sync or when short of peers. CPU usage is in 0..=1.
+	pub fn peer_monitor_interval(&self, has_enough_peers: bool, cpu_usage: f64) -> Duration {
+		let regular = Duration::from_secs(60);
+		if self.uses_sync_peer_limits() || !has_enough_peers {
+			Self::cpu_adjusted_interval(Duration::from_secs(12), regular, cpu_usage)
+		} else {
+			regular
+		}
+	}
+
+	/// Retry faster for two minutes after the required capabilities change.
+	/// Higher CPU usage slows retries to one minute.
+	pub fn peer_connect_interval(
+		&self,
+		since_capability_change: Option<Duration>,
+		cpu_usage: f64,
+	) -> Duration {
+		if self.uses_sync_peer_limits()
+			&& since_capability_change.is_some_and(|age| age < Duration::from_secs(120))
+		{
+			Self::cpu_adjusted_interval(
+				Self::MIN_PEER_CONNECT_INTERVAL,
+				Self::REGULAR_PEER_CONNECT_INTERVAL,
+				cpu_usage,
+			)
+		} else {
+			Self::REGULAR_PEER_CONNECT_INTERVAL
+		}
+	}
+
+	/// Maximum startup wait for outbound peers with at least our chain work.
+	pub fn initial_peer_wait_timeout(&self) -> Duration {
+		match self {
+			Self::AwaitingPeers => Duration::from_secs(30),
+			_ => Duration::from_secs(3),
 		}
 	}
 
 	/// Whether the node is in a long txhashset/header PMMR validation phase.
 	pub fn is_txhashset_validation(&self) -> bool {
 		matches!(
-			self.current.read().status,
+			self,
 			SyncStatus::ValidatingKernelsHistory { .. }
 				| SyncStatus::TxHashsetKernelsPosValidation { .. }
 				| SyncStatus::TxHashsetOutputPosIndexBuild { .. }
@@ -340,90 +378,199 @@ impl SyncState {
 				| SyncStatus::TxHashsetKernelsValidation { .. }
 		)
 	}
+}
 
-	/// Current syncing status
-	pub fn status(&self) -> SyncStatus {
-		self.current.read().status
+/// Shared synchronization status and the decision to skip further PIBD for this run.
+pub struct NodeSyncStatus {
+	status: RecursiveRwLock<SyncStatus>,
+	pibd_is_done: AtomicBool,
+	archive_mode: bool,
+}
+
+impl NodeSyncStatus {
+	/// Archive nodes download blocks directly, including after a manual reset.
+	pub fn new(archive_mode: bool) -> Self {
+		Self {
+			status: RecursiveRwLock::new(SyncStatus::Initial),
+			pibd_is_done: AtomicBool::new(archive_mode),
+			archive_mode,
+		}
 	}
 
-	/// Starting header height retained throughout the current download.
-	pub fn header_sync_start_height(&self) -> Option<u64> {
-		self.current.read().header_start
+	/// Return a copy without holding the lock across caller code.
+	pub fn get_status(&self) -> SyncStatus {
+		*self.status.read()
 	}
 
-	/// Starting body height retained throughout the current download.
-	pub fn body_sync_start_height(&self) -> Option<u64> {
-		self.current.read().body_start
+	/// PeerSync remains available across peer loss, even while awaiting peers.
+	pub fn is_state_ready(&self) -> bool {
+		self.pibd_is_done.load(Ordering::Acquire)
 	}
 
-	/// Update the syncing status
-	pub fn update(&self, new_status: SyncStatus) -> bool {
-		let status = self.current.write();
-		self.update_with_guard(new_status, status)
+	/// A manual chain-head reset allows non-archive nodes to use PIBD again.
+	pub fn reset(&self) -> Result<(), Error> {
+		let mut current = self.status.write();
+		if *current == SyncStatus::Shutdown {
+			return Err(Error::Other("Cannot reset sync after shutdown".into()));
+		}
+		*current = SyncStatus::AwaitingPeers;
+		self.pibd_is_done
+			.store(self.archive_mode, Ordering::Release);
+		drop(current);
+		info!("mwc-node sync status: {:?}", SyncStatus::AwaitingPeers);
+		Ok(())
 	}
 
-	fn update_with_guard(
-		&self,
-		mut new_status: SyncStatus,
-		mut state: RecursiveRwLockWriteGuard<SyncStateData>,
-	) -> bool {
+	/// Validate transitions under the same lock that serializes all readiness changes.
+	pub fn update_status(&self, mut new_status: SyncStatus) -> Result<(), Error> {
+		use SyncStatus::*;
+		let mut current = self.status.write();
+		let allowed = match new_status {
+			Initial => *current == Initial,
+			Shutdown | AwaitingPeers | NoSync => true,
+			// A running node follows new work in the background until it loses peers.
+			BodySync { .. } => *current != NoSync,
+			// Archive startup can build local indexes before peer discovery begins.
+			TxHashsetOutputPosIndexBuild { .. } | TxHashsetKernelPosIndexBuild { .. }
+				if self.archive_mode =>
+			{
+				matches!(
+					*current,
+					Initial
+						| TxHashsetOutputPosIndexBuild { .. }
+						| TxHashsetKernelPosIndexBuild { .. }
+				)
+			}
+			_ => !self.is_state_ready(),
+		};
+		if *current == Shutdown || !allowed {
+			let error = Error::Other(format!(
+				"Invalid sync transition from {:?} to {:?}",
+				*current, new_status
+			));
+			// Logging callbacks may read the sync status synchronously.
+			drop(current);
+			error!("{}", error);
+			return Err(error);
+		}
+		// Keep the starting height only for consecutive updates of the same phase.
 		match &mut new_status {
 			SyncStatus::HeaderSync {
 				start_height,
 				current_height,
 				..
 			} => {
-				let start = state.header_start.get_or_insert(*start_height);
-				*start = (*start).min(*current_height);
-				*start_height = *start;
+				if let SyncStatus::HeaderSync {
+					start_height: old, ..
+				} = *current
+				{
+					*start_height = old;
+				}
+				*start_height = (*start_height).min(*current_height);
 			}
 			SyncStatus::BodySync {
 				archive_height,
 				current_height,
 				..
 			} => {
-				let start = state.body_start.get_or_insert(*archive_height);
-				*start = (*start).min(*current_height);
-				*archive_height = *start;
+				if let SyncStatus::BodySync {
+					archive_height: old,
+					..
+				} = *current
+				{
+					*archive_height = old;
+				}
+				*archive_height = (*archive_height).min(*current_height);
 			}
-			SyncStatus::AwaitingPeers => (),
-			_ => {
-				state.header_start = None;
-				state.body_start = None;
-			}
+			_ => (),
 		}
-		if state.status == new_status {
-			return false;
+		if *current == new_status {
+			return Ok(());
 		}
-		state.status = new_status;
+		*current = new_status;
+		if matches!(new_status, NoSync | BodySync { .. }) && !self.is_state_ready() {
+			self.pibd_is_done.store(true, Ordering::Release);
+		}
 		// Logging callbacks may read the sync state synchronously.
-		drop(state);
+		drop(current);
 		// Sync status is needed for QT wallet sync tracking. Please keep this message as info
 		info!("mwc-node sync status: {:?}", new_status);
-		true
-	}
-
-	/// Update the syncing status if predicate f is satisfied
-	pub fn update_if<F>(&self, new_status: SyncStatus, f: F) -> bool
-	where
-		F: Fn(SyncStatus) -> bool,
-	{
-		let status = self.current.write();
-		if f(status.status) {
-			self.update_with_guard(new_status, status)
-		} else {
-			false
-		}
+		Ok(())
 	}
 }
 
 #[cfg(test)]
 mod sync_progress_tests {
-	use super::{SyncState, SyncStatus};
+	use super::{NodeSyncStatus, SyncStatus};
+	use std::time::Duration;
 
 	#[test]
-	fn download_baselines_survive_parallel_sync_and_peer_waits() {
-		let state = SyncState::new();
+	fn body_sync_and_peer_sync_share_the_tip_boundary() {
+		// Reaching a gap of nine allows normal operation. At ten we still need to sync.
+		for (target, near_tip) in [(99, true), (109, true), (110, false), (111, false)] {
+			let status = SyncStatus::BodySync {
+				archive_height: 0,
+				current_height: 100,
+				highest_height: target,
+			};
+			assert_eq!(SyncStatus::is_near_tip(100, target), near_tip);
+			assert_eq!(status.is_syncing(), !near_tip);
+		}
+	}
+
+	#[test]
+	fn peer_monitoring_depends_on_sync_status_and_available_peers() {
+		let waiting = SyncStatus::AwaitingPeers;
+		let running = SyncStatus::NoSync;
+		assert_eq!(waiting.initial_peer_wait_timeout(), Duration::from_secs(30));
+		assert_eq!(running.initial_peer_wait_timeout(), Duration::from_secs(3));
+
+		// A shortage speeds up monitoring even after sync. A full CPU cancels the speedup.
+		assert_eq!(
+			running.peer_monitor_interval(true, 0.0),
+			Duration::from_secs(60)
+		);
+		assert_eq!(
+			running.peer_monitor_interval(false, 0.0),
+			Duration::from_secs(12)
+		);
+		assert_eq!(
+			waiting.peer_monitor_interval(true, 0.5),
+			Duration::from_secs(36)
+		);
+		assert_eq!(
+			waiting.peer_monitor_interval(true, 1.0),
+			Duration::from_secs(60)
+		);
+	}
+
+	#[test]
+	fn faster_connection_retries_last_two_minutes_after_capability_change() {
+		let waiting = SyncStatus::AwaitingPeers;
+		let recent = Some(Duration::from_secs(119));
+		let regular = Duration::from_secs(60);
+		// Even late in the retry window, CPU usage alone determines the interval.
+		for (cpu, seconds) in [(0.0, 10), (0.5, 35), (1.0, 60)] {
+			assert_eq!(
+				waiting.peer_connect_interval(recent, cpu),
+				Duration::from_secs(seconds)
+			);
+		}
+		// The regular interval applies at 120 seconds, before any change, or outside sync.
+		assert_eq!(
+			waiting.peer_connect_interval(Some(Duration::from_secs(120)), 0.0),
+			regular
+		);
+		assert_eq!(waiting.peer_connect_interval(None, 0.0), regular);
+		assert_eq!(
+			SyncStatus::NoSync.peer_connect_interval(recent, 0.0),
+			regular
+		);
+	}
+
+	#[test]
+	fn download_start_is_preserved_only_during_an_uninterrupted_phase() {
+		let state = NodeSyncStatus::new(false);
 		let headers = |height| SyncStatus::HeaderSync {
 			start_height: height,
 			current_height: height,
@@ -434,53 +581,110 @@ mod sync_progress_tests {
 			current_height: height,
 			highest_height: 200,
 		};
-		state.update(headers(100));
-		state.update(bodies(50));
-		state.update(SyncStatus::AwaitingPeers);
-		state.update(headers(150));
+		// Consecutive header batches share the original starting height.
+		state.update_status(headers(100)).unwrap();
+		state.update_status(headers(150)).unwrap();
 		assert!(matches!(
-			state.status(),
+			state.get_status(),
 			SyncStatus::HeaderSync {
 				start_height: 100,
 				current_height: 150,
 				..
 			}
 		));
-		state.update(bodies(125));
+		// After waiting for peers, measure progress from the resumed height.
+		state.update_status(SyncStatus::AwaitingPeers).unwrap();
+		state.update_status(headers(160)).unwrap();
+		assert_eq!(state.get_status(), headers(160));
+
+		// Block progress starts at the applied block height and spans batches.
+		state.update_status(bodies(150)).unwrap();
+		state.update_status(bodies(175)).unwrap();
 		assert!(matches!(
-			state.status(),
+			state.get_status(),
 			SyncStatus::BodySync {
-				archive_height: 50,
-				current_height: 125,
+				archive_height: 150,
+				current_height: 175,
 				..
 			}
 		));
-		// A rewind cannot leave the baseline above the current height.
-		state.update(bodies(25));
-		assert!(matches!(
-			state.status(),
-			SyncStatus::BodySync {
-				archive_height: 25,
-				..
-			}
-		));
-		state.reset();
-		state.update(headers(180));
-		assert!(matches!(
-			state.status(),
-			SyncStatus::HeaderSync {
-				start_height: 180,
-				..
-			}
-		));
-		state.update(bodies(175));
-		assert!(matches!(
-			state.status(),
-			SyncStatus::BodySync {
-				archive_height: 175,
-				..
-			}
-		));
+		state.update_status(SyncStatus::AwaitingPeers).unwrap();
+		state.update_status(bodies(180)).unwrap();
+		assert_eq!(state.get_status(), bodies(180));
+
+		// A rewind cannot leave the starting height above the current height.
+		state.update_status(bodies(25)).unwrap();
+		assert_eq!(state.get_status(), bodies(25));
+		// Only a manual reset allows a new header download after PeerSync.
+		assert!(state.update_status(headers(180)).is_err());
+		assert_eq!(state.get_status(), bodies(25));
+		state.reset().unwrap();
+		state.update_status(headers(190)).unwrap();
+		assert_eq!(state.get_status(), headers(190));
+	}
+
+	#[test]
+	fn peer_loss_allows_body_sync_but_does_not_reopen_pibd() {
+		let state = NodeSyncStatus::new(false);
+		let download = SyncStatus::BodySync {
+			archive_height: 10,
+			current_height: 10,
+			highest_height: 100,
+		};
+		let snapshot = SyncStatus::TxHashsetPibd {
+			recieved_segments: 0,
+			total_segments: 100,
+		};
+		// A higher advertised target alone cannot restart a running node.
+		state.update_status(SyncStatus::NoSync).unwrap();
+		assert!(state.update_status(download).is_err());
+		assert!(state.update_status(snapshot).is_err());
+		assert_eq!(state.get_status(), SyncStatus::NoSync);
+
+		// Losing peers allows catch-up, retaining the validated state.
+		state.update_status(SyncStatus::AwaitingPeers).unwrap();
+		assert!(state.is_state_ready());
+		assert!(state.update_status(snapshot).is_err());
+		state.update_status(download).unwrap();
+		assert!(state.is_state_ready());
+		state.reset().unwrap();
+		assert!(!state.is_state_ready());
+		assert_eq!(state.get_status(), SyncStatus::AwaitingPeers);
+		state.update_status(snapshot).unwrap();
+	}
+
+	#[test]
+	fn archive_startup_can_build_indexes_but_reset_still_skips_pibd() {
+		let state = NodeSyncStatus::new(true);
+		let index = SyncStatus::TxHashsetKernelPosIndexBuild {
+			kernels: 0,
+			kernels_total: 1,
+		};
+		state.update_status(index).unwrap();
+		state.update_status(SyncStatus::AwaitingPeers).unwrap();
+		assert!(state.is_state_ready());
+		state.update_status(SyncStatus::NoSync).unwrap();
+		state.reset().unwrap();
+		assert!(state.is_state_ready());
+		assert!(state.update_status(index).is_err());
+		assert!(state
+			.update_status(SyncStatus::HeaderSync {
+				start_height: 0,
+				current_height: 0,
+				target_height: 100,
+			})
+			.is_err());
+	}
+
+	#[test]
+	fn shutdown_rejects_late_updates_and_manual_reset() {
+		let state = NodeSyncStatus::new(false);
+		state.update_status(SyncStatus::Shutdown).unwrap();
+		assert!(state.update_status(SyncStatus::NoSync).is_err());
+		assert!(state.update_status(SyncStatus::AwaitingPeers).is_err());
+		assert!(state.reset().is_err());
+		assert_eq!(state.get_status(), SyncStatus::Shutdown);
+		assert!(!state.is_state_ready());
 	}
 }
 
@@ -764,14 +968,14 @@ impl ser::Readable for Tip {
 /// importantly the broadcasting of blocks to our peers.
 pub trait ChainAdapter {
 	/// The blockchain pipeline has accepted this block as valid and added
-	/// it to our chain. `header_head` is from the same committed state as
-	/// `status`, so consumers can identify a block that completed body catch-up.
+	/// it to our chain. All blocks in a batch share the final committed
+	/// `body_head`, even when several blocks advanced the tip in sequence.
 	fn block_accepted(
 		&self,
 		secp: &mut Secp256k1,
 		block: &Block,
 		status: BlockStatus,
-		header_head: Tip,
+		body_head: Tip,
 	);
 
 	/// A sourced block reached a terminal processing error. Called after PMMR
@@ -791,7 +995,7 @@ impl ChainAdapter for NoopAdapter {
 		_secp: &mut Secp256k1,
 		_b: &Block,
 		_status: BlockStatus,
-		_header_head: Tip,
+		_body_head: Tip,
 	) {
 	}
 }

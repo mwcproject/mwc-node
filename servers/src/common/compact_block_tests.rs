@@ -4,17 +4,20 @@
 // A receive call can return true while waiting for a full block or its parent,
 // so assertions also check chain height, deferred body application, and persisted bans.
 // Run these tests from the repository root with:
-// cargo test -p mwc_servers --features test-support --offline --lib compact_block_tests
+// cargo test -p mwc_servers --offline --lib compact_block_tests
 
 use super::*;
+use crate::mwc::sync::TestPeerStatus;
 use mwc_chain::types::NoopAdapter;
 use mwc_core::core::{transaction, KernelFeatures, OutputFeatures, Weighting};
 use mwc_core::libtx::{build, reward, ProofBuilder};
 use mwc_core::{consensus, pow};
 use mwc_crates::chrono;
+use mwc_crates::crossbeam::channel::Receiver;
 use mwc_crates::secp::{ContextFlag, SecretKey};
 use mwc_crates::tempfile::TempDir;
 use mwc_keychain::{ExtKeychain, Keychain, SwitchCommitmentType};
+use mwc_p2p::msg::{Msg, Type};
 use mwc_p2p::store::PeerStore;
 use mwc_p2p::types::{Direction, PeerLiveInfo};
 use mwc_p2p::{Capabilities, ChainAdapter as _, P2PConfig, Peers};
@@ -23,6 +26,14 @@ use mwc_pool::{TransactionPool, TxSource};
 use mwc_util::StopState;
 
 type TestPool = TransactionPool<PoolToChainAdapter, NoopPoolAdapter>;
+
+fn assert_messages(receiver: &Receiver<Msg>, expected: &[Type]) {
+	let actual: Vec<_> = receiver
+		.try_iter()
+		.map(|msg| msg.message_type_for_test())
+		.collect();
+	assert_eq!(actual, expected);
+}
 
 // Each fixture has its own context and temporary chain/peer stores. It starts
 // at height 3, with the height-1 coinbase mature enough to spend. Using the real
@@ -37,7 +48,8 @@ struct Fixture {
 	adapter: Arc<NetToChainAdapter<PoolToChainAdapter, NoopPoolAdapter>>,
 	manager: Arc<SyncManager>,
 	peers: Arc<Peers>,
-	peer: PeerInfo,
+	peer: Arc<mwc_p2p::Peer>,
+	peer_messages: Receiver<Msg>,
 	history: Vec<core::Block>,
 	_chain_dir: TempDir,
 	_peer_dir: TempDir,
@@ -63,8 +75,8 @@ impl Fixture {
 		#[cfg(not(unix))]
 		let chain_dir = TempDir::new().unwrap();
 		let peer_dir = TempDir::new().unwrap();
-		let sync_state = Arc::new(SyncState::new());
-		sync_state.reset();
+		let sync_state = Arc::new(NodeSyncStatus::new(false));
+		sync_state.update_status(SyncStatus::NoSync).unwrap();
 		let pool_chain = Arc::new(PoolToChainAdapter::new());
 		let pool = Arc::new(RecursiveRwLock::new(TransactionPool::new(
 			context,
@@ -92,7 +104,7 @@ impl Fixture {
 		let adapter = Arc::new(
 			NetToChainAdapter::new(
 				context,
-				sync_state,
+				sync_state.clone(),
 				chain.clone(),
 				manager.clone(),
 				pool.clone(),
@@ -104,11 +116,12 @@ impl Fixture {
 			PeerStore::new(context, peer_dir.path().to_str().unwrap()).unwrap(),
 			adapter.clone(),
 			&P2PConfig::default(),
+			sync_state,
 		));
 		adapter.init(peers.clone()).unwrap();
-		chain_adapter.init(peers.clone(), manager.clone()).unwrap();
+		chain_adapter.init(peers.clone()).unwrap();
 		let peer = PeerInfo {
-			capabilities: Capabilities::BLOCK_EXTRA,
+			capabilities: Capabilities::BLOCK_EXTRA | Capabilities::HEADER_HIST,
 			user_agent: "compact-block-test".into(),
 			version: ProtocolVersion::local(),
 			addr: PeerAddr::Ip("127.0.0.1:3414".parse().unwrap()),
@@ -116,6 +129,7 @@ impl Fixture {
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(Difficulty::min()))),
 			tx_base_fee: 1,
 		};
+		let (peer, peer_messages) = mwc_p2p::Peer::connected_for_test(peer, context, peers.clone());
 		let mut fixture = Self {
 			context,
 			secp,
@@ -125,7 +139,8 @@ impl Fixture {
 			adapter,
 			manager,
 			peers,
-			peer,
+			peer: Arc::new(peer),
+			peer_messages,
 			history: vec![],
 			_chain_dir: chain_dir,
 			_peer_dir: peer_dir,
@@ -147,14 +162,14 @@ impl Fixture {
 		fixture
 	}
 
-	fn request_missing_bodies(
-		&self,
-	) -> mwc_crates::crossbeam::channel::Receiver<mwc_p2p::msg::Msg> {
-		let (peer, receiver) =
-			mwc_p2p::Peer::connected_for_test(self.peer.clone(), self.context, self.peers.clone());
-		self.peers.add_connected(Arc::new(peer)).unwrap();
+	// PeerSync requests bodies only after receiving the supplier's header page.
+	fn request_missing_bodies(&self, headers: &[core::BlockHeader]) -> Receiver<Msg> {
+		self.peers.add_connected(self.peer.clone()).unwrap();
 		self.manager.sync_request(&self.peers).unwrap();
-		receiver
+		assert_messages(&self.peer_messages, &[Type::GetHeaders]);
+		self.peers.headers_received(headers, 0, &self.peer).unwrap();
+		self.manager.sync_request(&self.peers).unwrap();
+		self.peer_messages.clone()
 	}
 
 	fn connect_peer_at(
@@ -162,17 +177,14 @@ impl Fixture {
 		port: u16,
 		direction: Direction,
 		tip: mwc_chain::Tip,
-	) -> (
-		Arc<mwc_p2p::Peer>,
-		mwc_crates::crossbeam::channel::Receiver<mwc_p2p::msg::Msg>,
-	) {
+	) -> (Arc<mwc_p2p::Peer>, Receiver<Msg>) {
 		let info = PeerInfo {
 			addr: PeerAddr::Ip(([127, 0, 0, 1], port).into()),
 			direction,
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(
 				tip.total_difficulty,
 			))),
-			..self.peer.clone()
+			..self.peer.get_info().clone()
 		};
 		info.update(tip.height, tip.total_difficulty);
 		let (peer, messages) =
@@ -273,7 +285,7 @@ impl Drop for Fixture {
 fn dropping_fixture_releases_connected_peers_and_chain() {
 	let (peers, adapter, manager, chain) = {
 		let fixture = Fixture::new(970_019);
-		let _messages = fixture.request_missing_bodies();
+		fixture.peers.add_connected(fixture.peer.clone()).unwrap();
 		(
 			Arc::downgrade(&fixture.peers),
 			Arc::downgrade(&fixture.adapter),
@@ -405,16 +417,21 @@ fn peer_head_stays_current_while_liveness_checks_are_deferred() {
 
 	// Validation defers peer eviction, but the advertised header still comes
 	// directly from the committed body head, keeping its height and work paired.
+	f.adapter.sync_state.reset().unwrap();
 	f.adapter
 		.sync_state
-		.update(SyncStatus::TxHashsetKernelsValidation {
+		.update_status(SyncStatus::TxHashsetKernelsValidation {
 			kernels: 0,
 			kernels_total: 1,
-		});
+		})
+		.unwrap();
 	assert!(f.peers.is_chain_liveness_deferred());
 	assert_eq!(f.peers.get_head().unwrap(), block.header);
 	// The cleanup grace period does not make the advertised head stale.
-	f.adapter.sync_state.update(SyncStatus::NoSync);
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::NoSync)
+		.unwrap();
 	assert!(f.peers.is_chain_liveness_deferred());
 	assert_eq!(f.peers.get_head().unwrap(), block.header);
 	// Expire the grace period without sleeping; peer liveness checks resume.
@@ -429,40 +446,53 @@ fn pong_updates_tip_and_sync_loop_starts_header_download_during_body_sync() {
 	let f = Fixture::new(1_934_023);
 	let head = f.chain.header_head().unwrap();
 	let difficulty = (head.total_difficulty + Difficulty::from_num(100)).unwrap();
-	let (peer, receiver) =
-		mwc_p2p::Peer::connected_for_test(f.peer.clone(), f.context, f.peers.clone());
-	assert!(!peer.info.capabilities.contains(Capabilities::HEADER_HIST));
+	let mut info = f.peer.get_info().clone();
+	info.capabilities |= Capabilities::BLOCK_HIST;
+	let (peer, receiver) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
+	assert!(peer
+		.get_info()
+		.capabilities
+		.contains(Capabilities::HEADER_HIST));
 	f.peers.add_connected(Arc::new(peer)).unwrap();
-	f.adapter.sync_state.update(SyncStatus::BodySync {
-		archive_height: 0,
-		current_height: head.height,
-		highest_height: head.height + 100,
-	});
-	assert!(f.adapter.sync_state.is_syncing());
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::AwaitingPeers)
+		.unwrap();
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::BodySync {
+			archive_height: 0,
+			current_height: head.height,
+			highest_height: head.height + 100,
+		})
+		.unwrap();
+	assert!(f.adapter.sync_state.get_status().is_syncing());
 
 	// Ping/Pong updates the live tip shared with the connected Peer.
-	f.peer.update(head.height + 100, difficulty);
+	f.peer.get_info().update(head.height + 100, difficulty);
 	assert_eq!(
-		f.peer.get_height_and_difficulty(),
+		f.peer.get_info().get_height_and_difficulty(),
 		(head.height + 100, difficulty)
 	);
 	// Lower work and equal work at a different height must not replace the best pair.
-	f.peer.update(head.height + 101, head.total_difficulty);
-	f.peer.update(head.height + 101, difficulty);
+	f.peer
+		.get_info()
+		.update(head.height + 101, head.total_difficulty);
+	f.peer.get_info().update(head.height + 101, difficulty);
 	assert_eq!(
-		f.peer.get_height_and_difficulty(),
+		f.peer.get_info().get_height_and_difficulty(),
 		(head.height + 100, difficulty)
 	);
-	assert_eq!(receiver.try_iter().count(), 0);
-	assert!(f.manager.header_download_for_test(&f.peer.addr).is_none());
+	assert!(receiver.is_empty());
 	let response = f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(receiver.try_iter().count(), 1);
+	assert_messages(&receiver, &[Type::GetHeaders]);
+	// The inbound peer can supply headers while we wait for an outbound height.
+	assert_eq!(f.adapter.sync_state.get_status(), SyncStatus::AwaitingPeers);
 	assert_eq!(
-		f.manager.header_download_for_test(&f.peer.addr),
-		Some((0, difficulty))
+		response.peers_capabilities,
+		Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA
 	);
-	assert_eq!(response.peers_capabilities, Capabilities::UNKNOWN);
-	assert_eq!(receiver.try_iter().count(), 0);
+	assert!(receiver.is_empty());
 }
 
 #[test]
@@ -473,7 +503,8 @@ fn sync_loop_selects_all_ahead_peers_after_pong_updates() {
 	for (index, extra_work) in [0, 100, 200, 200].into_iter().enumerate() {
 		// Convert the total: Difficulty::from_num(0) would add one unit of work.
 		let work = Difficulty::from_num(head.total_difficulty.to_num() + extra_work);
-		let mut info = f.peer.clone();
+		let mut info = f.peer.get_info().clone();
+		info.capabilities |= Capabilities::BLOCK_HIST;
 		info.addr = PeerAddr::Ip(([127, 0, 0, 1], 3530 + index as u16).into());
 		info.live_info = Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(work)));
 		info.update(head.height + extra_work, work);
@@ -483,54 +514,34 @@ fn sync_loop_selects_all_ahead_peers_after_pong_updates() {
 		suppliers.push((peer, receiver));
 	}
 	for (peer, _) in &suppliers {
-		let (height, difficulty) = peer.info.get_height_and_difficulty();
-		peer.info.update(height, difficulty);
+		let (height, difficulty) = peer.get_info().get_height_and_difficulty();
+		peer.get_info().update(height, difficulty);
 	}
-	assert!(suppliers
-		.iter()
-		.all(|(_, receiver)| receiver.try_iter().count() == 0));
+	assert!(suppliers.iter().all(|(_, receiver)| receiver.is_empty()));
 	f.manager.sync_request(&f.peers).unwrap();
-	for (index, (peer, receiver)) in suppliers.iter().enumerate() {
-		assert_eq!(receiver.try_iter().count(), usize::from(index >= 1));
-		assert_eq!(
-			f.manager
-				.header_download_for_test(&peer.info.addr)
-				.is_some(),
-			index >= 1
-		);
+	for (index, (_, receiver)) in suppliers.iter().enumerate() {
+		assert_messages(receiver, if index == 0 { &[] } else { &[Type::GetHeaders] });
 	}
 	f.manager.sync_request(&f.peers).unwrap();
-	assert!(suppliers
-		.iter()
-		.all(|(_, receiver)| receiver.try_iter().count() == 0));
-	assert!(f
-		.manager
-		.header_download_for_test(&suppliers[0].0.info.addr)
-		.is_none());
+	assert!(suppliers.iter().all(|(_, receiver)| receiver.is_empty()));
 
 	// A peer that moves ahead is picked up on the next pass, preserving existing downloads.
 	let announced = (head.total_difficulty + Difficulty::from_num(300)).unwrap();
-	suppliers[0].0.info.update(head.height + 300, announced);
-	assert_eq!(suppliers[0].1.try_iter().count(), 0);
+	suppliers[0]
+		.0
+		.get_info()
+		.update(head.height + 300, announced);
+	assert!(suppliers[0].1.is_empty());
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(suppliers[0].1.try_iter().count(), 1);
-	assert_eq!(
-		f.manager
-			.header_download_for_test(&suppliers[0].0.info.addr),
-		Some((0, announced))
-	);
-	for (peer, receiver) in &suppliers[1..] {
-		assert_eq!(receiver.try_iter().count(), 0);
-		assert!(f
-			.manager
-			.header_download_for_test(&peer.info.addr)
-			.is_some());
+	assert_messages(&suppliers[0].1, &[Type::GetHeaders]);
+	for (_, receiver) in &suppliers[1..] {
+		assert!(receiver.is_empty());
 	}
 }
 
 // A peer supplies the strongest header fork and then disappears. Truncating
 // strictly below the survivor's work must start its header download, replace
-// active body work while retaining old requests, and advance onto the survivor's branch.
+// the old body requests, and advance onto the survivor's branch.
 #[test]
 fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 	let mut f = Fixture::new(1_934_040);
@@ -547,7 +558,7 @@ fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 			.unwrap();
 	}
 	f.chain
-		.sync_block_headers(&abandoned, Options::NONE, 1000)
+		.sync_block_headers(&abandoned, Options::NONE)
 		.unwrap();
 	let strong_tip = f.chain.header_head().unwrap();
 	let other_dir = TempDir::new().unwrap();
@@ -575,7 +586,7 @@ fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(
 				tip.total_difficulty,
 			))),
-			..f.peer.clone()
+			..f.peer.get_info().clone()
 		};
 		info.update(tip.height, tip.total_difficulty);
 		let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
@@ -589,17 +600,23 @@ fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 	f.manager.truncate_header_head(&f.peers, false).unwrap();
 	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), strong_tip);
-	let requested = strong_messages.try_iter().count();
+	assert_messages(strong_messages, &[Type::GetHeaders]);
+	f.peers
+		.headers_received(&abandoned, 0, strong_peer)
+		.unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	let requested = strong_messages
+		.try_iter()
+		.inspect(|msg| {
+			assert_eq!(msg.message_type_for_test(), Type::GetBlock);
+		})
+		.count();
 	assert!((1..=6).contains(&requested));
-	let requested_hash = abandoned[requested - 1].hash(f.context).unwrap();
 	assert_eq!(other_messages.try_iter().count(), 0);
-	assert!(f
-		.manager
-		.has_block_request(&strong_peer.info.addr, &requested_hash));
 
 	// An alternative joins after the original body requests were assigned.
 	f.peers.add_connected(other_peer.clone()).unwrap();
-	f.peers.remove_connected(&strong_peer.info.addr);
+	f.peers.remove_connected(&strong_peer.get_info().addr);
 	f.manager.truncate_header_head(&f.peers, false).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), strong_tip);
 	let (_behind, _behind_messages) = f.connect_peer_at(3542, Direction::OutboundTor, body);
@@ -608,18 +625,7 @@ fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 	assert_eq!(f.chain.head().unwrap(), body);
 	assert_eq!(f.chain.header_head().unwrap().height, 4);
 	assert!(f.chain.header_head().unwrap().total_difficulty < other_tip.total_difficulty);
-	assert!(f
-		.manager
-		.has_block_request(&strong_peer.info.addr, &requested_hash));
-	assert_eq!(
-		other_messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::GetHeaders
-	);
-	assert_eq!(other_messages.try_iter().count(), 0);
-	assert!(f
-		.manager
-		.header_download_for_test(&other_peer.info.addr)
-		.is_some());
+	assert_messages(&other_messages, &[Type::GetHeaders]);
 
 	// The survivor is temporarily above our known headers. Another poll must
 	// preserve both the selected prefix and its already outstanding request.
@@ -634,54 +640,27 @@ fn unsupported_headers_switch_to_the_remaining_peers_branch() {
 		.chain(bodies.iter())
 		.map(|block| block.header.clone())
 		.collect();
-	other_peer.receive_headers_for_test(&response, 0).unwrap();
+	f.peers.headers_received(&response, 0, &other_peer).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), other_tip);
-	let mut requests = Vec::new();
+	assert_messages(other_messages, &[Type::GetBlock; 2]);
 	for block in bodies {
-		// The resource limit may allow only one body at a time. Refill on each
-		// pass and check that the replacement branch supplies both in order.
-		f.manager.truncate_header_head(&f.peers, false).unwrap();
-		f.manager.sync_request(&f.peers).unwrap();
-		requests.extend(
-			other_messages
-				.try_iter()
-				.map(|message| message.message_type_for_test()),
-		);
-		assert!(f
-			.manager
-			.has_block_request(&strong_peer.info.addr, &requested_hash));
-		assert!(f
-			.manager
-			.has_block_request(&other_peer.info.addr, &block.hash(f.context).unwrap()));
 		assert!(f
 			.peers
-			.block_received(&mut f.secp, block, &other_peer.info)
+			.block_received(&mut f.secp, block, other_peer)
 			.unwrap());
 	}
-	assert_eq!(requests, vec![mwc_p2p::msg::Type::GetBlock; 2]);
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.head().unwrap(), other_tip);
 	assert_eq!(f.chain.header_head().unwrap(), other_tip);
-	// A delayed response still completes its original request after the replacement
-	// branch has caught up, without changing the successfully synchronized heads.
+	// The disconnected peer's reply cannot enter the replacement download.
 	let late = strong
 		.get_block_for_header(&abandoned[requested - 1])
 		.unwrap();
-	assert!(f
-		.manager
-		.receive_block(&mut f.secp, &late, &strong_peer.info, false)
-		.unwrap());
-	assert!(!f
-		.manager
-		.has_block_request(&strong_peer.info.addr, &requested_hash));
+	assert!(!f.manager.receive_block(&late, strong_peer).unwrap());
 	assert_eq!(f.chain.head().unwrap(), other_tip);
 	assert_eq!(f.chain.header_head().unwrap(), other_tip);
-	assert!(!f.peers.is_banned(&other_peer.info.addr).unwrap());
-	assert_eq!(
-		f.chain
-			.get_header_progress_time(&strong_tip.last_block_h)
-			.unwrap(),
-		1000
-	);
+	assert!(!f.peers.is_banned(&other_peer.get_info().addr).unwrap());
 	assert!(f.chain.get_block_header(&strong_tip.last_block_h).is_ok());
 }
 
@@ -741,18 +720,17 @@ fn unsupported_headers_fall_back_to_body_only_after_snapshot_validation() {
 				advertised,
 			));
 		}
-		let status = Arc::new(SyncState::new());
+		let status = Arc::new(NodeSyncStatus::new(false));
 		let pending = SyncManager::new(f.chain.clone(), status.clone(), Arc::new(StopState::new()));
 		pending.truncate_header_head(&f.peers, false).unwrap();
 		assert_eq!(f.chain.header_head().unwrap(), abandoned);
-		status.reset();
-		let validating =
-			SyncManager::new(f.chain.clone(), status.clone(), Arc::new(StopState::new()));
-		status.update(SyncStatus::ValidatingKernelsHistory {
-			headers: 0,
-			headers_total: 4,
-		});
-		validating.truncate_header_head(&f.peers, false).unwrap();
+		status
+			.update_status(SyncStatus::ValidatingKernelsHistory {
+				headers: 0,
+				headers_total: 4,
+			})
+			.unwrap();
+		pending.truncate_header_head(&f.peers, false).unwrap();
 		assert_eq!(f.chain.header_head().unwrap(), abandoned);
 
 		f.manager.truncate_header_head(&f.peers, false).unwrap();
@@ -782,29 +760,31 @@ fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
 
 	// A fresh sync session has no peers and has not established state readiness.
 	// The ordinary loop must still preserve headers while PIBD is pending.
-	let status = Arc::new(SyncState::new());
-	status.update(SyncStatus::AwaitingPeers);
+	let status = Arc::new(NodeSyncStatus::new(false));
+	status.update_status(SyncStatus::AwaitingPeers).unwrap();
 	let manager = SyncManager::new(f.chain.clone(), status.clone(), Arc::new(StopState::new()));
-	assert!(!manager.state_is_ready());
+	assert!(!status.is_state_ready());
 	manager.truncate_header_head(&f.peers, false).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), abandoned);
 
 	// Even the startup call must not change headers during active validation.
-	status.update(SyncStatus::ValidatingKernelsHistory {
-		headers: 0,
-		headers_total: abandoned.height,
-	});
+	status
+		.update_status(SyncStatus::ValidatingKernelsHistory {
+			headers: 0,
+			headers_total: abandoned.height,
+		})
+		.unwrap();
 	manager.truncate_header_head(&f.peers, true).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), abandoned);
 
 	// Before peer discovery/PIBD begins, startup can release the unsupported tip.
 	// It changes header selection, preserves bodies and stored headers, and does
 	// not authorize ordinary downloads before the state-readiness checks run.
-	status.update(SyncStatus::AwaitingPeers);
+	status.update_status(SyncStatus::AwaitingPeers).unwrap();
 	manager.truncate_header_head(&f.peers, true).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), body);
 	assert_eq!(f.chain.head().unwrap(), body);
-	assert!(!manager.state_is_ready());
+	assert!(!status.is_state_ready());
 	assert_eq!(
 		f.chain.get_block_header(&abandoned.last_block_h).unwrap(),
 		block.header
@@ -822,13 +802,24 @@ fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
 
 #[test]
 fn server_creation_truncates_headers_before_peer_jobs_start() {
-	for (context, skip_validation) in [(1_934_045, false), (1_934_046, true)] {
+	for (context, skip_validation, archive_mode) in [
+		(1_934_045, false, false),
+		(1_934_046, true, false),
+		(1_934_093, false, true),
+	] {
 		let mut f = Fixture::new(context);
-		let body = f.chain.head().unwrap();
 		let block = f.block(&[]);
 		f.chain
 			.process_block_header(&block.header, Options::NONE)
 			.unwrap();
+		if archive_mode {
+			// At genesis a normal node retains its headers for PIBD. Reopen
+			// the same database in archive mode to start from the body tip.
+			f.chain.reset_chain_head_to_genesis().unwrap();
+			assert_eq!(f.chain.head().unwrap().height, 0);
+			f.manager.truncate_header_head(&f.peers, true).unwrap();
+		}
+		let body = f.chain.head().unwrap();
 		assert!(f.chain.header_head().unwrap().height > body.height);
 
 		// Force an index rebuild on restart. Its final validation status must
@@ -844,6 +835,7 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		drop(f);
 		let config = crate::ServerConfig {
 			db_root: directory.path().to_str().unwrap().into(),
+			archive_mode: Some(archive_mode),
 			chain_type: global::ChainTypes::AutomatedTesting,
 			tor_config: mwc_p2p::TorConfig::no_tor_config(),
 			..crate::ServerConfig::default()
@@ -862,7 +854,7 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		// must already match the retained bodies, even when validation is skipped.
 		assert!(!server.p2p.is_ready());
 		assert_eq!(server.p2p.peers.get_number_connected_peers(), 0);
-		assert_eq!(server.sync_state.status(), SyncStatus::AwaitingPeers);
+		assert_eq!(server.sync_state.get_status(), SyncStatus::AwaitingPeers);
 		assert_eq!(server.chain.header_head().unwrap(), body);
 		assert_eq!(server.chain.head().unwrap(), body);
 		assert_eq!(
@@ -886,7 +878,7 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 }
 
 #[test]
-fn missing_ancestry_announcements_wait_for_the_sync_loop() {
+fn missing_ancestry_is_fetched_while_the_announced_body_is_pending() {
 	for (context, full_block) in [(1_934_028, false), (1_934_029, true)] {
 		let mut f = Fixture::new(context);
 		let producer_dir = TempDir::new().unwrap();
@@ -901,72 +893,66 @@ fn missing_ancestry_announcements_wait_for_the_sync_loop() {
 			.process_block(&mut f.secp, parent.clone(), Options::NONE, HashSet::new())
 			.unwrap();
 		let child = next_block(&producer, &mut f.secp, &f.keychain, &[]);
-		let (peer, receiver) =
-			mwc_p2p::Peer::connected_for_test(f.peer.clone(), f.context, f.peers.clone());
+		let (peer, receiver) = mwc_p2p::Peer::connected_for_test(
+			f.peer.get_info().clone(),
+			f.context,
+			f.peers.clone(),
+		);
 		let peer = Arc::new(peer);
 		f.peers.add_connected(peer.clone()).unwrap();
 		if full_block {
 			assert!(f
 				.peers
-				.block_received(&mut f.secp, child.clone(), &peer.info)
+				.block_received(&mut f.secp, child.clone(), &peer)
 				.unwrap());
 		} else {
 			assert!(f
 				.peers
-				.header_received(child.header.clone(), &peer.info)
+				.header_received(child.header.clone(), &peer)
 				.unwrap());
+			assert_messages(&receiver, &[Type::GetBlock]);
 		}
 		assert_eq!(
-			peer.info.get_height_and_difficulty(),
+			peer.get_info().get_height_and_difficulty(),
 			(child.header.height, child.header.total_difficulty())
 		);
-		assert_eq!(receiver.try_iter().count(), 0);
-		assert!(f
-			.manager
-			.header_download_for_test(&peer.info.addr)
-			.is_none());
+		assert!(receiver.is_empty());
 		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(receiver.try_iter().count(), 1);
-		assert_eq!(
-			f.manager.header_download_for_test(&peer.info.addr),
-			Some((0, child.header.total_difficulty()))
-		);
-		peer.receive_headers_for_test(&[parent.header.clone(), child.header.clone()], 0)
+		assert_messages(&receiver, &[Type::GetHeaders]);
+		f.peers
+			.headers_received(&[parent.header.clone(), child.header.clone()], 0, &peer)
 			.unwrap();
+		f.manager.sync_request(&f.peers).unwrap();
 		assert_eq!(
 			f.chain.header_head().unwrap().last_block_h,
 			child.hash(f.context).unwrap()
 		);
-		assert!(f
-			.manager
-			.header_download_for_test(&peer.info.addr)
-			.is_none());
-		// The early body (if supplied) was discarded. The regular loop must
-		// request both bodies, and accepting the parent must not replay a child.
+		// An early full body was discarded. A header announcement already
+		// requested the child, so PeerSync only needs to request the parent.
 		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(receiver.try_iter().count(), 2);
-		assert!(f
-			.peers
-			.block_received(&mut f.secp, parent, &peer.info)
-			.unwrap());
+		if full_block {
+			assert_messages(&receiver, &[Type::GetBlock; 2]);
+		} else {
+			assert_messages(&receiver, &[Type::GetBlock]);
+		}
+		assert!(f.peers.block_received(&mut f.secp, parent, &peer).unwrap());
+		f.manager.sync_request(&f.peers).unwrap();
 		assert_eq!(f.chain.head().unwrap().height, 4);
 		assert!(!f
 			.chain
 			.block_exists(&child.hash(f.context).unwrap())
 			.unwrap());
-		assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
-		assert!(f
-			.peers
-			.block_received(&mut f.secp, child, &peer.info)
-			.unwrap());
+		assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
+		assert!(f.peers.block_received(&mut f.secp, child, &peer).unwrap());
+		f.manager.sync_request(&f.peers).unwrap();
 		assert_eq!(f.chain.head().unwrap().height, 5);
 	}
 }
 
-// Equal work must not let an unusable supplier pin an unsupported header tip.
-// Returning valid known headers at a different height earns a fine, not success.
+// At equal work the advertised height stays unchanged. The validated
+// header at height 4 still triggers a body request in both cases.
 #[test]
-fn unsupported_headers_wrong_height_peer_is_fined_until_defunct() {
+fn validated_header_triggers_body_request_even_when_advertised_height_differs() {
 	for (context, advertised_height) in [(1_934_050, 1), (1_934_051, 5)] {
 		let mut f = Fixture::new(context);
 		let body = f.chain.head().unwrap();
@@ -981,58 +967,39 @@ fn unsupported_headers_wrong_height_peer_is_fined_until_defunct() {
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(
 				tip.total_difficulty,
 			))),
-			..f.peer.clone()
+			..f.peer.get_info().clone()
 		};
 		info.update(advertised_height, tip.total_difficulty);
 		let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 		let peer = Arc::new(peer);
 		f.peers.add_connected(peer.clone()).unwrap();
 
-		for attempt in 0..5 {
-			// Model separate no-response intervals without sleeping between attempts.
-			f.manager
-				.elapse_header_no_response_merge_interval_for_test(&peer.info.addr);
-			// Match the sync loop's ordering. The advertised work still prevents
-			// truncation, but now its owner must answer a header request.
-			f.manager.truncate_header_head(&f.peers, false).unwrap();
-			assert_eq!(f.chain.header_head().unwrap(), tip);
-			f.manager.sync_request(&f.peers).unwrap();
-			assert_eq!(
-				messages.try_recv().unwrap().message_type_for_test(),
-				mwc_p2p::msg::Type::GetHeaders
-			);
-			assert_eq!(messages.try_iter().count(), 0);
-			assert!(f
-				.manager
-				.header_download_for_test(&peer.info.addr)
-				.is_some());
-			peer.receive_headers_for_test(&headers, 0).unwrap();
-			assert!(f
-				.manager
-				.header_download_for_test(&peer.info.addr)
-				.is_none());
-			f.manager.apply_header_scores_for_test(&f.peers);
-			// One changed advertisement could be a reorg. Repeated failures use
-			// the ordinary no-response policy and eventually mark the supplier Defunct.
-			assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
-			assert_eq!(
-				f.peers.get_peer(&peer.info.addr).unwrap().flags,
-				if attempt == 4 {
-					mwc_p2p::State::Defunct
-				} else {
-					mwc_p2p::State::Healthy
-				}
-			);
-			assert_eq!(peer.is_connected(), attempt < 4);
-			assert_eq!(
-				f.peers.get_connected_peer(&peer.info.addr).is_some(),
-				attempt < 4
-			);
-			// Disconnecting for NoResponse must not send a BanReason message.
-			assert_eq!(messages.try_iter().count(), 0);
+		// A fifth NoResponse would disconnect this supplier. A valid response
+		// at a different height must not have that effect.
+		for _ in 0..4 {
+			peer.report_event(mwc_p2p::EventType::NoResponse("earlier timeout".into()));
+			f.peers
+				.elapse_no_response_merge_interval(&peer.get_info().addr);
 		}
-		f.manager.truncate_header_head(&f.peers, false).unwrap();
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_messages(&messages, &[Type::GetHeaders]);
+		f.peers.headers_received(&headers, 0, &peer).unwrap();
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_eq!(
+			peer.get_info().get_height_and_difficulty(),
+			(advertised_height, tip.total_difficulty)
+		);
+		assert_messages(&messages, &[Type::GetBlock]);
+		f.peers.apply_tracker_cleanup();
+		assert!(peer.is_connected());
+		assert_eq!(
+			f.peers.get_peer(&peer.get_info().addr).unwrap().flags,
+			mwc_p2p::State::Healthy
+		);
 		assert_eq!(f.chain.header_head().unwrap(), tip);
+
+		// Once this peer leaves, two outbound tips at the body head allow fallback.
+		f.peers.remove_connected(&peer.get_info().addr);
 		let (_first, _first_messages) = f.connect_peer_at(3553, Direction::Outbound, body);
 		let (_second, _second_messages) = f.connect_peer_at(3554, Direction::Outbound, body);
 		f.manager.truncate_header_head(&f.peers, false).unwrap();
@@ -1060,7 +1027,7 @@ fn zero_height_peers_cannot_pin_unsupported_headers() {
 		let info = PeerInfo {
 			direction: Direction::Outbound,
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(work))),
-			..f.peer.clone()
+			..f.peer.get_info().clone()
 		};
 		let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 		let peer = Arc::new(peer);
@@ -1068,15 +1035,11 @@ fn zero_height_peers_cannot_pin_unsupported_headers() {
 		for _ in 0..7 {
 			// Repeated height-zero advertisements remain ineligible, without
 			// creating requests or penalizing a normal handshake's missing height.
-			peer.info.update(0, work);
+			peer.get_info().update(0, work);
 			f.manager.sync_request(&f.peers).unwrap();
 			assert_eq!(messages.try_iter().count(), 0);
-			assert!(f
-				.manager
-				.header_download_for_test(&peer.info.addr)
-				.is_none());
-			f.manager.apply_header_scores_for_test(&f.peers);
-			assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
+			f.peers.apply_tracker_cleanup();
+			assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
 		}
 		// Unknown heights do not count toward the two outbound peers, and their
 		// work does not prevent fallback once two known outbound tips exist.
@@ -1118,7 +1081,7 @@ fn runtime_header_fallback_requires_two_known_outbound_tips() {
 	let (_second, _second_messages) = f.connect_peer_at(3565, Direction::OutboundTor, body);
 	f.manager.truncate_header_head(&f.peers, false).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), tip);
-	supporting.info.update(
+	supporting.get_info().update(
 		tip.height + 1,
 		(tip.total_difficulty + Difficulty::from_num(1)).unwrap(),
 	);
@@ -1127,7 +1090,7 @@ fn runtime_header_fallback_requires_two_known_outbound_tips() {
 
 	// Once it disconnects, the two lower outbound tips permit fallback even
 	// though an inbound peer and a height-zero outbound peer claim more work.
-	f.peers.remove_connected(&supporting.info.addr);
+	f.peers.remove_connected(&supporting.get_info().addr);
 	f.manager.truncate_header_head(&f.peers, false).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), body);
 	assert_eq!(f.chain.head().unwrap(), body);
@@ -1143,61 +1106,42 @@ fn zero_height_peer_waits_for_advertisement_before_header_download() {
 		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(
 			tip.total_difficulty,
 		))),
-		..f.peer.clone()
+		..f.peer.get_info().clone()
 	};
 	let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let peer = Arc::new(peer);
 	f.peers.add_connected(peer.clone()).unwrap();
 	assert_eq!(
-		peer.info.get_height_and_difficulty(),
+		peer.get_info().get_height_and_difficulty(),
 		(0, tip.total_difficulty)
 	);
 	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(messages.try_iter().count(), 0);
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_none());
 	// The same height/work update used by Ping/Pong makes this peer eligible.
-	peer.info.update(tip.height, tip.total_difficulty);
+	peer.get_info().update(tip.height, tip.total_difficulty);
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::GetHeaders
-	);
-	assert_eq!(messages.try_iter().count(), 0);
-	peer.receive_headers_for_test(&[block.header.clone()], 0)
+	assert_messages(&messages, &[Type::GetHeaders]);
+	f.peers
+		.headers_received(&[block.header.clone()], 0, &peer)
 		.unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), tip);
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_none());
 	assert_eq!(
-		peer.info.get_height_and_difficulty(),
+		peer.get_info().get_height_and_difficulty(),
 		(tip.height, tip.total_difficulty)
 	);
-	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::GetBlock
-	);
-	assert_eq!(messages.try_iter().count(), 0);
-	assert!(f
-		.manager
-		.has_block_request(&peer.info.addr, &tip.last_block_h));
-	assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
+	assert_messages(&messages, &[Type::GetBlock]);
+	assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
 }
 
 #[test]
 fn header_progress_accepts_short_batches_and_known_duplicate_goals() {
 	let mut f = Fixture::new(1_934_020);
-	let known_hash = f.chain.header_head().unwrap().last_block_h;
 	let block = f.block(&[]);
 	let mut headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	headers.push(block.header.clone());
 	let last = headers.last().unwrap();
-	let mut info = f.peer.clone();
+	let mut info = f.peer.get_info().clone();
 	info.capabilities |= Capabilities::HEADER_HIST;
 	info.update(last.height, last.total_difficulty());
 	let (first, first_rx) =
@@ -1208,71 +1152,50 @@ fn header_progress_accepts_short_batches_and_known_duplicate_goals() {
 	let (second, second_rx) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let second = Arc::new(second);
 	f.peers.add_connected(second.clone()).unwrap();
-	let original_time = f.chain.get_header_progress_time(&known_hash).unwrap();
 	f.manager.sync_request(&f.peers).unwrap();
 	// One sync pass starts both peers tied for the best advertised work.
-	assert_eq!(first_rx.try_iter().count(), 1);
-	assert_eq!(second_rx.try_iter().count(), 1);
+	assert_messages(&first_rx, &[Type::GetHeaders]);
+	assert_messages(&second_rx, &[Type::GetHeaders]);
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(first_rx.try_iter().count(), 0);
-	assert_eq!(second_rx.try_iter().count(), 0);
-	// Each peer supplies a complete three-header response below the target.
-	// Continue immediately, including after the first peer has reached the target.
-	let mut accepted_time = None;
-	for (peer, receiver) in [(&first, &first_rx), (&second, &second_rx)] {
-		peer.receive_headers_for_test(&headers[..2], 1).unwrap();
-		assert_eq!(receiver.try_iter().count(), 0);
-		assert_eq!(
-			f.manager.header_download_for_test(&peer.info.addr),
-			Some((0, last.total_difficulty()))
-		);
-		peer.receive_headers_for_test(&headers[2..3], 0).unwrap();
-		assert_eq!(receiver.try_iter().count(), 1);
-		// A sync pass must preserve the continuation, even if our
-		// header head has already reached this download's target.
+	assert!(first_rx.is_empty());
+	assert!(second_rx.is_empty());
+	// The receiver only stages fragments. Both peers return a short,
+	// already stored prefix, so the next poll starts their cooldown.
+	for peer in [&first, &second] {
+		f.peers.headers_received(&headers[..1], 1, peer).unwrap();
 		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(
-			f.manager.header_download_for_test(&peer.info.addr),
-			Some((original_time, last.total_difficulty()))
-		);
-		assert_eq!(receiver.try_iter().count(), 0);
-		peer.receive_headers_for_test(&headers[3..], 0).unwrap();
-		let time = f
-			.chain
-			.get_header_progress_time(&last.hash(f.context).unwrap())
-			.unwrap();
-		if let Some(previous_time) = accepted_time {
-			assert_eq!(time, previous_time);
-		} else {
-			assert!(time > original_time);
-			accepted_time = Some(time);
-			// Supply the body too, so later sync passes only exercise the
-			// second peer's header continuation, without requesting a body.
-			f.chain
-				.process_block(&mut f.secp, block.clone(), Options::NONE, HashSet::new())
-				.unwrap();
-			// Reaching the header tip now announces the accepted body to both
-			// connections. Keep those announcements out of continuation counts.
-			for receiver in [&first_rx, &second_rx] {
-				let announcements: Vec<_> = receiver.try_iter().collect();
-				assert_eq!(announcements.len(), 1);
-				assert_eq!(
-					announcements[0].message_type_for_test(),
-					mwc_p2p::msg::Type::CompactBlock
-				);
-			}
-		}
-		assert!(f
-			.manager
-			.header_download_for_test(&peer.info.addr)
-			.is_none());
+		f.peers.headers_received(&headers[1..2], 0, peer).unwrap();
 	}
-	f.manager.apply_header_scores_for_test(&f.peers);
-	assert_eq!(
-		f.chain.get_header_progress_time(&known_hash).unwrap(),
-		original_time
-	);
+	f.manager.sync_request(&f.peers).unwrap();
+	assert!(first_rx.is_empty() && second_rx.is_empty());
+	std::thread::sleep(Duration::from_millis(500));
+	f.manager.sync_request(&f.peers).unwrap();
+	for receiver in [&first_rx, &second_rx] {
+		assert_messages(receiver, &[Type::GetHeaders]);
+	}
 
+	// The second continuation can complete after the first supplier's
+	// response has advanced both heads. It must not fetch the same body.
+	f.peers.headers_received(&headers[2..], 0, &first).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&first_rx, &[Type::GetBlock]);
+	assert!(second_rx.is_empty());
+	assert!(f
+		.peers
+		.block_received(&mut f.secp, block.clone(), &first)
+		.unwrap());
+	f.manager.sync_request(&f.peers).unwrap();
+	for receiver in [&first_rx, &second_rx] {
+		assert_messages(receiver, &[Type::CompactBlock]);
+	}
+	f.peers.headers_received(&headers[2..], 0, &second).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	assert!(first_rx.is_empty() && second_rx.is_empty());
+	assert_eq!(
+		f.chain.head().unwrap().last_block_h,
+		block.hash(f.context).unwrap()
+	);
+	f.peers.apply_tracker_cleanup();
 	assert_eq!(
 		f.chain.header_head().unwrap().last_block_h,
 		block.hash(f.context).unwrap()
@@ -1280,35 +1203,26 @@ fn header_progress_accepts_short_batches_and_known_duplicate_goals() {
 }
 
 #[test]
-fn header_download_survives_local_work_overtaking_its_target() {
+fn header_download_restarts_after_local_work_overtakes_its_target() {
 	let mut f = Fixture::new(1_934_026);
 	let known: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
-	let known_time = f
-		.chain
-		.get_header_progress_time(&f.chain.header_head().unwrap().last_block_h)
-		.unwrap();
 	let fourth = f.block(&[]);
 	let promised = fourth.header.total_difficulty();
-	let mut info = f.peer.clone();
+	let mut info = f.peer.get_info().clone();
 	info.capabilities |= Capabilities::HEADER_HIST;
 	info.update(fourth.header.height, promised);
 	let (peer, receiver) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let peer = Arc::new(peer);
 	f.peers.add_connected(peer.clone()).unwrap();
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(receiver.try_iter().count(), 1);
-	// The first response advances the cursor; its replay leaves a retry pending.
-	peer.receive_headers_for_test(&known, 0).unwrap();
-	assert_eq!(receiver.try_iter().count(), 1);
-	peer.receive_headers_for_test(&known, 0).unwrap();
-	assert_eq!(receiver.try_iter().count(), 0);
-	assert_eq!(
-		f.manager.header_download_for_test(&peer.info.addr),
-		Some((known_time, promised))
-	);
+	assert_messages(&receiver, &[Type::GetHeaders]);
+	// Leave a fragmented response in flight while local work overtakes it.
+	f.peers.headers_received(&known[..2], 4, &peer).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	assert!(receiver.is_empty());
 
 	// Other block arrivals advance our chain past the original advertised target.
-	let mut response = vec![fourth.header.clone()];
+	let mut response = vec![known[2].clone(), fourth.header.clone()];
 	f.chain
 		.process_block(&mut f.secp, fourth, Options::NONE, HashSet::new())
 		.unwrap();
@@ -1323,78 +1237,76 @@ fn header_download_survives_local_work_overtaking_its_target() {
 	// Discard broadcasts caused by locally accepting the two blocks.
 	receiver.try_iter().for_each(drop);
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(receiver.try_iter().count(), 1);
-	assert_eq!(
-		f.manager.header_download_for_test(&peer.info.addr),
-		Some((known_time, promised))
-	);
+	assert!(receiver.is_empty());
 
-	// Reaching the target in one fragment does not complete the response.
-	peer.receive_headers_for_test(&response[..1], 2).unwrap();
+	// The old task was retired. Its late fragments cannot advance the chain.
+	f.peers.headers_received(&response[..2], 2, &peer).unwrap();
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(receiver.try_iter().count(), 0);
-	assert_eq!(
-		f.manager.header_download_for_test(&peer.info.addr),
-		Some((known_time, promised))
-	);
-	peer.receive_headers_for_test(&response[1..], 0).unwrap();
+	assert!(receiver.is_empty());
+	f.peers.headers_received(&response[2..], 0, &peer).unwrap();
+	assert!(receiver.is_empty());
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_eq!(f.chain.header_head().unwrap(), f.chain.head().unwrap());
+	assert!(receiver.is_empty());
+
+	// Once the supplier advertises more work, request fresh headers from
+	// the current body head and accept the new response.
+	peer.get_info()
+		.update(sixth.header.height, sixth.header.total_difficulty());
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&receiver, &[Type::GetHeaders]);
+	f.peers
+		.headers_received(std::slice::from_ref(&sixth.header), 0, &peer)
+		.unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(
 		f.chain.header_head().unwrap().last_block_h,
 		sixth.hash(f.context).unwrap()
 	);
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_none());
-	// The response went beyond the advertised goal. Remember its best validated header,
-	// then ignore a lower Pong so BodySync can still identify this canonical supplier.
+	// The peer's best validated tip should survive a lower Pong.
 	assert_eq!(
-		peer.info.get_height_and_difficulty(),
+		peer.get_info().get_height_and_difficulty(),
 		(sixth.header.height, sixth.header.total_difficulty())
 	);
-	peer.info.update(sixth.header.height, promised);
+	peer.get_info().update(sixth.header.height, promised);
 	assert_eq!(
-		peer.info.get_height_and_difficulty(),
+		peer.get_info().get_height_and_difficulty(),
 		(sixth.header.height, sixth.header.total_difficulty())
 	);
 	f.manager.sync_request(&f.peers).unwrap();
-	assert!(f
-		.manager
-		.has_block_request(&peer.info.addr, &sixth.hash(f.context).unwrap()));
-	assert_eq!(receiver.try_iter().count(), 1);
+	assert_messages(&receiver, &[Type::GetBlock]);
 }
 
 #[test]
-fn header_continuation_errors_cancel_the_download() {
+fn header_continuation_handles_disconnect_and_failed_send_on_the_sync_poll() {
 	for (context, disconnected) in [(1_934_024, false), (1_934_025, true)] {
 		let f = Fixture::new(context);
 		let headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 		let last = headers.last().unwrap();
 		let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
-		let mut info = f.peer.clone();
-		info.capabilities |= Capabilities::HEADER_HIST;
+		let mut info = f.peer.get_info().clone();
+		info.capabilities |= Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST;
 		info.update(last.height + 100, promised);
 		let (peer, receiver) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 		let peer = Arc::new(peer);
 		f.peers.add_connected(peer.clone()).unwrap();
 		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(receiver.try_iter().count(), 1);
+		assert_messages(&receiver, &[Type::GetHeaders]);
+		// The receive callback stages the prefix. A disconnect before the
+		// next pass retires it, and a closed queue fails only on the next send.
+		f.peers.headers_received(&headers[..2], 0, &peer).unwrap();
 		if disconnected {
 			peer.stop();
 		}
 		drop(receiver);
-		let error = peer.receive_headers_for_test(&headers, 0).unwrap_err();
-		assert!(error.to_string().contains(&peer.info.addr.to_string()));
-		assert!(error.to_string().contains(if disconnected {
-			"disconnected before header download could continue"
-		} else {
-			"Failed to send headers request"
-		}));
-		assert!(f
-			.manager
-			.header_download_for_test(&peer.info.addr)
-			.is_none());
-		assert!(!error.is_bad_data());
+		f.manager.sync_request(&f.peers).unwrap();
+		if !disconnected {
+			assert!(peer.is_connected());
+			std::thread::sleep(Duration::from_millis(500));
+			f.manager.sync_request(&f.peers).unwrap();
+		}
+		assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
+		assert!(!peer.is_connected());
 	}
 }
 
@@ -1413,15 +1325,12 @@ fn header_progress_advances_on_a_fork_before_it_becomes_head() {
 			.unwrap();
 	}
 	let main_head = f.chain.header_head().unwrap();
-	let received_at =
-		f.chain
-			.get_header_progress_time(&main_head.last_block_h)
-			.unwrap() + 100;
-	let first_time = f
+	// A fork can add new headers without changing the selected head.
+	assert!(!f.chain.sync_block_headers(&[], Options::NONE).unwrap());
+	assert!(f
 		.chain
-		.sync_block_headers(&fork[..2], Options::NONE, received_at)
-		.unwrap();
-	assert_eq!(first_time, received_at);
+		.sync_block_headers(&fork[..2], Options::NONE)
+		.unwrap());
 	assert_eq!(f.chain.header_head().unwrap(), main_head);
 	let fork_tip = mwc_chain::Tip::try_from_header(&fork[1]).unwrap();
 	let locator = f.chain.get_locator_hashes(fork_tip, &[2, 1, 0]).unwrap();
@@ -1435,29 +1344,47 @@ fn header_progress_advances_on_a_fork_before_it_becomes_head() {
 	);
 	assert_eq!(f.chain.header_head().unwrap(), main_head);
 
-	// Another supplier can return these same already validated headers. Their
-	// stored marker must remain stable even though this receipt is later.
-	let replay_time = f
-		.chain
-		.sync_block_headers(&fork[..2], Options::NONE, received_at + 1000)
+	// A known prefix still supplies the next locator after the per-peer delay.
+	let mut info = f.peer.get_info().clone();
+	info.capabilities |= Capabilities::HEADER_HIST;
+	info.update(fork[3].height, fork[3].total_difficulty());
+	let (supplier, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
+	let supplier = Arc::new(supplier);
+	f.peers.add_connected(supplier.clone()).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&messages, &[Type::GetHeaders]);
+	let main_prefix = [f.history[0].header.clone(), f.history[1].header.clone()];
+	f.peers
+		.headers_received(&main_prefix, 0, &supplier)
 		.unwrap();
-	assert_eq!(replay_time, first_time);
+	f.manager.sync_request(&f.peers).unwrap();
+	assert!(matches!(
+		messages.recv_timeout(std::time::Duration::from_millis(500)),
+		Err(mwc_crates::crossbeam::channel::RecvTimeoutError::Timeout)
+	));
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&messages, &[Type::GetHeaders]);
 
-	// Checkpoint headers keep their creation timestamp unchanged.
-	f.chain
-		.sync_block_headers(
-			&fork[2..3],
-			Options::NONE,
-			u64::try_from(fork[2].timestamp.timestamp_micros()).unwrap(),
-		)
-		.unwrap();
-	let third_time = f
+	// The fork header is also known, but its missing body is requested immediately.
+	f.peers.headers_received(&fork[..1], 0, &supplier).unwrap();
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&messages, &[Type::GetBlock]);
+
+	// Replaying the fork adds nothing. A mixed batch with one new header
+	// returns true even though equal work leaves the main head unchanged.
+	assert!(!f
 		.chain
-		.get_header_progress_time(&fork[2].hash(f.context).unwrap())
-		.unwrap();
+		.sync_block_headers(&fork[..2], Options::NONE)
+		.unwrap());
+	assert!(f
+		.chain
+		.sync_block_headers(&fork[1..3], Options::NONE)
+		.unwrap());
 	assert_eq!(
-		third_time,
-		u64::try_from(fork[2].timestamp.timestamp_micros()).unwrap()
+		f.chain
+			.get_block_header(&fork[2].hash(f.context).unwrap())
+			.unwrap(),
+		fork[2]
 	);
 	assert_eq!(f.chain.header_head().unwrap(), main_head);
 
@@ -1466,22 +1393,26 @@ fn header_progress_advances_on_a_fork_before_it_becomes_head() {
 	invalid.timestamp = fork[2].timestamp;
 	assert!(f
 		.chain
-		.sync_block_headers(&[invalid], Options::NONE, received_at + 2000)
+		.sync_block_headers(&[invalid], Options::NONE)
 		.is_err());
 	assert!(f
 		.chain
-		.get_header_progress_time(&last_hash)
+		.get_block_header(&last_hash)
 		.unwrap_err()
 		.is_not_found());
 	assert_eq!(f.chain.header_head().unwrap(), main_head);
 
-	// The final batch wins by work, even with a backwards-moving local clock.
-	let last_time = f
+	// The final batch wins by work.
+	assert!(f
 		.chain
-		.sync_block_headers(&fork[3..], Options::NONE, received_at - 1)
-		.unwrap();
-	assert_eq!(last_time, received_at - 1);
+		.sync_block_headers(&fork[3..], Options::NONE)
+		.unwrap());
 	assert_eq!(f.chain.header_head().unwrap().last_block_h, last_hash);
+	// Repeating the selected tip also adds nothing.
+	assert!(!f
+		.chain
+		.sync_block_headers(&fork[3..], Options::NONE)
+		.unwrap());
 }
 
 #[test]
@@ -1491,129 +1422,87 @@ fn reconnect_retires_old_header_requests_and_timeouts_through_the_adapter() {
 	let last = headers.last().unwrap();
 	let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
 	let info = PeerInfo {
-		capabilities: Capabilities::HEADER_HIST,
+		capabilities: Capabilities::HEADER_HIST
+			| Capabilities::BLOCK_HIST
+			| Capabilities::BLOCK_EXTRA,
 		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(promised))),
-		..f.peer.clone()
+		..f.peer.get_info().clone()
 	};
 	info.update(last.height + 100, promised);
 	let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let peer = Arc::new(peer);
 	f.peers.add_connected(peer.clone()).unwrap();
-	// One useful response, followed by four separate responses without progress.
-	for _ in 0..5 {
-		f.manager
-			.elapse_header_no_response_merge_interval_for_test(&peer.info.addr);
-		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(messages.try_iter().count(), 1);
-		peer.receive_headers_for_test(&headers, 0).unwrap();
-		f.manager.apply_header_scores_for_test(&f.peers);
-		assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
-		assert!(peer.is_connected());
+	// Leave four timeouts and one pending download on the original connection.
+	for _ in 0..4 {
+		f.peers
+			.elapse_no_response_merge_interval(&peer.get_info().addr);
+		peer.report_event(mwc_p2p::EventType::NoResponse("header timeout".into()));
 	}
+	f.peers.apply_tracker_cleanup();
+	assert!(peer.is_connected());
 	f.manager.sync_request(&f.peers).unwrap();
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_some());
+	assert_messages(&messages, &[Type::GetHeaders]);
 	peer.stop();
-	f.peers.remove_connected(&peer.info.addr);
+	f.peers.remove_connected(&peer.get_info().addr);
 	let info = PeerInfo {
 		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(promised))),
-		..peer.info.clone()
+		..peer.get_info().clone()
 	};
 	let (replacement, messages) =
 		mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let replacement = Arc::new(replacement);
 	f.peers.add_connected(replacement.clone()).unwrap();
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_none());
+	// A late reply for the old request must not trigger a continuation on the new connection.
+	f.peers
+		.headers_received(&headers[..2], 0, &replacement)
+		.unwrap();
+	assert!(messages.is_empty());
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(messages.try_iter().count(), 0);
-	replacement.info.update(last.height + 100, promised);
-	// Once its tip is known, the replacement starts fresh. Its first timeout
-	// must not combine with the four failures from the previous connection.
-	for _ in 0..2 {
-		f.manager
-			.elapse_header_no_response_merge_interval_for_test(&replacement.info.addr);
-		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(messages.try_iter().count(), 1);
-		replacement.receive_headers_for_test(&headers, 0).unwrap();
-		f.manager.apply_header_scores_for_test(&f.peers);
-		assert!(!f.peers.is_banned(&replacement.info.addr).unwrap());
-		assert!(replacement.is_connected());
-	}
+	assert!(messages.is_empty());
+	replacement.get_info().update(last.height + 100, promised);
+	// A fresh request must be sent even though the old one never completed.
+	// The first timeout here would disconnect the peer if the old four persisted.
+	f.manager.sync_request(&f.peers).unwrap();
+	assert_messages(&messages, &[Type::GetHeaders]);
+	replacement.report_event(mwc_p2p::EventType::NoResponse("new timeout".into()));
+	f.peers.apply_tracker_cleanup();
+	assert!(!f.peers.is_banned(&replacement.get_info().addr).unwrap());
+	assert!(replacement.is_connected());
 }
 
 #[test]
-fn header_progress_replays_keep_cursor_and_advertised_goal_until_defunct() {
+fn replies_ending_at_our_header_head_delay_the_next_request_without_a_fine() {
 	let f = Fixture::new(1_934_021);
 	let headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	let last = headers.last().unwrap();
 	let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
-	let mut info = f.peer.clone();
-	info.capabilities |= Capabilities::HEADER_HIST;
+	let mut info = f.peer.get_info().clone();
+	info.capabilities |= Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST;
 	info.update(last.height + 100, promised);
 	let (peer, receiver) = mwc_p2p::Peer::connected_for_test(info, f.context, f.peers.clone());
 	let peer = Arc::new(peer);
 	f.peers.add_connected(peer.clone()).unwrap();
-	let known_time = f
-		.chain
-		.get_header_progress_time(&last.hash(f.context).unwrap())
-		.unwrap();
-	// The first short response makes progress. Five subsequent replays are fined.
-	for attempt in 0..6 {
-		if attempt > 0 {
-			// Each replay represents a separate no-response interval, without sleeping.
-			f.manager
-				.elapse_header_no_response_merge_interval_for_test(&peer.info.addr);
-			// A new Ping must neither raise the existing target nor reset its cursor.
-			peer.info.update(
-				last.height + 100 + attempt,
-				(promised + Difficulty::from_num(attempt)).unwrap(),
-			);
-		}
-		f.manager.sync_request(&f.peers).unwrap();
-		assert_eq!(receiver.try_iter().count(), 1);
-		assert_eq!(
-			f.manager.header_download_for_test(&peer.info.addr),
-			Some((if attempt == 0 { 0 } else { known_time }, promised))
-		);
-		peer.receive_headers_for_test(&headers, 0).unwrap();
-		assert_eq!(
-			f.manager.header_download_for_test(&peer.info.addr),
-			Some((known_time, promised))
-		);
-		f.manager.apply_header_scores_for_test(&f.peers);
-		assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
-		assert_eq!(
-			f.peers.get_peer(&peer.info.addr).unwrap().flags,
-			if attempt == 5 {
-				mwc_p2p::State::Defunct
-			} else {
-				mwc_p2p::State::Healthy
-			}
-		);
-		assert_eq!(peer.is_connected(), attempt < 5);
-		assert_eq!(
-			f.peers.get_connected_peer(&peer.info.addr).is_some(),
-			attempt < 5
-		);
-	}
+	// Repeat beyond the no-response threshold, with a separate scoring interval
+	// per reply. The sync poll delays each retry without fining the supplier.
 	f.manager.sync_request(&f.peers).unwrap();
-	// The Defunct peer gets neither a ban notification nor further requests.
-	assert_eq!(receiver.try_iter().count(), 0);
-	assert!(f
-		.manager
-		.header_download_for_test(&peer.info.addr)
-		.is_none());
-	assert_eq!(
-		f.chain
-			.get_header_progress_time(&last.hash(f.context).unwrap())
-			.unwrap(),
-		known_time
-	);
+	for attempt in 0..6 {
+		f.peers
+			.elapse_no_response_merge_interval(&peer.get_info().addr);
+		assert_messages(&receiver, &[Type::GetHeaders]);
+		f.peers.headers_received(&headers, 0, &peer).unwrap();
+		f.manager.sync_request(&f.peers).unwrap();
+		assert!(receiver.is_empty());
+		if attempt < 5 {
+			std::thread::sleep(Duration::from_millis(500));
+			f.manager.sync_request(&f.peers).unwrap();
+		}
+		f.peers.apply_tracker_cleanup();
+		assert_eq!(
+			f.peers.get_peer(&peer.get_info().addr).unwrap().flags,
+			mwc_p2p::State::Healthy
+		);
+		assert!(peer.is_connected());
+	}
 }
 
 // Workflow: mine height 4 with one proof, put the other proof in the receiver's
@@ -1646,10 +1535,8 @@ fn compact_proof_variant_requests_full_block_without_banning_sender() {
 		.compact_block_received(&mut f.secp, compact.clone(), &f.peer)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 3);
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
-	let requests = f.request_missing_bodies();
-	assert!(requests.try_iter().count() > 0);
-	assert!(f.manager.has_block_request(&f.peer.addr, &hash));
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
+	assert_messages(&f.peer_messages, &[Type::GetBlock]);
 	// An immediate repeat must not start another reconstruction attempt. Its
 	// cached completion timestamp must remain unchanged throughout the cooldown.
 	let finished = f.adapter.compact_block_reconstruction_cache.read()[&hash];
@@ -1664,18 +1551,21 @@ fn compact_proof_variant_requests_full_block_without_banning_sender() {
 
 	// Suppression applies only to reconstructed guesses. A different peer that
 	// actually supplies this incorrect full body must still be penalized.
-	let mut bad_peer = f.peer.clone();
+	let mut bad_peer = f.peer.get_info().clone();
 	bad_peer.addr = PeerAddr::Ip("127.0.0.2:3414".parse().unwrap());
+	let (bad_peer, _messages) =
+		mwc_p2p::Peer::connected_for_test(bad_peer, f.context, f.peers.clone());
+	let bad_peer = Arc::new(bad_peer);
 	assert!(!f
 		.peers
 		.block_received(&mut f.secp, hydrated, &bad_peer)
 		.unwrap());
-	assert!(f.peers.is_banned(&bad_peer.addr).unwrap());
+	assert!(f.peers.is_banned(&bad_peer.get_info().addr).unwrap());
 	// Complete the fallback with the exact mined body. The earlier failed local
 	// guess must not prevent acceptance or leave the honest sender banned.
 	assert!(f.peers.block_received(&mut f.secp, block, &f.peer).unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 4);
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
 }
 
 // Workflow: mine height 4 and place that exact transaction, including its proof,
@@ -1689,9 +1579,8 @@ fn compact_matching_transaction_is_accepted_without_full_block_request() {
 	let (tx, _) = f.proof_variants();
 	let block = f.block(&[tx.clone()]);
 	let compact = CompactBlock::from(block).unwrap();
-	let hash = compact.hash(f.context).unwrap();
 	f.add_transaction(tx);
-	let mut observer_info = f.peer.clone();
+	let mut observer_info = f.peer.get_info().clone();
 	observer_info.addr = PeerAddr::Ip("127.0.0.2:3432".parse().unwrap());
 	let (observer, broadcasts) =
 		mwc_p2p::Peer::connected_for_test(observer_info, f.context, f.peers.clone());
@@ -1701,26 +1590,21 @@ fn compact_matching_transaction_is_accepted_without_full_block_request() {
 		.compact_block_received(&mut f.secp, compact.clone(), &f.peer)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 4);
-	assert_eq!(
-		broadcasts.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::CompactBlock
-	);
+	assert_messages(&broadcasts, &[Type::CompactBlock]);
 	assert!(f
 		.peers
 		.compact_block_received(&mut f.secp, compact, &f.peer)
 		.unwrap());
 	assert_eq!(broadcasts.try_iter().count(), 0);
-	let requests = f.request_missing_bodies();
-	assert_eq!(requests.try_iter().count(), 0);
-	assert!(!f.manager.has_block_request(&f.peer.addr, &hash));
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
+	assert!(f.peer_messages.is_empty());
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
 }
 
 #[test]
-fn body_catch_up_relays_only_the_completed_header_tip() {
+fn a_batch_relays_only_its_final_body_head() {
 	// Learn two headers before their bodies, then receive the child first.
-	// Buffering must announce nothing; applying the parent drains both tasks
-	// and announces just the child that makes the body and header heads equal.
+	// Buffering sends nothing. Applying both blocks in one commit announces
+	// only the child.
 	let mut f = Fixture::new(1_934_033);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
@@ -1740,9 +1624,10 @@ fn body_catch_up_relays_only_the_completed_header_tip() {
 			.unwrap();
 	}
 	f.peer
+		.get_info()
 		.update(child.header.height, child.header.total_difficulty());
-	let messages = f.request_missing_bodies();
-	assert_eq!(messages.try_iter().count(), 2);
+	let messages = f.request_missing_bodies(&[parent.header.clone(), child.header.clone()]);
+	assert_messages(&messages, &[Type::GetBlock; 2]);
 	assert!(f
 		.peers
 		.block_received(&mut f.secp, child.clone(), &f.peer)
@@ -1752,20 +1637,53 @@ fn body_catch_up_relays_only_the_completed_header_tip() {
 		.peers
 		.block_received(&mut f.secp, parent, &f.peer)
 		.unwrap());
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(
 		f.chain.head().unwrap().last_block_h,
 		child.hash(f.context).unwrap()
 	);
-	let announcements: Vec<_> = messages.try_iter().collect();
-	assert_eq!(announcements.len(), 1);
-	assert_eq!(
-		announcements[0].message_type_for_test(),
-		mwc_p2p::msg::Type::CompactBlock
-	);
+	assert_messages(&messages, &[Type::CompactBlock]);
 }
 
 #[test]
-fn header_before_pong_is_accepted_and_body_requests_wait_for_a_known_tip() {
+fn initial_body_sync_suppresses_broadcasts_until_following_the_tip() {
+	// Apply a historical block during catch-up. Its body must advance the
+	// chain silently. Once running, the next commit should be announced.
+	let mut f = Fixture::new(1_934_092);
+	let head = f.chain.head().unwrap();
+	let (_observer, messages) = f.connect_peer_at(3594, Direction::Outbound, head);
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::AwaitingPeers)
+		.unwrap();
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::BodySync {
+			archive_height: head.height,
+			current_height: head.height,
+			highest_height: head.height + 100,
+		})
+		.unwrap();
+	let block = f.block(&[]);
+	f.chain
+		.process_block(&mut f.secp, block, Options::NONE, HashSet::new())
+		.unwrap();
+	assert_eq!(f.chain.head().unwrap().height, head.height + 1);
+	assert!(messages.is_empty());
+
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::NoSync)
+		.unwrap();
+	let next = f.block(&[]);
+	f.chain
+		.process_block(&mut f.secp, next, Options::NONE, HashSet::new())
+		.unwrap();
+	assert_messages(&messages, &[Type::CompactBlock]);
+}
+
+#[test]
+fn higher_work_announcement_requests_the_body_before_pong() {
 	for (context, ahead) in [(1_934_081, false), (1_934_082, true)] {
 		let mut f = Fixture::new(context);
 		let block = f.block(&[]);
@@ -1776,45 +1694,111 @@ fn header_before_pong_is_accepted_and_body_requests_wait_for_a_known_tip() {
 		};
 		let info = PeerInfo {
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(handshake_work))),
-			..f.peer.clone()
+			..f.peer.get_info().clone()
 		};
 		let (peer, messages) = mwc_p2p::Peer::connected_for_test(info, context, f.peers.clone());
 		let peer = Arc::new(peer);
 		f.peers.add_connected(peer.clone()).unwrap();
-		assert!(!peer.info.has_known_tip());
+		assert!(!peer.get_info().has_known_tip());
 		// Normal propagation is allowed before a Ping/Pong supplies the height.
 		assert!(f
 			.peers
-			.header_received(block.header.clone(), &peer.info)
+			.header_received(block.header.clone(), &peer)
 			.unwrap());
 		let hash = block.hash(context).unwrap();
 		assert_eq!(f.chain.header_head().unwrap().last_block_h, hash);
-		assert_eq!(peer.info.has_known_tip(), !ahead);
-		assert_eq!(f.manager.has_block_request(&peer.info.addr, &hash), !ahead);
+		assert_eq!(peer.get_info().has_known_tip(), !ahead);
 		if ahead {
-			// An older valid header cannot supply the height of greater handshake
-			// work. The caller must wait without treating that as dishonest data.
-			assert_eq!(peer.info.get_height_and_difficulty(), (0, handshake_work));
-			assert_eq!(messages.try_iter().count(), 0);
-		} else {
+			// The header supplies a block hash even when it cannot supply the
+			// height corresponding to the greater handshake work.
 			assert_eq!(
-				messages.try_recv().unwrap().message_type_for_test(),
-				mwc_p2p::msg::Type::GetBlock
+				peer.get_info().get_height_and_difficulty(),
+				(0, handshake_work)
 			);
-			assert_eq!(messages.try_iter().count(), 0);
 		}
-		f.manager.apply_header_scores_for_test(&f.peers);
-		assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
+		assert_messages(&messages, &[Type::GetBlock]);
+		f.peers.apply_tracker_cleanup();
+		assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
 	}
 }
 
 #[test]
-fn announced_headers_request_their_bodies_and_relay_the_completed_tip() {
-	// A single header starts the body queue; an unsolicited headers page from
-	// another peer extends it. Each body must be requested from its announcer.
-	// A third-party response fulfils the child task, and a later corrupt copy
-	// must not replace that response or its supplier. Applying the parent then
-	// relays exactly the compact child that makes the two heads equal.
+fn request_the_missing_block_from_each_announcing_peer() {
+	// The first peer withholds the body. Its duplicate announcement should
+	// not prevent a second peer from supplying the same block.
+	let mut f = Fixture::new(1_934_091);
+	let block = f.block(&[]);
+	let head = f.chain.head().unwrap();
+	let (first, first_messages) = f.connect_peer_at(3591, Direction::Outbound, head);
+	let (second, second_messages) = f.connect_peer_at(3592, Direction::Inbound, head);
+	for peer in [&first, &first, &second] {
+		assert!(f.peers.header_received(block.header.clone(), peer).unwrap());
+	}
+	assert_messages(&first_messages, &[Type::GetBlock]);
+	assert_messages(&second_messages, &[Type::GetBlock]);
+	assert!(f
+		.peers
+		.block_received(&mut f.secp, block.clone(), &second)
+		.unwrap());
+	assert_eq!(
+		f.chain.head().unwrap().last_block_h,
+		block.hash(f.context).unwrap()
+	);
+
+	// After a body rewind the block has more work than our head, but its
+	// body is still stored. A new announcer should receive no request.
+	let parent = f.chain.get_block_header(&head.last_block_h).unwrap();
+	assert!(f
+		.chain
+		.reset_chain_head(&f.secp, &parent, mwc_chain::ChainHeadReset::Body)
+		.unwrap());
+	assert!(f
+		.chain
+		.block_exists(&block.hash(f.context).unwrap())
+		.unwrap());
+	let (third, messages) = f.connect_peer_at(3593, Direction::Outbound, head);
+	assert!(f.peers.header_received(block.header, &third).unwrap());
+	assert!(messages.is_empty());
+}
+
+#[test]
+fn abandoned_header_fork_does_not_block_body_tip_announcements() {
+	// Select a stronger fork without its bodies. A peer on our body branch
+	// announces the next block twice. Request it once and relay it on acceptance.
+	let mut f = Fixture::new(1_934_090);
+	let block = f.block(&[]);
+	let dir = TempDir::new().unwrap();
+	let fork = init_chain(f.context, &f.secp, &dir, Arc::new(NoopAdapter {}));
+	let keys = ExtKeychain::from_seed(&f.secp, &[44; 32], false).unwrap();
+	for _ in 0..5 {
+		let other = next_block(&fork, &mut f.secp, &keys, &[]);
+		fork.process_block(&mut f.secp, other.clone(), Options::NONE, HashSet::new())
+			.unwrap();
+		f.chain
+			.process_block_header(&other.header, Options::NONE)
+			.unwrap();
+	}
+	let abandoned = f.chain.header_head().unwrap();
+	assert!(abandoned.total_difficulty > block.header.total_difficulty());
+	let (peer, messages) = f.connect_peer_at(3590, Direction::Outbound, f.chain.head().unwrap());
+	for _ in 0..2 {
+		assert!(f
+			.peers
+			.header_received(block.header.clone(), &peer)
+			.unwrap());
+	}
+	assert_messages(&messages, &[Type::GetBlock]);
+	let hash = block.hash(f.context).unwrap();
+	assert!(f.peers.block_received(&mut f.secp, block, &peer).unwrap());
+	assert_eq!(f.chain.head().unwrap().last_block_h, hash);
+	assert_eq!(f.chain.header_head().unwrap(), abandoned);
+	assert_messages(&messages, &[Type::CompactBlock]);
+}
+
+#[test]
+fn consecutive_header_announcements_request_both_bodies_before_the_parent_arrives() {
+	// The parent body is still pending when the second peer announces the
+	// child. Both peers should receive a request without waiting for PeerSync.
 	let mut f = Fixture::new(1_934_035);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
@@ -1828,64 +1812,39 @@ fn announced_headers_request_their_bodies_and_relay_the_completed_tip() {
 		.process_block(&mut f.secp, parent.clone(), Options::NONE, HashSet::new())
 		.unwrap();
 	let child = next_block(&producer, &mut f.secp, &f.keychain, &[]);
-	let (first, first_messages) =
-		mwc_p2p::Peer::connected_for_test(f.peer.clone(), f.context, f.peers.clone());
-	let first = Arc::new(first);
-	f.peers.add_connected(first.clone()).unwrap();
-	let second_info = PeerInfo {
-		addr: PeerAddr::Ip("127.0.0.2:3435".parse().unwrap()),
-		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(Difficulty::min()))),
-		..f.peer.clone()
-	};
-	let (second, second_messages) =
-		mwc_p2p::Peer::connected_for_test(second_info, f.context, f.peers.clone());
-	let second = Arc::new(second);
-	f.peers.add_connected(second.clone()).unwrap();
+	let head = f.chain.head().unwrap();
+	let (first, first_messages) = f.connect_peer_at(3434, Direction::Inbound, head);
+	let (second, second_messages) = f.connect_peer_at(3435, Direction::Inbound, head);
 	assert!(f
 		.peers
-		.header_received(parent.header.clone(), &first.info)
+		.header_received(parent.header.clone(), &first)
 		.unwrap());
+	assert_messages(&first_messages, &[Type::GetBlock]);
+	// An unsolicited Headers page cannot start a download.
 	f.peers
-		.headers_received(&[child.header.clone()], 0, &second.info)
+		.headers_received(std::slice::from_ref(&child.header), 0, &second)
 		.unwrap();
-	assert!(f
-		.manager
-		.has_block_request(&first.info.addr, &parent.hash(f.context).unwrap()));
-	assert!(f
-		.manager
-		.has_block_request(&second.info.addr, &child.hash(f.context).unwrap()));
-	for messages in [&first_messages, &second_messages] {
-		assert_eq!(
-			messages.try_recv().unwrap().message_type_for_test(),
-			mwc_p2p::msg::Type::GetBlock
-		);
-		assert_eq!(messages.try_iter().count(), 0);
-	}
-	// A repeated header must not create another task or resend its request.
-	f.peers
-		.headers_received(&[child.header.clone()], 0, &second.info)
-		.unwrap();
-	assert_eq!(second_messages.try_iter().count(), 0);
+	assert!(second_messages.is_empty());
 	assert!(f
 		.peers
-		.block_received(&mut f.secp, child.clone(), &first.info)
+		.header_received(child.header.clone(), &second)
 		.unwrap());
-	assert!(!f
-		.manager
-		.has_block_request(&second.info.addr, &child.hash(f.context).unwrap()));
-	let mut duplicate = child.clone();
-	duplicate.body.outputs[0].proof.proof[0] ^= 1;
-	assert!(f
-		.peers
-		.block_received(&mut f.secp, duplicate, &second.info)
-		.unwrap());
+	assert_messages(&second_messages, &[Type::GetBlock]);
+	assert_eq!(f.chain.header_head().unwrap().height, child.header.height);
 	assert_eq!(
-		first_messages.try_iter().count() + second_messages.try_iter().count(),
-		0
+		second.get_info().get_height_and_difficulty(),
+		(child.header.height, child.header.total_difficulty())
 	);
+	assert!(!f.manager.receive_block(&parent, &first).unwrap());
+	assert!(f.peers.block_received(&mut f.secp, parent, &first).unwrap());
+	// Separate commits each advance the body head. Knowing the child's
+	// header must not delay the parent's broadcast.
+	for messages in [&first_messages, &second_messages] {
+		assert_messages(messages, &[Type::CompactBlock]);
+	}
 	assert!(f
 		.peers
-		.block_received(&mut f.secp, parent, &first.info)
+		.block_received(&mut f.secp, child.clone(), &second)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap(), f.chain.header_head().unwrap());
 	assert_eq!(
@@ -1893,20 +1852,15 @@ fn announced_headers_request_their_bodies_and_relay_the_completed_tip() {
 		child.hash(f.context).unwrap()
 	);
 	for messages in [&first_messages, &second_messages] {
-		assert_eq!(
-			messages.try_recv().unwrap().message_type_for_test(),
-			mwc_p2p::msg::Type::CompactBlock
-		);
-		assert_eq!(messages.try_iter().count(), 0);
+		assert_messages(messages, &[Type::CompactBlock]);
 	}
-	assert!(!f.peers.is_banned(&second.info.addr).unwrap());
+	assert!(!f.peers.is_banned(&second.get_info().addr).unwrap());
 }
 
 #[test]
-fn reorg_bodies_relay_only_when_the_new_branch_reaches_the_header_tip() {
+fn reorg_bodies_relay_only_when_the_new_branch_wins_by_work() {
 	// Select a four-block fork while the body head stays on the old three-block
-	// branch. Applying the first three fork bodies must preserve that head and
-	// send nothing. The fourth wins by work and relays a compact block.
+	// branch. Only the fourth block wins by work and triggers a relay.
 	let mut f = Fixture::new(1_934_036);
 	let old_head = f.chain.head().unwrap();
 	let source_dir = TempDir::new().unwrap();
@@ -1924,27 +1878,26 @@ fn reorg_bodies_relay_only_when_the_new_branch_reaches_the_header_tip() {
 		fork.push(block);
 	}
 	let target = f.chain.header_head().unwrap();
-	f.peer.update(target.height, target.total_difficulty);
-	let messages = f.request_missing_bodies();
-	assert_eq!(messages.try_iter().count(), 4);
-	for block in &fork[..3] {
-		assert!(f
-			.peers
-			.block_received(&mut f.secp, block.clone(), &f.peer)
-			.unwrap());
+	f.peer
+		.get_info()
+		.update(target.height, target.total_difficulty);
+	let headers: Vec<_> = fork.iter().map(|block| block.header.clone()).collect();
+	let messages = f.request_missing_bodies(&headers);
+	let limit = f.chain.get_pibd_params().get_blocks_request_per_peer();
+	for batch in fork.chunks(limit) {
 		assert_eq!(f.chain.head().unwrap(), old_head);
-		assert_eq!(messages.try_iter().count(), 0);
+		assert_messages(&messages, &vec![Type::GetBlock; batch.len()]);
+		for block in batch {
+			assert!(f
+				.peers
+				.block_received(&mut f.secp, block.clone(), &f.peer)
+				.unwrap());
+		}
+		assert!(messages.is_empty());
+		f.manager.sync_request(&f.peers).unwrap();
 	}
-	assert!(f
-		.peers
-		.block_received(&mut f.secp, fork[3].clone(), &f.peer)
-		.unwrap());
 	assert_eq!(f.chain.head().unwrap(), target);
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::CompactBlock
-	);
-	assert_eq!(messages.try_iter().count(), 0);
+	assert_messages(&messages, &[Type::CompactBlock]);
 }
 
 #[test]
@@ -1956,49 +1909,48 @@ fn unsolicited_headers_and_blocks_wait_for_snapshot_validation() {
 	let block = f.block(&[]);
 	let old_head = f.chain.header_head().unwrap();
 	let (peer, messages) =
-		mwc_p2p::Peer::connected_for_test(f.peer.clone(), f.context, f.peers.clone());
+		mwc_p2p::Peer::connected_for_test(f.peer.get_info().clone(), f.context, f.peers.clone());
 	let peer = Arc::new(peer);
 	f.peers.add_connected(peer.clone()).unwrap();
+	f.adapter.sync_state.reset().unwrap();
 	f.adapter
 		.sync_state
-		.update(SyncStatus::ValidatingKernelsHistory {
+		.update_status(SyncStatus::ValidatingKernelsHistory {
 			headers: 0,
 			headers_total: old_head.height,
-		});
-	assert!(f
-		.peers
-		.header_received(block.header.clone(), &peer.info)
-		.unwrap());
-	f.peers
-		.headers_received(&[block.header.clone()], 0, &peer.info)
+		})
 		.unwrap();
 	assert!(f
 		.peers
-		.block_received(&mut f.secp, block.clone(), &peer.info)
+		.header_received(block.header.clone(), &peer)
+		.unwrap());
+	f.peers
+		.headers_received(&[block.header.clone()], 0, &peer)
+		.unwrap();
+	assert!(f
+		.peers
+		.block_received(&mut f.secp, block.clone(), &peer)
 		.unwrap());
 	assert!(f
 		.peers
 		.compact_block_received(
 			&mut f.secp,
 			CompactBlock::from(block.clone()).unwrap(),
-			&peer.info
+			&peer
 		)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap(), old_head);
 	assert_eq!(f.chain.header_head().unwrap(), old_head);
 	assert_eq!(messages.try_iter().count(), 0);
-	f.adapter.sync_state.reset();
+	f.adapter
+		.sync_state
+		.update_status(SyncStatus::NoSync)
+		.unwrap();
 	assert!(f
 		.peers
-		.header_received(block.header.clone(), &peer.info)
+		.header_received(block.header.clone(), &peer)
 		.unwrap());
-	assert!(f
-		.manager
-		.has_block_request(&peer.info.addr, &block.hash(f.context).unwrap()));
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::GetBlock
-	);
+	assert_messages(&messages, &[Type::GetBlock]);
 }
 
 #[test]
@@ -2019,15 +1971,18 @@ fn accepted_fork_does_not_relay_while_existing_heads_match() {
 		fork.hash(f.context).unwrap()
 	);
 	let (observer, messages) =
-		mwc_p2p::Peer::connected_for_test(f.peer.clone(), f.context, f.peers.clone());
+		mwc_p2p::Peer::connected_for_test(f.peer.get_info().clone(), f.context, f.peers.clone());
 	f.peers.add_connected(Arc::new(observer)).unwrap();
 	f.chain
 		.process_block(&mut f.secp, block.clone(), Options::MINE, HashSet::new())
 		.unwrap();
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::CompactBlock
-	);
+	assert_messages(&messages, &[Type::CompactBlock]);
+	// The competing body is missing, but equal work does not warrant a request.
+	assert!(f
+		.peers
+		.header_received(fork.header.clone(), &f.peer)
+		.unwrap());
+	assert!(f.peer_messages.is_empty());
 	assert!(f
 		.peers
 		.block_received(&mut f.secp, fork.clone(), &f.peer)
@@ -2055,13 +2010,10 @@ fn accepted_fork_does_not_relay_while_existing_heads_match() {
 }
 
 // Workflow: a second chain shares blocks 1..3 and produces parent 4 and child 5.
-// The receiver knows only parent 4's header and holds the alternate proof for
-// child 5. Deliver compact child 5, full child 5, then full parent 4, in that order.
-// Expected: discard the guessed child and request its full body without banning
-// the sender. BodySync buffers that response until the parent arrives, then
-// applies both blocks in order.
+// The child announcement cannot advance without the parent. Sync then requests
+// both bodies explicitly and buffers the full child until the parent arrives.
 #[test]
-fn compact_missing_parent_fetches_full_body_into_body_sync_queue() {
+fn compact_missing_parent_waits_for_requested_bodies() {
 	let mut f = Fixture::new(1_934_003);
 	let (mined, local) = f.proof_variants();
 	let producer_dir = TempDir::new().unwrap();
@@ -2078,9 +2030,7 @@ fn compact_missing_parent_fetches_full_body_into_body_sync_queue() {
 	let child = next_block(&producer, &mut f.secp, &f.keychain, &[mined]);
 	let compact = CompactBlock::from(child.clone()).unwrap();
 	let hash = compact.hash(f.context).unwrap();
-	// Knowing the parent header lets the child's header pass validation, while
-	// withholding the parent body makes the reconstructed child fail with missing
-	// ancestry. This isolates deferred body validation from missing-header handling.
+	// The child header is valid, but the body cannot extend the current head.
 	f.chain
 		.process_block_header(&parent.header, Options::NONE)
 		.unwrap();
@@ -2090,31 +2040,30 @@ fn compact_missing_parent_fetches_full_body_into_body_sync_queue() {
 		.compact_block_received(&mut f.secp, compact, &f.peer)
 		.unwrap());
 	assert!(!f.chain.block_exists(&hash).unwrap());
-	let requests = f.request_missing_bodies();
-	assert!(requests.try_iter().count() > 0);
-	assert!(f.manager.has_block_request(&f.peer.addr, &hash));
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
+	assert!(f.peer_messages.is_empty());
+	let requests = f.request_missing_bodies(&[parent.header.clone(), child.header.clone()]);
+	assert_messages(&requests, &[Type::GetBlock; 2]);
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
 
 	// The requested full response stays in its task until the parent arrives.
 	// It must not be applied early or inherit the failed local reconstruction.
 	assert!(f.peers.block_received(&mut f.secp, child, &f.peer).unwrap());
 	assert!(!f.chain.block_exists(&hash).unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 3);
-	// Parent arrival applies the ready prefix, preserving the child's supplier
-	// identity through deferred validation.
+	// The sync poll applies both bodies in order.
 	assert!(f
 		.peers
 		.block_received(&mut f.secp, parent, &f.peer)
 		.unwrap());
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.head().unwrap().height, 5);
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
 }
 
 #[test]
-fn a_full_response_replaces_a_buffered_reconstruction_without_blame() {
-	// Request the parent, then reconstruct its child with a different local
-	// rangeproof. A later full child must replace that guess while both wait
-	// for the parent, and applying them must not ban the compact-block supplier.
+fn compact_announcement_cannot_replace_requested_full_body() {
+	// The compact child uses a different local proof. Only the requested
+	// full body may enter the sync task, even if the child arrives first.
 	let mut f = Fixture::new(1_934_038);
 	let (mined, local) = f.proof_variants();
 	let source_dir = TempDir::new().unwrap();
@@ -2133,9 +2082,10 @@ fn a_full_response_replaces_a_buffered_reconstruction_without_blame() {
 		.process_block_header(&parent.header, Options::NONE)
 		.unwrap();
 	f.peer
-		.update(parent.header.height, parent.header.total_difficulty());
-	let messages = f.request_missing_bodies();
-	assert_eq!(messages.try_iter().count(), 1);
+		.get_info()
+		.update(child.header.height, child.header.total_difficulty());
+	let messages = f.request_missing_bodies(&[parent.header.clone(), child.header.clone()]);
+	assert_messages(&messages, &[Type::GetBlock; 2]);
 	f.add_transaction(local);
 	assert!(f
 		.peers
@@ -2146,37 +2096,28 @@ fn a_full_response_replaces_a_buffered_reconstruction_without_blame() {
 		)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 3);
-	let full_supplier = PeerInfo {
-		addr: PeerAddr::Ip("127.0.0.2:3438".parse().unwrap()),
-		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(Difficulty::min()))),
-		..f.peer.clone()
-	};
+	assert!(messages.is_empty());
 	assert!(f
 		.peers
-		.block_received(&mut f.secp, child.clone(), &full_supplier)
+		.block_received(&mut f.secp, child.clone(), &f.peer)
 		.unwrap());
 	assert!(f
 		.peers
 		.block_received(&mut f.secp, parent, &f.peer)
 		.unwrap());
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(
 		f.chain.head().unwrap().last_block_h,
 		child.hash(f.context).unwrap()
 	);
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
-	assert!(!f.peers.is_banned(&full_supplier.addr).unwrap());
-	assert_eq!(
-		messages.try_recv().unwrap().message_type_for_test(),
-		mwc_p2p::msg::Type::CompactBlock
-	);
-	assert_eq!(messages.try_iter().count(), 0);
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
+	assert_messages(&messages, &[Type::CompactBlock]);
 }
 
-// Buffer an invalid child from one peer, then deliver its valid parent from
-// another. Delayed validation must ban only the child's supplier, keep the
-// parent, and retry the child through BodySync.
+// An unrelated peer cannot fill another supplier's pending child slot.
+// Once the parent is applied, a bad direct extension implicates only its sender.
 #[test]
-fn body_sync_bans_buffered_child_supplier_without_banning_parent_supplier() {
+fn unrelated_child_cannot_replace_a_sync_response() {
 	let mut f = Fixture::new(1_934_031);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
@@ -2196,39 +2137,48 @@ fn body_sync_bans_buffered_child_supplier_without_banning_parent_supplier() {
 			.unwrap();
 	}
 	f.peer
+		.get_info()
 		.update(child.header.height, child.header.total_difficulty());
-	let requests = f.request_missing_bodies();
-	assert_eq!(requests.try_iter().count(), 2);
+	let requests = f.request_missing_bodies(&[parent.header.clone(), child.header.clone()]);
+	assert_messages(&requests, &[Type::GetBlock; 2]);
 	let bad_peer = PeerInfo {
 		addr: PeerAddr::Ip("127.0.0.2:3431".parse().unwrap()),
 		live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(
 			child.header.total_difficulty(),
 		))),
-		..f.peer.clone()
+		..f.peer.get_info().clone()
 	};
+	let (bad_peer, _messages) =
+		mwc_p2p::Peer::connected_for_test(bad_peer, f.context, f.peers.clone());
+	let bad_peer = Arc::new(bad_peer);
 	let mut invalid_child = child.clone();
 	invalid_child.body.outputs[0].proof.proof[0] ^= 1;
 	assert!(f
 		.peers
-		.block_received(&mut f.secp, invalid_child, &bad_peer)
+		.block_received(&mut f.secp, invalid_child.clone(), &bad_peer)
 		.unwrap());
 	assert_eq!(f.chain.head().unwrap().height, 3);
-	assert!(!f.peers.is_banned(&bad_peer.addr).unwrap());
+	assert!(!f.peers.is_banned(&bad_peer.get_info().addr).unwrap());
 	assert!(f
 		.peers
 		.block_received(&mut f.secp, parent, &f.peer)
 		.unwrap());
-	assert_eq!(f.chain.head().unwrap().height, 4);
-	assert!(f.peers.is_banned(&bad_peer.addr).unwrap());
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
 	f.manager.sync_request(&f.peers).unwrap();
-	assert_eq!(requests.try_iter().count(), 1);
-	assert!(f
-		.manager
-		.has_block_request(&f.peer.addr, &child.hash(f.context).unwrap()));
+	assert_eq!(f.chain.head().unwrap().height, 4);
+	// The parent was committed separately and is announced immediately.
+	assert_messages(&requests, &[Type::CompactBlock]);
+	assert!(!f.peers.is_banned(&bad_peer.get_info().addr).unwrap());
+	assert!(!f
+		.peers
+		.block_received(&mut f.secp, invalid_child, &bad_peer)
+		.unwrap());
+	assert!(f.peers.is_banned(&bad_peer.get_info().addr).unwrap());
+	assert!(requests.is_empty());
 	assert!(f.peers.block_received(&mut f.secp, child, &f.peer).unwrap());
+	f.manager.sync_request(&f.peers).unwrap();
 	assert_eq!(f.chain.head().unwrap().height, 5);
-	assert!(!f.peers.is_banned(&f.peer.addr).unwrap());
+	assert_messages(&requests, &[Type::CompactBlock]);
+	assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
 }
 
 // Receive an already-stored body, then a new body, then an older body. Both known
@@ -2243,7 +2193,7 @@ fn full_blocks_preserve_best_peer_tip() {
 		.block_received(&mut f.secp, known.clone(), &f.peer)
 		.unwrap());
 	assert_eq!(
-		f.peer.get_height_and_difficulty(),
+		f.peer.get_info().get_height_and_difficulty(),
 		(known.header.height, known.header.total_difficulty())
 	);
 
@@ -2253,7 +2203,7 @@ fn full_blocks_preserve_best_peer_tip() {
 		.block_received(&mut f.secp, block.clone(), &f.peer)
 		.unwrap());
 	assert_eq!(
-		f.peer.get_height_and_difficulty(),
+		f.peer.get_info().get_height_and_difficulty(),
 		(block.header.height, block.header.total_difficulty())
 	);
 	assert!(f
@@ -2261,7 +2211,7 @@ fn full_blocks_preserve_best_peer_tip() {
 		.block_received(&mut f.secp, f.history[0].clone(), &f.peer)
 		.unwrap());
 	assert_eq!(
-		f.peer.get_height_and_difficulty(),
+		f.peer.get_info().get_height_and_difficulty(),
 		(block.header.height, block.header.total_difficulty())
 	);
 }
@@ -2282,8 +2232,11 @@ fn compact_invalid_header_still_bans_sender() {
 		.peers
 		.compact_block_received(&mut f.secp, compact, &f.peer)
 		.unwrap());
-	assert!(f.peers.is_banned(&f.peer.addr).unwrap());
-	assert_eq!(f.peer.get_height_and_difficulty(), (0, Difficulty::min()));
+	assert!(f.peers.is_banned(&f.peer.get_info().addr).unwrap());
+	assert_eq!(
+		f.peer.get_info().get_height_and_difficulty(),
+		(0, Difficulty::min())
+	);
 }
 
 #[test]
@@ -2306,7 +2259,7 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 				Direction::Outbound
 			},
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(work))),
-			..f.peer.clone()
+			..f.peer.get_info().clone()
 		};
 		info.update(height, work);
 		let (peer, receiver) =
@@ -2322,7 +2275,7 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 	let inbound = peer(3493, true, 2, work);
 	let progressing = peer(3494, false, 2, work);
 	progressing
-		.info
+		.get_info()
 		.update(3, blocks[1].header.total_difficulty());
 	let better = peer(
 		3495,
@@ -2340,41 +2293,46 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 		.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 	assert_eq!(summary.removed_peers, 0);
 	for peer in [&wrong, &progressing, &matching, &inbound, &better, &equal] {
-		assert!(f.peers.get_connected_peer(&peer.info.addr).is_some());
+		assert!(f.peers.get_connected_peer(&peer.get_info().addr).is_some());
 	}
 
 	// Inject the tip changes directly to isolate cleanup counters: normal peer updates
 	// now retain the best work/height pair rather than allowing these regressions.
 	// Adapting to our branch resets this peer's first incompatible result.
-	wrong.info.live_info.write().height = 1;
+	wrong.get_info().live_info.write().height = 1;
 	let summary = f
 		.peers
 		.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 	assert_eq!(summary.removed_peers, 1);
-	assert!(f.peers.get_connected_peer(&wrong.info.addr).is_some());
-	assert!(f.peers.get_connected_peer(&progressing.info.addr).is_none());
-	assert!(!f.peers.is_banned(&progressing.info.addr).unwrap());
+	assert!(f.peers.get_connected_peer(&wrong.get_info().addr).is_some());
+	assert!(f
+		.peers
+		.get_connected_peer(&progressing.get_info().addr)
+		.is_none());
+	assert!(!f.peers.is_banned(&progressing.get_info().addr).unwrap());
 
 	// A later mismatch needs two new consecutive cleanup results.
-	wrong.info.live_info.write().height = 2;
+	wrong.get_info().live_info.write().height = 2;
 	let summary = f
 		.peers
 		.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 	assert_eq!(summary.removed_peers, 0);
-	assert!(f.peers.get_connected_peer(&wrong.info.addr).is_some());
+	assert!(f.peers.get_connected_peer(&wrong.get_info().addr).is_some());
 	let summary = f
 		.peers
 		.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 	assert_eq!(summary.removed_peers, 1);
-	assert!(f.peers.get_connected_peer(&wrong.info.addr).is_none());
-	assert!(!f.peers.is_banned(&wrong.info.addr).unwrap());
+	assert!(f.peers.get_connected_peer(&wrong.get_info().addr).is_none());
+	assert!(!f.peers.is_banned(&wrong.get_info().addr).unwrap());
 	for peer in [&matching, &inbound, &better, &equal] {
-		assert!(f.peers.get_connected_peer(&peer.info.addr).is_some());
+		assert!(f.peers.get_connected_peer(&peer.get_info().addr).is_some());
 	}
 
 	// Four cleanup checks have elapsed. Moving within one block of our
 	// body tip resets the outbound peer's lag count, despite the header lead.
-	matching.info.update(2, blocks[1].header.total_difficulty());
+	matching
+		.get_info()
+		.update(2, blocks[1].header.total_difficulty());
 	for _ in 0..5 {
 		let summary = f
 			.peers
@@ -2382,7 +2340,7 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 		assert_eq!(summary.removed_peers, 0);
 		assert!(f
 			.peers
-			.get_connected_peer(&lagging_inbound.info.addr)
+			.get_connected_peer(&lagging_inbound.get_info().addr)
 			.is_some());
 	}
 	let summary = f
@@ -2393,17 +2351,20 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 	// inbound peers connected so they can catch up from us.
 	assert!(f
 		.peers
-		.get_connected_peer(&lagging_outbound.info.addr)
+		.get_connected_peer(&lagging_outbound.get_info().addr)
 		.is_none());
-	assert!(!f.peers.is_banned(&lagging_outbound.info.addr).unwrap());
+	assert!(!f
+		.peers
+		.is_banned(&lagging_outbound.get_info().addr)
+		.unwrap());
 	assert!(f
 		.peers
-		.get_connected_peer(&lagging_inbound.info.addr)
+		.get_connected_peer(&lagging_inbound.get_info().addr)
 		.is_some());
 
 	// Falling behind again needs ten new consecutive checks, even on our branch.
 	{
-		let mut info = matching.info.live_info.write();
+		let mut info = matching.get_info().live_info.write();
 		info.height = 1;
 		info.total_difficulty = work;
 	}
@@ -2412,15 +2373,21 @@ fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 			.peers
 			.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 		assert_eq!(summary.removed_peers, 0);
-		assert!(f.peers.get_connected_peer(&matching.info.addr).is_some());
+		assert!(f
+			.peers
+			.get_connected_peer(&matching.get_info().addr)
+			.is_some());
 	}
 	let summary = f
 		.peers
 		.clean_peers(10, 10, Capabilities::UNKNOWN, P2PConfig::default());
 	assert_eq!(summary.removed_peers, 1);
-	assert!(f.peers.get_connected_peer(&matching.info.addr).is_none());
-	assert!(!f.peers.is_banned(&matching.info.addr).unwrap());
+	assert!(f
+		.peers
+		.get_connected_peer(&matching.get_info().addr)
+		.is_none());
+	assert!(!f.peers.is_banned(&matching.get_info().addr).unwrap());
 	for peer in [&inbound, &better, &equal, &one_behind, &lagging_inbound] {
-		assert!(f.peers.get_connected_peer(&peer.info.addr).is_some());
+		assert!(f.peers.get_connected_peer(&peer.get_info().addr).is_some());
 	}
 }

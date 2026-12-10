@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use mwc_chain::SyncState;
+use mwc_chain::NodeSyncStatus;
 use mwc_core::core::hash::Hash;
 use mwc_core::global;
 use mwc_core::pow::Difficulty;
@@ -85,7 +85,7 @@ fn peer_handshake() {
 		&tor_config,
 		net_adapter.clone(),
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		stop_state.clone(),
 	)
 	.unwrap();
@@ -124,12 +124,19 @@ fn peer_handshake() {
 		HANDSHAKE_TEST_CONTEXT_ID,
 	)
 	.unwrap();
-	peer.start_listening(stream, Arc::new(SyncState::new()), server_inner)
+	let peer = Arc::new(peer);
+	peer.start_listening(stream, Arc::new(NodeSyncStatus::new(false)), server_inner)
 		.unwrap();
 
 	// Both local callers supplied UNKNOWN; the handshake must add BLOCK_EXTRA.
-	assert_eq!(peer.info.capabilities, mwc_p2p::Capabilities::BLOCK_EXTRA);
-	assert!(peer.info.user_agent.ends_with(env!("CARGO_PKG_VERSION")));
+	assert_eq!(
+		peer.get_info().capabilities,
+		mwc_p2p::Capabilities::BLOCK_EXTRA
+	);
+	assert!(peer
+		.get_info()
+		.user_agent
+		.ends_with(env!("CARGO_PKG_VERSION")));
 
 	thread::sleep(time::Duration::from_secs(1));
 
@@ -138,11 +145,11 @@ fn peer_handshake() {
 
 	let server_peer = server.peers.get_connected_peer(&my_addr).unwrap();
 	assert_eq!(
-		server_peer.info.capabilities,
+		server_peer.get_info().capabilities,
 		mwc_p2p::Capabilities::BLOCK_EXTRA
 	);
 	assert_eq!(
-		server_peer.info.get_height_and_difficulty().1,
+		server_peer.get_info().get_height_and_difficulty().1,
 		Difficulty::min()
 	);
 	assert!(server.peers.iter().connected().count() > 0);
@@ -172,7 +179,7 @@ fn peer_connect_rejects_banned_outbound_peer() {
 		&tor_config,
 		net_adapter,
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		Arc::new(StopState::new()),
 	)
 	.unwrap();
@@ -249,7 +256,7 @@ fn server_connect_rejects_banned_peer_before_dialing() {
 		&tor_config,
 		Arc::new(mwc_p2p::DummyAdapter {}),
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		Arc::new(StopState::new()),
 	)
 	.unwrap();
@@ -302,7 +309,7 @@ fn inbound_bad_handshake_bans_known_ip_source() {
 		&tor_config,
 		net_adapter,
 		Hash::from_vec(&vec![]),
-		Arc::new(SyncState::new()),
+		Arc::new(NodeSyncStatus::new(false)),
 		stop_state.clone(),
 	)
 	.unwrap();

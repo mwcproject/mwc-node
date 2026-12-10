@@ -25,7 +25,7 @@ use crate::types::{
 	Version,
 };
 use crate::{rest::*, BlockListing};
-use mwc_chain::{Chain, SyncState};
+use mwc_chain::{Chain, NodeSyncStatus};
 use mwc_core::core::hash::Hash;
 use mwc_core::core::hash::Hashed;
 use mwc_core::core::transaction::Transaction;
@@ -150,7 +150,7 @@ where
 	pub peers: Weak<mwc_p2p::Peers>,
 	pub chain: Weak<Chain>,
 	pub tx_pool: Weak<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
-	pub sync_state: Weak<SyncState>,
+	pub sync_state: Weak<NodeSyncStatus>,
 	pub process_status_cache: Arc<Mutex<ProcessStatusCache>>,
 	start_time: Instant,
 }
@@ -177,7 +177,7 @@ where
 		peers: Weak<mwc_p2p::Peers>,
 		chain: Weak<Chain>,
 		tx_pool: Weak<RecursiveRwLock<mwc_pool::TransactionPool<B, P>>>,
-		sync_state: Weak<SyncState>,
+		sync_state: Weak<NodeSyncStatus>,
 		start_time: Instant,
 		process_status_cache: Arc<Mutex<ProcessStatusCache>>,
 	) -> Self {

@@ -693,8 +693,8 @@ impl<I: Iterator<Item = Range<u64>>> Iterator for UnprunedIterator<I> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use mwc_crates::filetime::{set_file_mtime, FileTime};
 	use std::fs;
+	use std::time::{Duration, UNIX_EPOCH};
 
 	#[test]
 	fn open_preserves_imported_roots_on_flush_and_discard() {
@@ -707,8 +707,13 @@ mod tests {
 			prunes.flush().unwrap();
 		}
 
-		let old_time = FileTime::from_unix_time(1, 0);
-		set_file_mtime(&path, old_time).unwrap();
+		let old_time = UNIX_EPOCH + Duration::from_secs(1);
+		fs::File::options()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.set_modified(old_time)
+			.unwrap();
 		let mut reopened = PruneList::open(&path).unwrap();
 		assert_eq!(reopened.to_vec(), [3, 6]);
 		assert_eq!(reopened.get_total_shift().unwrap(), 4);
@@ -721,10 +726,7 @@ mod tests {
 		assert_eq!(reopened.get_total_leaf_shift().unwrap(), 4);
 		reopened.flush().unwrap();
 		assert_eq!(read_bitmap(&path).unwrap(), Bitmap::of(&[3, 6]));
-		assert_eq!(
-			FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
-			old_time
-		);
+		assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_time);
 	}
 
 	#[test]
@@ -738,19 +740,18 @@ mod tests {
 		prunes.flush().unwrap();
 		assert_eq!(read_bitmap(&path).unwrap(), Bitmap::of(&[3]));
 
-		let old_time = FileTime::from_unix_time(1, 0);
-		set_file_mtime(&path, old_time).unwrap();
+		let old_time = UNIX_EPOCH + Duration::from_secs(1);
+		fs::File::options()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.set_modified(old_time)
+			.unwrap();
 		prunes.flush().unwrap();
-		assert_eq!(
-			FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
-			old_time
-		);
+		assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_time);
 		let mut reopened = PruneList::open(&path).unwrap();
 		reopened.flush().unwrap();
-		assert_eq!(
-			FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
-			old_time
-		);
+		assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_time);
 
 		// A supplied bitmap is new state even when it equals its backup.
 		let mut replacement = PruneList::new(Some(path.clone()), Bitmap::of(&[7])).unwrap();

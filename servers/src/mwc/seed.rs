@@ -18,6 +18,7 @@
 //! configurable with either no peers, a user-defined list or a preset
 //! list of DNS records (the default).
 
+use mwc_chain::SyncStatus;
 use mwc_core::global;
 use mwc_core::global::PEER_PING_INTERVAL_SECONDS;
 use mwc_core::global::{FLOONET_DNS_SEEDS, MAINNET_DNS_SEEDS};
@@ -43,11 +44,6 @@ use std::{thread, time};
 
 const CONNECT_TO_SEED_INTERVAL: u64 = 30;
 const EXPIRE_INTERVAL: u64 = 3600;
-const PEERS_CHECK_TIME_FULL: u64 = 60;
-const PEERS_CHECK_TIME_BOOST: u64 = 10;
-const PEERS_MONITOR_INTERVAL: u64 = 60;
-const PEER_ACTIVE_BOOST_INTERVAL: u64 = 40; // How many seconds we can explore peers actively since any a new one was discovered
-
 const PEER_RECONNECT_INTERVAL: u64 = 600;
 const SEED_RECONNECT_INTERVAL: u64 = 60;
 const PEER_Q_EXPECTED_SIZE: usize = 30;
@@ -82,7 +78,7 @@ pub fn connect_and_monitor(
 			// check seeds first
 			let now = time::Instant::now();
 			let mut seed_connect_time;
-			let mut peers_connect_time = now + time::Duration::from_secs(PEERS_CHECK_TIME_BOOST);
+			let mut peers_connect_time = now + SyncStatus::MIN_PEER_CONNECT_INTERVAL;
 			let mut expire_check_time = now + time::Duration::from_secs(EXPIRE_INTERVAL);
 			let mut peer_monitor_time = now;
 			let mut replacement_attempts = 0usize;
@@ -107,8 +103,6 @@ pub fn connect_and_monitor(
 			let mut connection_threads: Vec<PeerConnectThread> = Vec::new();
 
 			let mut last_peer_restore_time_limit = 0;
-
-			peers.reset_last_peer_add_timestamp();
 
 			// CPU usage in the range 0.0 - 1.0
 			let mut cpu_usage: f64 = 0.0;
@@ -176,31 +170,22 @@ pub fn connect_and_monitor(
 						error!("failed to monitor peers: {:?}", e);
 					}
 
-					if peers.is_sync_mode() || !has_enough_peers {
-						peer_monitor_time = now
-							+ time::Duration::from_secs(
-								PEERS_MONITOR_INTERVAL / 5
-									+ (PEERS_MONITOR_INTERVAL as f64 * 4.0 / 5.0 * cpu_usage)
-										as u64,
-							); // every 12 seconds let's do the check
-					} else {
-						peer_monitor_time = now + time::Duration::from_secs(PEERS_MONITOR_INTERVAL);
-						// once a minute checking
-					}
+					peer_monitor_time = now
+						+ peers
+							.sync_status()
+							.peer_monitor_interval(has_enough_peers, cpu_usage);
 				}
 
 				// Cleanup can change the count and schedule replacements even when
 				// the remaining connections still meet the ordinary minimum.
 				let has_enough_peers = peers.enough_outbound_peers();
-				// make several attempts to get peers as quick as possible
-				// with exponential backoff
+				// Refill vacant slots promptly after cleanup or completed attempts.
 				if now > peers_connect_time
 					|| replacement_attempts > previous_replacement_attempts
 					|| (!has_enough_peers && finished_connection_attempts > 0)
 				{
-					let is_boost = peers.is_boosting_mode();
 					if has_enough_peers && replacement_attempts == 0 {
-						peers_connect_time = now + time::Duration::from_secs(PEERS_CHECK_TIME_FULL);
+						peers_connect_time = now + SyncStatus::REGULAR_PEER_CONNECT_INTERVAL;
 					} else {
 						if connection_threads.len() < PEER_CONNECT_POOL_SIZE {
 							let active_before = connection_threads.len();
@@ -227,18 +212,7 @@ pub fn connect_and_monitor(
 							);
 						}
 
-						let outbound_was_discovered_boost =
-							peers.was_peer_added_within(PEER_ACTIVE_BOOST_INTERVAL);
-
-						let duration = if is_boost && outbound_was_discovered_boost {
-							PEERS_CHECK_TIME_BOOST
-								+ ((PEERS_CHECK_TIME_FULL - PEERS_CHECK_TIME_BOOST) as f64
-									* cpu_usage) as u64
-						} else {
-							PEERS_CHECK_TIME_FULL
-						};
-
-						peers_connect_time = now + time::Duration::from_secs(duration);
+						peers_connect_time = now + peers.peer_connect_interval(cpu_usage);
 					}
 				}
 
@@ -350,8 +324,8 @@ fn monitor_peers(
 		defuncts.len(),
 	);
 
-	let boost_peers_capabilities = peers.get_boost_peers_capabilities();
-	let in_sync_mode = peers.is_sync_mode();
+	let required_capabilities = peers.required_peer_capabilities();
+	let status = peers.sync_status();
 	let discovery_capabilities = peers.get_peer_discovery_capabilities();
 
 	let restore_time_limit = network_status::get_last_network_reliable_time();
@@ -371,8 +345,8 @@ fn monitor_peers(
 		config
 			.peer_max_inbound_count
 			.unwrap_or(PEER_MAX_INBOUND_COUNT) as usize,
-		config.peer_max_outbound_count(in_sync_mode) as usize,
-		boost_peers_capabilities,
+		config.peer_max_outbound_count(status) as usize,
+		required_capabilities,
 		config.clone_without_secrets(),
 	);
 	let now = time::Instant::now();
@@ -407,12 +381,16 @@ fn monitor_peers(
 		.with_capabilities(Capabilities::PEER_LIST)
 		.connected()
 	{
-		trace!("monitor_peers: ask {} for more peers", p.info.addr,);
+		trace!("monitor_peers: ask {} for more peers", p.get_info().addr,);
 		if let Err(e) = p.send_peer_request(
 			Capabilities::PEER_LIST | discovery_capabilities,
 			use_tor_connection,
 		) {
-			error!("Failed send_peer_request to {}, Error: {}", p.info.addr, e);
+			error!(
+				"Failed send_peer_request to {}, Error: {}",
+				p.get_info().addr,
+				e
+			);
 		}
 	}
 
@@ -442,8 +420,7 @@ fn monitor_peers(
 			}
 		}
 
-		// No eligible known block-extra candidates: explore advertised addresses
-		// and use the ordinary stage-capable/unknown database candidates.
+		// Explore advertised addresses and peers with unknown capabilities.
 		let advertised_stage_sz = (q_expected_size + listen_q_addrs.len()) / 2;
 		for p in peers.ranked_advertised_peers() {
 			peers.mark_advertised_peer_checked(&p.addr, Utc::now().timestamp());
@@ -527,11 +504,12 @@ fn connect_to_seeds_and_peers(
 	}
 
 	if listen_q_addrs.len() < q_expected_size {
-		// check if we have some peers in db
-		// look for peers that are able to give us other peers (via PEER_LIST capability)
-
+		// Relax the sync-stage requirements, but still ask for block extras.
 		if found_peers.is_empty() {
-			found_peers = peers.find_connection_peers(Capabilities::PEER_LIST, eligible)?;
+			found_peers = peers.find_connection_peers(
+				Capabilities::PEER_LIST | Capabilities::BLOCK_EXTRA,
+				eligible,
+			)?;
 		}
 		info!(
 			"Found known healthy peers to reconnect: {}",
@@ -741,12 +719,11 @@ fn listen_for_addrs(
 					Ok(p) => {
 						debug!(
 							"New peer {} is connected as outbound! Capability: {:b}",
-							p.info.addr, p.info.capabilities
+							p.get_info().addr,
+							p.get_info().capabilities
 						);
-						// If peer advertizes PEER_LIST then ask it for more peers that support PEER_LIST.
-						// We want to build a local db of possible peers to connect to.
-						// We do not necessarily care (at this point in time) what other capabilities these peers support.
-						if p.info.capabilities.contains(Capabilities::PEER_LIST) {
+						// Ask for peers supporting block extras and the current sync stage.
+						if p.get_info().capabilities.contains(Capabilities::PEER_LIST) {
 							debug!("Sending peer request to {}", addr_c);
 							if let Err(e) = p.send_peer_request(
 								Capabilities::PEER_LIST | peers_c.get_peer_discovery_capabilities(),
@@ -777,7 +754,8 @@ fn listen_for_addrs(
 							Err(e) => {
 								error!(
 									"Failed to read body head before pinging {}: {}",
-									p.info.addr, e
+									p.get_info().addr,
+									e
 								);
 							}
 						}
@@ -946,6 +924,7 @@ pub fn predefined_seeds(addrs: Vec<PeerAddr>) -> Box<dyn Fn() -> Vec<PeerAddr> +
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use mwc_chain::NodeSyncStatus;
 
 	const VALID_ONION: &str = "zwecav6dgftsoscybpzufbo77d452mk3mox2fqzjqocu7265bxgq6oad.onion";
 
@@ -960,10 +939,13 @@ mod tests {
 		mwc_core::global::set_local_accept_fee_base(1).unwrap();
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let config = P2PConfig::default();
+		let status = Arc::new(NodeSyncStatus::new(false));
+		status.update_status(SyncStatus::NoSync).unwrap();
 		let peers = Arc::new(mwc_p2p::Peers::new(
 			mwc_p2p::store::PeerStore::new(0, dir.path().to_str().unwrap()).unwrap(),
 			Arc::new(mwc_p2p::DummyAdapter {}),
 			&config,
+			status,
 		));
 		let capable = PeerAddr::Ip("8.8.8.8:3414".parse().unwrap());
 		let legacy = PeerAddr::Ip("1.1.1.1:3414".parse().unwrap());
@@ -991,10 +973,10 @@ mod tests {
 	}
 
 	#[test]
-	fn monitor_prioritizes_capable_candidates_and_falls_back_during_cooldown() {
+	fn monitor_skips_known_legacy_peers_during_cooldown() {
 		let (peers, _dir, config, capable, legacy) = candidate_peers();
-		for boost in [Capabilities::UNKNOWN, Capabilities::PIBD_HIST] {
-			peers.set_boost_peers_capabilities(boost);
+		for required in [Capabilities::UNKNOWN, Capabilities::PIBD_HIST] {
+			peers.set_required_peer_capabilities(required);
 			// A full queue of old fallback entries must not hide a capable candidate.
 			let mut queue = VecDeque::from(vec![legacy.clone(); PEER_Q_EXPECTED_SIZE]);
 			let mut history = HashMap::new();
@@ -1024,7 +1006,8 @@ mod tests {
 				PEER_Q_EXPECTED_SIZE,
 			)
 			.unwrap();
-			assert_eq!(queue, VecDeque::from([legacy.clone()]));
+			// A cooldown must not relax the block-extra requirement.
+			assert!(queue.is_empty());
 		}
 	}
 
@@ -1032,8 +1015,8 @@ mod tests {
 	fn bootstrap_uses_even_one_capable_candidate_before_seeds_and_legacy_peers() {
 		let (peers, _dir, config, capable, legacy) = candidate_peers();
 		let seed = PeerAddr::Ip("9.9.9.9:3414".parse().unwrap());
-		for boost in [Capabilities::UNKNOWN, Capabilities::PIBD_HIST] {
-			peers.set_boost_peers_capabilities(boost);
+		for required in [Capabilities::UNKNOWN, Capabilities::PIBD_HIST] {
+			peers.set_required_peer_capabilities(required);
 			let mut config = config.clone();
 			config.peers_preferred = Some(PeerAddrs {
 				peers: vec![legacy.clone()],

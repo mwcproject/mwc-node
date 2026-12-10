@@ -342,26 +342,28 @@ impl PeerStats {
 		} else {
 			"Disconnected"
 		};
-		let addr = peer.info.addr.to_string();
-		let direction = match peer.info.direction {
+		let info = peer.get_info();
+		let (sent, received) = peer.tracker().read().traffic_bytes_per_min();
+		let addr = info.addr.to_string();
+		let direction = match info.direction {
 			Direction::Inbound => "Inbound",
 			Direction::Outbound => "Outbound",
 			Direction::InboundTor => "Inbound  (TOR)",
 			Direction::OutboundTor => "Outbound (TOR)",
 		};
-		let (height, total_difficulty) = peer.info.get_height_and_difficulty();
+		let (height, total_difficulty) = info.get_height_and_difficulty();
 		PeerStats {
 			state: state.to_string(),
 			addr: addr,
-			version: peer.info.version,
-			user_agent: peer.info.user_agent.clone(),
+			version: info.version,
+			user_agent: info.user_agent.clone(),
 			total_difficulty: total_difficulty.to_num(),
 			height,
 			direction: direction.to_string(),
-			last_seen: peer.info.last_seen(),
-			sent_bytes_per_sec: peer.tracker().sent_bytes.read().bytes_per_min() / 60,
-			received_bytes_per_sec: peer.tracker().received_bytes.read().bytes_per_min() / 60,
-			capabilities: peer.info.capabilities,
+			last_seen: info.last_seen(),
+			sent_bytes_per_sec: sent / 60,
+			received_bytes_per_sec: received / 60,
+			capabilities: info.capabilities,
 		}
 	}
 }

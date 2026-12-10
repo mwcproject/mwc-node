@@ -24,9 +24,8 @@ use crate::store::{ChainOperationKind, PendingChainOperation, PendingChainOperat
 use crate::txhashset;
 use crate::txhashset::{Desegmenter, PMMRHandle, Segmenter, TxHashSet};
 use crate::types::{
-	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, HashHeight, Options, PibdResetMode,
-	SpentCommitmentRecord, SpentOutput, SyncState, SyncStatus, SyncStatusUpdateThrottle, Tip,
-	HEADERS_PER_BATCH,
+	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, HashHeight, NodeSyncStatus, Options,
+	PibdResetMode, SpentCommitmentRecord, SpentOutput, Tip, HEADERS_PER_BATCH,
 };
 use crate::ChainStore;
 use crate::{
@@ -888,7 +887,7 @@ impl Chain {
 		pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
 		archive_mode: bool,
 		invalid_blocks: HashSet<Hash>,
-		sync_state: Option<Arc<SyncState>>,
+		sync_state: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 		skip_start_blockchain_validation: bool,
 	) -> Result<Chain, Error> {
@@ -1051,7 +1050,7 @@ impl Chain {
 	}
 
 	/// Clear stored bodies and rebuild genesis state. `Both` also resets the
-	/// header chain and removes non-genesis headers and their progress records.
+	/// header chain and removes non-genesis headers.
 	pub fn reset_pibd_chain(&self, mode: PibdResetMode) -> Result<(), Error> {
 		self.ensure_chain_robust()?;
 		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
@@ -1621,9 +1620,8 @@ impl Chain {
 	}
 
 	/// Validate and commit a consecutive batch, including batches of one block.
-	/// Multiple blocks share a commit and cannot be rewound one block at a time;
-	/// callers must limit the batch to one near the tip. Supplier attribution is
-	/// only possible for a single block: retry failed batches singly to identify it.
+	/// Blocks share a commit but retain individual rewind data down to the body tail.
+	/// Retry failed batches singly to identify the supplier of a rejected block.
 	pub fn process_blocks(
 		&self,
 		secp: &mut Secp256k1,
@@ -1879,7 +1877,7 @@ impl Chain {
 			let res = (|| {
 				let context_id = self.store.get_context_id();
 				let batch = self.store.batch_write()?;
-				let mut prev_head = batch.head()?;
+				let mut body_head = batch.head()?;
 				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
 
 				let (head, fork_point) = pipe::process_blocks_series(
@@ -1901,28 +1899,27 @@ impl Chain {
 					})?;
 					let tip = Tip::try_from_header(&b.header)?;
 					let block_head =
-						(tip.total_difficulty > prev_head.total_difficulty).then_some(tip);
+						(tip.total_difficulty > body_head.total_difficulty).then_some(tip);
 					let status = self.determine_status(
 						block_head,
 						Tip::try_from_header(&prev)?,
-						prev_head,
+						body_head,
 						fork_point,
 					);
 					accepted.push((status, b.hash(context_id)?));
 					if let Some(tip) = block_head {
-						prev_head = tip;
+						body_head = tip;
 						fork_point = tip;
 					}
 				}
-				let header_head = ctx.batch.header_head()?;
 				ctx.batch.commit()?;
 
-				Ok((head, accepted, header_head))
+				Ok((head, accepted, body_head))
 			})();
 			self.finish_pending_chain_operation(op_name, res, state_may_have_changed, marker_guard)
 		}?;
 
-		let (head, accepted, header_head) = match completion {
+		let (head, accepted, body_head) = match completion {
 			PendingChainOperationCompletion::Complete(value) => value,
 			PendingChainOperationCompletion::CommittedNeedsRecovery {
 				value,
@@ -1956,7 +1953,7 @@ impl Chain {
 					block_hash, b.header.height
 				);
 			}
-			self.adapter.block_accepted(secp, b, status, header_head);
+			self.adapter.block_accepted(secp, b, status, body_head);
 		}
 
 		Ok(head)
@@ -2033,20 +2030,28 @@ impl Chain {
 
 	/// Attempt to add new headers to the header chain (or fork).
 	/// We update header_head here if our total work increases.
-	/// Returns the maximum durable progress time, or zero for an empty batch.
-	/// `base_time` is the progress timestamp in Unix microseconds for newly stored headers.
-	/// Checkpoint sync supplies the last header's creation time; ordinary downloads supply
-	/// their local receipt time. Known headers retain their stored progress time.
+	/// Returns true if the committed batch added any new headers. Known headers
+	/// may still advance a rewound head or supply the next sync locator.
 	pub fn sync_block_headers(
 		&self,
 		headers: &[BlockHeader],
 		opts: Options,
-		base_time: u64,
-	) -> Result<u64, Error> {
+	) -> Result<bool, Error> {
 		self.ensure_chain_robust()?;
+		if headers.is_empty() {
+			return Ok(false);
+		}
 		let context_id = self.store.get_context_id();
 		for header in headers {
 			pipe::validate_header_context_id(context_id, header)?;
+		}
+		// Check the selected chain and stored headers in one read snapshot before
+		// taking the write locks and creating a recovery marker.
+		if self.with_robust_header_pmmr_read(|header_pmmr| {
+			let batch = self.store.batch_read()?;
+			pipe::is_known_header_batch(context_id, headers, header_pmmr, &batch)
+		})? {
+			return Ok(false);
 		}
 		{
 			let mut header_pmmr = self.header_pmmr.write();
@@ -2065,17 +2070,16 @@ impl Chain {
 
 				// Sync the chunk of block headers, updating header_head if total work increases.
 				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
-				let progress_time =
-					pipe::process_block_headers(context_id, headers, &mut ctx, base_time)?;
+				let has_new_headers = pipe::process_block_headers(context_id, headers, &mut ctx)?;
 				ctx.batch.commit()?;
 
-				Ok(progress_time)
+				Ok(has_new_headers)
 			})();
 			match res {
-				Ok(progress_time) => {
+				Ok(has_new_headers) => {
 					self.clear_pending_chain_operation_checked()?;
 					marker_guard.disarm();
-					Ok(progress_time)
+					Ok(has_new_headers)
 				}
 				Err(e) => {
 					self.handle_failed_pending_chain_operation(
@@ -3167,70 +3171,6 @@ impl Chain {
 		self.get_header_by_height(txhashset_height)
 	}
 
-	/// Special handling to make sure the whole kernel set matches each of its
-	/// roots in each block header, without truncation. We go back header by
-	/// header, rewind and check each root. This fixes a potential weakness in
-	/// fast sync where a reorg past the horizon could allow a whole rewrite of
-	/// the kernel set.
-	pub fn validate_kernel_history(
-		header: &BlockHeader,
-		txhashset: &txhashset::TxHashSet,
-		status: Option<&SyncState>,
-		stop_state: Option<&StopState>,
-	) -> Result<(), Error> {
-		debug!("validate_kernel_history: rewinding and validating kernel history (readonly)");
-
-		let mut count: u64 = 0;
-		let total = header.height;
-		let mut current = header.clone();
-		let mut visited = HashSet::new();
-		if let Some(status) = status {
-			status.update(SyncStatus::ValidatingKernelsHistory {
-				headers: 0,
-				headers_total: total,
-			});
-		}
-		txhashset::rewindable_kernel_view(&txhashset, |view, batch| {
-			let context_id = batch.get_context_id();
-			let status_throttle = SyncStatusUpdateThrottle::new();
-			while current.height > 0 {
-				if let Some(stop_state) = stop_state {
-					if stop_state.is_stopped() {
-						return Err(Error::Stopped);
-					}
-				}
-				view.rewind(&current)?;
-				view.validate_root()?;
-				current = crate::checked_previous_header(
-					context_id,
-					&current,
-					&mut visited,
-					"validate_kernel_history ancestry",
-					|hash| batch.get_block_header(hash),
-				)?;
-				// Increment is safe because if can't begger that the number of the blocks. Also
-				//  count used for logging, any failure will not be critical
-				count += 1;
-				if let Some(status) = status {
-					if status_throttle.should_update(count == total) {
-						status.update(SyncStatus::ValidatingKernelsHistory {
-							headers: count,
-							headers_total: total,
-						});
-					}
-				}
-			}
-			Ok(())
-		})?;
-
-		debug!(
-			"validate_kernel_history: validated kernel root on {} headers",
-			count,
-		);
-
-		Ok(())
-	}
-
 	/// Finds the "fork point" where header chain diverges from full block chain.
 	/// If we are syncing this will correspond to the last full block where
 	/// the next header is known but we do not yet have the full block.
@@ -3319,174 +3259,6 @@ impl Chain {
 		}
 		Ok(tmp)
 	}
-
-	/// Writes a reading view on a txhashset state that's been provided to us.
-	/// If we're willing to accept that new state, the data stream will be
-	/// read as a zip file, unzipped and the resulting state files should be
-	/// rewound to the provided indexes.
-	//  Note, if there are updates in this code, please check Sync code, probably it needs to be updates as well
-	/*	pub fn txhashset_write(
-		&self,
-		h: Hash,
-		txhashset_data: File,
-		status: &dyn TxHashsetWriteStatus,
-	) -> Result<bool, Error> {
-		status.on_setup(None, None, None, None);
-
-		// Initial check whether this txhashset is needed or not
-		let fork_point = self.fork_point()?;
-		if !self.check_txhashset_needed(&fork_point)? {
-			warn!("txhashset_write: txhashset received but it's not needed! ignored.");
-			return Err(Error::InvalidTxHashSet("not needed".to_owned()));
-		}
-
-		let header = match self.get_block_header(&h) {
-			Ok(header) => header,
-			Err(e) if e.is_not_found() => {
-				warn!("txhashset_write: cannot find block header, {}", e);
-				// This is a bannable reason
-				return Ok(true);
-			}
-			Err(e) => return Err(e),
-		};
-
-		// Write txhashset to sandbox (in the Mwc specific tmp dir)
-		let sandbox_dir = self.get_tmp_dir();
-		txhashset::clean_txhashset_folder(&sandbox_dir)?;
-		txhashset::zip_write(sandbox_dir.clone(), txhashset_data.try_clone()?, &header)?;
-
-		let mut txhashset = txhashset::TxHashSet::open(
-			sandbox_dir
-				.to_str()
-				.ok_or_else(|| Error::Other("invalid sandbox folder".into()))?
-				.to_owned(),
-			self.store.clone(),
-			Some(&header),
-			&self.secp,
-		)?;
-
-		// Validate the full kernel history.
-		// Check kernel MMR root for every block header.
-		// Check NRD relative height rules for full kernel history.
-		{
-			self.validate_kernel_history(&header, &txhashset)?;
-
-			let header_pmmr = self.header_pmmr.read();
-			let batch = self.store.batch_write()?;
-			txhashset.verify_kernel_pos_index(
-				&self.genesis.header,
-				&header,
-				&header_pmmr,
-				&batch,
-				None,
-				None,
-			)?;
-		}
-
-		// all good, prepare a new batch and update all the required records
-		debug!("txhashset_write: rewinding a 2nd time (writeable)");
-
-		let mut header_pmmr = self.header_pmmr.write();
-		let mut batch = self.store.batch_write()?;
-		txhashset::extending(
-			&mut header_pmmr,
-			&mut txhashset,
-			&mut batch,
-			|ext, batch| {
-				let extension = &mut ext.extension;
-				extension.rewind(&header, batch)?;
-
-				// Validate the extension, generating the utxo_sum and kernel_sum.
-				// Full validation, including rangeproofs and kernel signature verification.
-				let (utxo_sum, kernel_sum) = extension.validate(
-					&self.genesis.header,
-					false,
-					status,
-					None,
-					None,
-					&header,
-					None,
-					self.secp(),
-				)?;
-
-					// Save the block_sums (utxo_sum, kernel_sum) to the db for use later.
-					batch.save_block_sums(
-						&header.hash(self.store.get_context_id())?,
-						BlockSums::new(utxo_sum, kernel_sum),
-					)?;
-
-				Ok(())
-			},
-		)?;
-
-		debug!("txhashset_write: finished validating and rebuilding");
-
-		status.on_save();
-
-		// Save the new head to the db and rebuild the header by height index.
-		{
-			let tip = Tip::try_from_header(&header)?;
-			batch.save_body_head(&tip)?;
-
-			// Reset the body tail to the body head after a txhashset write
-			batch.save_body_tail(&tip)?;
-		}
-
-		// Rebuild our output_pos index in the db based on fresh UTXO set.
-		txhashset.init_output_pos_index(&batch)?;
-
-		// Rebuild our NRD kernel_pos index based on recent kernel history.
-		txhashset.init_recent_kernel_pos_index(&batch)?;
-
-		// Rebuild the full kernel excess index based on fresh kernel history.
-		txhashset.init_kernel_pos_index(&batch)?;
-		batch.set_kernel_pos_index_complete(true)?;
-
-		// Commit all the changes to the db.
-		batch.commit()?;
-
-		debug!("txhashset_write: finished committing the batch (head etc.)");
-
-		// Sandbox full validation ok, go to overwrite txhashset on db root
-		{
-			let mut txhashset_ref = self.txhashset.write();
-
-			// Before overwriting, drop file handlers in underlying txhashset
-			txhashset_ref.release_backend_files();
-
-			// Move sandbox to overwrite
-			txhashset.release_backend_files();
-			match txhashset::txhashset_replace(sandbox_dir, PathBuf::from(self.db_root.clone()))? {
-				txhashset::TxHashSetReplaceResult::Replaced => {}
-				txhashset::TxHashSetReplaceResult::ReplacedWithBackupCleanupFailure {
-					backup_path,
-					cleanup_error,
-				} => {
-					warn!(
-						"txhashset_write: replaced txhashset but failed to remove backup {:?}. err: {}",
-						backup_path, cleanup_error
-					);
-				}
-			}
-
-			// Re-open on db root dir
-			txhashset = txhashset::TxHashSet::open(
-				self.db_root.clone(),
-				self.store.clone(),
-				Some(&header),
-				&self.secp,
-			)?;
-
-			// Replace the chain txhashset with the newly built one.
-			*txhashset_ref = txhashset;
-		}
-
-		debug!("txhashset_write: replaced our txhashset with the new one");
-
-		status.on_done();
-
-		Ok(false)
-	}*/
 
 	/// Cleanup old blocks from the db.
 	/// Determine the cutoff height from the horizon and the current block height.
@@ -3696,11 +3468,7 @@ impl Chain {
 	/// * compacts the txhashset based on current prune_list
 	/// * removes historical blocks and associated data from the db (unless archive mode)
 	///
-	pub fn compact(
-		&self,
-		sync_state: Option<Arc<SyncState>>,
-		stop_state: Arc<StopState>,
-	) -> Result<(), Error> {
+	pub fn compact(&self, stop_state: Arc<StopState>) -> Result<(), Error> {
 		self.ensure_chain_robust()?;
 		if stop_state.is_stopped() {
 			return Err(Error::Stopped);
@@ -3844,7 +3612,6 @@ impl Chain {
 				)
 			};
 			let mut marker_guard = self.set_pending_chain_operation_checked(&op)?;
-			let previous_sync_status = sync_state.as_ref().map(|state| (state, state.status()));
 			let res = (|| {
 				let batch = self.store.batch_write()?;
 
@@ -3898,43 +3665,13 @@ impl Chain {
 
 				batch.save_body_tail(&target_body_tail)?;
 
-				// Make sure our output_pos index is consistent with the UTXO set.
-				// Normal block processing maintains this index incrementally, so
-				// avoid the full historical header scan unless a recovery path
-				// explicitly marked the index incomplete.
-				if batch.is_output_pos_index_complete()? {
-					debug!("compact: output_pos index is complete, skipping rebuild");
-				} else {
-					txhashset.init_output_pos_index(
-						&batch,
-						sync_state.clone(),
-						Some(stop_state.clone()),
-					)?;
-				}
-
-				// TODO - Why is this part of chain compaction?
-				// Rebuild our NRD kernel_pos index based on recent kernel history.
-				txhashset.init_recent_kernel_pos_index(
-					&batch,
-					sync_state.clone(),
-					Some(stop_state.clone()),
-				)?;
+				// Rebuilding discards old NRD entries until incremental pruning is available.
+				txhashset.init_recent_kernel_pos_index(&batch, None, Some(stop_state.clone()))?;
 
 				// Commit all the above db changes.
 				batch.commit()?;
 				Ok(horizon_header)
 			})();
-			// Index rebuilds publish temporary validation statuses. Restore on both
-			// success and failure so sync can resume, without replacing newer statuses.
-			if let Some((state, previous_status)) = previous_sync_status {
-				state.update_if(previous_status, |status| {
-					matches!(
-						status,
-						SyncStatus::TxHashsetOutputPosIndexBuild { .. }
-							| SyncStatus::TxHashsetKernelPosIndexBuild { .. }
-					)
-				});
-			}
 			match res {
 				Ok(horizon_header) => {
 					self.clear_pending_chain_operation_checked()?;
@@ -4117,14 +3854,6 @@ impl Chain {
 		crate::checked_header_by_hash(self.store.get_context_id(), h, "chain get header", |hash| {
 			self.store.get_block_header(hash)
 		})
-	}
-
-	/// Read local header progress metadata. This is not part of the header encoding.
-	pub fn get_header_progress_time(&self, h: &Hash) -> Result<u64, Error> {
-		self.ensure_chain_robust()?;
-		self.store
-			.get_header_progress_time(h)
-			.map_err(|e| Error::StoreErr(e, "chain get header progress time".into()))
 	}
 
 	/// Get previous block header.
@@ -6821,10 +6550,7 @@ fn setup_head(
 				}
 			}
 			Err(NotFoundErr(_)) => {
-				batch.save_block_header(
-					&genesis.header,
-					crate::store::header_creation_time(&genesis.header)?,
-				)?;
+				batch.save_block_header(&genesis.header)?;
 			}
 			Err(e) => return Err(Error::StoreErr(e, "chain init load genesis header".into())),
 		}
@@ -7194,7 +6920,7 @@ mod tests {
 			_secp: &mut Secp256k1,
 			block: &Block,
 			status: BlockStatus,
-			_header_head: Tip,
+			_body_head: Tip,
 		) {
 			let context_id = block.header.pow.proof.context_id;
 			self.accepted
@@ -7351,7 +7077,7 @@ mod tests {
 			.save_block_sums(&archive_hash, BlockSums::Empty)
 			.unwrap();
 		batch.commit().unwrap();
-		let status = Arc::new(SyncState::new());
+		let status = Arc::new(NodeSyncStatus::new(false));
 		let stop_state = Arc::new(StopState::new());
 		desegmenter
 			.validate_complete_state(status.clone(), stop_state.clone())
@@ -7429,8 +7155,8 @@ mod tests {
 		);
 	}
 
-	// Rewind headers while retaining the accepted body, stored blocks and progress
-	// times. Stale selections and targets below the body head must have no effect.
+	// Rewind headers while retaining the accepted body and stored blocks.
+	// Stale selections and targets below the body head must have no effect.
 	#[test]
 	fn reset_chain_head_headers_preserve_bodies_and_recheck_selection() {
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
@@ -7438,9 +7164,6 @@ mod tests {
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let original = chain.header_head().unwrap();
 		let original_header = chain.get_block_header(&original.last_block_h).unwrap();
-		let progress = chain
-			.get_header_progress_time(&original.last_block_h)
-			.unwrap();
 		let first = chain.get_header_by_height(1).unwrap();
 		let second = chain.get_header_by_height(2).unwrap();
 		let target = chain.get_header_by_height(3).unwrap();
@@ -7490,10 +7213,8 @@ mod tests {
 		);
 		assert!(chain.block_exists(&original.last_block_h).unwrap());
 		assert_eq!(
-			chain
-				.get_header_progress_time(&original.last_block_h)
-				.unwrap(),
-			progress
+			chain.get_block_header(&original.last_block_h).unwrap(),
+			original_header
 		);
 		assert!(chain.get_header_by_height(4).is_err());
 		assert!(chain.store.pending_chain_operation().unwrap().is_none());
@@ -7812,7 +7533,6 @@ mod tests {
 		}
 	}
 
-	#[cfg(feature = "test-support")]
 	#[test]
 	fn post_pibd_normal_block_processing_validates_bound_successor() {
 		let context_id = 940_004;
@@ -8090,9 +7810,6 @@ mod tests {
 			.collect();
 		let first = chain.store.get_block(&hashes[0]).unwrap();
 		let genesis = Tip::try_from_header(&chain.genesis()).unwrap();
-		let genesis_progress = chain
-			.get_header_progress_time(&genesis.last_block_h)
-			.unwrap();
 		// Retain stored headers and bodies beyond both selected heads. Cleanup
 		// must remove those records too, not just walk the selected header chain.
 		chain
@@ -8105,21 +7822,14 @@ mod tests {
 		assert_eq!(chain.header_head().unwrap(), genesis);
 		assert_eq!(chain.header_pmmr.read().size, 1);
 		assert_eq!(
-			chain
-				.get_header_progress_time(&genesis.last_block_h)
-				.unwrap(),
-			genesis_progress
+			chain.get_block_header(&genesis.last_block_h).unwrap(),
+			chain.genesis()
 		);
 		for hash in hashes {
 			assert!(!chain.store.block_exists(&hash).unwrap());
 			assert!(chain
 				.store
 				.get_block_header(&hash)
-				.unwrap_err()
-				.store_error_is_not_found());
-			assert!(chain
-				.store
-				.get_header_progress_time(&hash)
 				.unwrap_err()
 				.store_error_is_not_found());
 		}
@@ -8203,10 +7913,6 @@ mod tests {
 			assert_eq!(restarted.header_pmmr.read().size, 1);
 			assert!(restarted
 				.get_block_header(&old_tip.last_block_h)
-				.unwrap_err()
-				.is_not_found());
-			assert!(restarted
-				.get_header_progress_time(&old_tip.last_block_h)
 				.unwrap_err()
 				.is_not_found());
 			assert!(!restarted.block_exists(&old_tip.last_block_h).unwrap());
@@ -8513,12 +8219,7 @@ mod tests {
 		assert_ne!(redirected_hash, canonical.hash(0).unwrap());
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&redirected,
-					crate::store::header_creation_time(&redirected).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&redirected).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -8611,6 +8312,47 @@ mod tests {
 
 		drop(chain);
 		clean_output_dir(&chain_dir);
+	}
+
+	// Commit the series once, then rewind both heads one block at a time.
+	// Reopen the database after each rewind to verify every intermediate state.
+	#[test]
+	fn block_series_rewinds_one_block_at_a_time() {
+		let source_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let target_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let source = mine_chain(source_dir.path().to_str().unwrap(), 9);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let path = target_dir.path().to_str().unwrap();
+		let mut chain = init_chain(&secp, path, source.genesis.clone());
+		let tip = source.head().unwrap();
+		let blocks: Vec<_> = (1..=tip.height)
+			.map(|height| {
+				let header = source.get_header_by_height(height).unwrap();
+				source.get_block_for_header(&header).unwrap()
+			})
+			.collect();
+		// Height 1 establishes the body tail. The whole batch above it can be undone.
+		chain
+			.process_block(&mut secp, blocks[0].clone(), Options::NONE, HashSet::new())
+			.unwrap();
+		chain
+			.process_blocks(&mut secp, &blocks[1..], Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(chain.head().unwrap(), tip);
+		chain.validate(&secp, false).unwrap();
+
+		for height in (1..tip.height).rev() {
+			let target = source.get_header_by_height(height).unwrap();
+			chain
+				.reset_chain_head(&secp, &target, ChainHeadReset::Both)
+				.unwrap();
+			drop(chain);
+			chain = init_chain(&secp, path, source.genesis.clone());
+			let expected = Tip::try_from_header(&target).unwrap();
+			assert_eq!(chain.head().unwrap(), expected);
+			assert_eq!(chain.header_head().unwrap(), expected);
+			chain.validate(&secp, false).unwrap();
+		}
 	}
 
 	#[test]
@@ -9403,12 +9145,7 @@ mod tests {
 		let mut header_head = Tip::try_from_header(&header).unwrap();
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&header,
-					crate::store::header_creation_time(&header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&header).unwrap();
 			batch.save_header_head(&header_head).unwrap();
 			batch.commit().unwrap();
 		}
@@ -9471,12 +9208,7 @@ mod tests {
 		assert_ne!(known_hash, genesis_hash);
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&known_block.header,
-					crate::store::header_creation_time(&known_block.header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&known_block.header).unwrap();
 			batch.save_block(&known_block).unwrap();
 			batch.commit().unwrap();
 		}
@@ -9955,12 +9687,7 @@ mod tests {
 		// delete arbitrary off-chain descendants.
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&detached_child,
-					crate::store::header_creation_time(&detached_child).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&detached_child).unwrap();
 			batch
 				.save_body_tail(&Tip::try_from_header(&chain.genesis()).unwrap())
 				.unwrap();
@@ -10409,7 +10136,7 @@ mod tests {
 			let mut batch = chain.store.batch_write().unwrap();
 			txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, batch| {
 				ext.apply_header(&header)?;
-				batch.save_block_header(&header, crate::store::header_creation_time(&header)?)?;
+				batch.save_block_header(&header)?;
 				batch.save_header_head(&header_tip)?;
 				Ok(())
 			})
@@ -10766,12 +10493,7 @@ mod tests {
 
 			// Model process_block_header's writes after the PMMR sync, then abort
 			// the enclosing LMDB transaction as a crash or failed commit would.
-			batch
-				.save_block_header(
-					&speculative,
-					crate::store::header_creation_time(&speculative).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&speculative).unwrap();
 			batch.save_header_head(&speculative_tip).unwrap();
 			drop(batch);
 			assert_eq!(header_pmmr.head_hash().unwrap(), speculative_hash);
@@ -10854,18 +10576,8 @@ mod tests {
 				ext.apply_header(&durable_next)
 			})
 			.unwrap();
-			batch
-				.save_block_header(
-					&durable,
-					crate::store::header_creation_time(&durable).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&durable_next,
-					crate::store::header_creation_time(&durable_next).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&durable).unwrap();
+			batch.save_block_header(&durable_next).unwrap();
 			batch
 				.save_header_head(&Tip::try_from_header(&durable_next).unwrap())
 				.unwrap();
@@ -10888,12 +10600,7 @@ mod tests {
 			.unwrap();
 
 			// The PMMR fork is durable, but these enclosing DB writes are not.
-			batch
-				.save_block_header(
-					&speculative,
-					crate::store::header_creation_time(&speculative).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&speculative).unwrap();
 			batch.save_header_head(&speculative_tip).unwrap();
 			drop(batch);
 			assert_eq!(header_pmmr.head_hash().unwrap(), speculative_hash);
@@ -10995,12 +10702,7 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			for block in [&main_1, &main_2, &fork_1, &fork_2] {
-				batch
-					.save_block_header(
-						&block.header,
-						crate::store::header_creation_time(&block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&block.header).unwrap();
 				batch.save_block(block).unwrap();
 			}
 			batch.save_body_head(&body_head).unwrap();
@@ -11056,18 +10758,8 @@ mod tests {
 		let header = recovery_test_header(1, genesis.hash(0).unwrap(), 1);
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&genesis,
-					crate::store::header_creation_time(&genesis).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&header,
-					crate::store::header_creation_time(&header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&genesis).unwrap();
+			batch.save_block_header(&header).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -11110,18 +10802,8 @@ mod tests {
 		let new_header = recovery_test_header(1, genesis.hash(0).unwrap(), 2);
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&genesis,
-					crate::store::header_creation_time(&genesis).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&old_header,
-					crate::store::header_creation_time(&old_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&genesis).unwrap();
+			batch.save_block_header(&old_header).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -11184,18 +10866,8 @@ mod tests {
 		assert_ne!(cached_header, authoritative_header);
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&genesis,
-					crate::store::header_creation_time(&genesis).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&authoritative_header,
-					crate::store::header_creation_time(&authoritative_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&genesis).unwrap();
+			batch.save_block_header(&authoritative_header).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -11408,12 +11080,7 @@ mod tests {
 		chain.store.set_pending_chain_operation(&op).unwrap();
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&target_header,
-					crate::store::header_creation_time(&target_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&target_header).unwrap();
 			batch.save_header_head(&target_header_head).unwrap();
 			batch.commit().unwrap();
 		}
@@ -11525,12 +11192,7 @@ mod tests {
 		chain.store.set_pending_chain_operation(&op).unwrap();
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&target_block.header,
-					crate::store::header_creation_time(&target_block.header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&target_block.header).unwrap();
 			batch.save_block(&target_block).unwrap();
 			batch.save_body_head(&target_body_head).unwrap();
 			batch.commit().unwrap();
@@ -11767,12 +11429,7 @@ mod tests {
 			for n in 1..=5u64 {
 				let block = retained_test_block(n, prev_hash, n);
 				prev_hash = block.hash(0).unwrap();
-				batch
-					.save_block_header(
-						&block.header,
-						crate::store::header_creation_time(&block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&block.header).unwrap();
 				batch.save_block(&block).unwrap();
 				blocks.push(block);
 			}
@@ -11878,12 +11535,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for block in blocks {
-				batch
-					.save_block_header(
-						&block.header,
-						crate::store::header_creation_time(&block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&block.header).unwrap();
 				batch.save_block(block).unwrap();
 			}
 			batch
@@ -12097,12 +11749,7 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&body_header,
-					crate::store::header_creation_time(&body_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&body_header).unwrap();
 			batch.save_header_head(&stale_header_head).unwrap();
 			batch.commit().unwrap();
 		}
@@ -12151,24 +11798,9 @@ mod tests {
 		let body_head = Tip::try_from_header(&body_header).unwrap();
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&canonical_target,
-					crate::store::header_creation_time(&canonical_target).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&redirected_target,
-					crate::store::header_creation_time(&redirected_target).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&body_header,
-					crate::store::header_creation_time(&body_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&canonical_target).unwrap();
+			batch.save_block_header(&redirected_target).unwrap();
+			batch.save_block_header(&body_header).unwrap();
 			batch.save_body_head(&body_head).unwrap();
 			batch.save_header_head(&body_head).unwrap();
 			batch.commit().unwrap();
@@ -12249,18 +11881,8 @@ mod tests {
 		stale_high.height = header.height + 1;
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&predecessor,
-					crate::store::header_creation_time(&predecessor).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&header,
-					crate::store::header_creation_time(&header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&predecessor).unwrap();
+			batch.save_block_header(&header).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -12876,7 +12498,7 @@ mod tests {
 		// shorter check. Tail must be reached through the body's exact ancestry.
 		let other = retained_test_block(2, chain.genesis.hash(0).unwrap(), 381);
 		let batch = chain.store.batch_write().unwrap();
-		batch.save_block_header(&other.header, 0).unwrap();
+		batch.save_block_header(&other.header).unwrap();
 		batch
 			.save_body_tail(&Tip::try_from_header(&other.header).unwrap())
 			.unwrap();
@@ -13306,12 +12928,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for canonical_block in [&genesis, &block] {
-				batch
-					.save_block_header(
-						&canonical_block.header,
-						crate::store::header_creation_time(&canonical_block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&canonical_block.header).unwrap();
 				batch.save_block(canonical_block).unwrap();
 			}
 			batch
@@ -13406,12 +13023,7 @@ mod tests {
 				&header_fork_1,
 				&header_fork_2,
 			] {
-				batch
-					.save_block_header(
-						&block.header,
-						crate::store::header_creation_time(&block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&block.header).unwrap();
 				batch.save_block(block).unwrap();
 			}
 			batch
@@ -13472,12 +13084,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for canonical_block in [&genesis, &block] {
-				batch
-					.save_block_header(
-						&canonical_block.header,
-						crate::store::header_creation_time(&canonical_block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&canonical_block.header).unwrap();
 				batch.save_block(canonical_block).unwrap();
 			}
 			let mut cached_head = Tip::try_from_header(&block.header).unwrap();
@@ -13548,12 +13155,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for canonical_block in [&genesis, &block] {
-				batch
-					.save_block_header(
-						&canonical_block.header,
-						crate::store::header_creation_time(&canonical_block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&canonical_block.header).unwrap();
 				batch.save_block(canonical_block).unwrap();
 			}
 			batch
@@ -13633,12 +13235,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for block in &canonical_blocks {
-				batch
-					.save_block_header(
-						&block.header,
-						crate::store::header_creation_time(&block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&block.header).unwrap();
 				batch.save_block(block).unwrap();
 			}
 			// Make one archived body below the horizon unreadable. A global
@@ -13719,12 +13316,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for canonical_block in [&genesis, &block] {
-				batch
-					.save_block_header(
-						&canonical_block.header,
-						crate::store::header_creation_time(&canonical_block.header).unwrap(),
-					)
-					.unwrap();
+				batch.save_block_header(&canonical_block.header).unwrap();
 				batch.save_block(canonical_block).unwrap();
 			}
 			batch
@@ -14226,9 +13818,7 @@ mod tests {
 		// active branch. Reject it even though the hash is known to the node.
 		let fork = recovery_test_header(head.height, head.prev_block_h, 999);
 		let batch = chain.store.batch_write().unwrap();
-		batch
-			.save_block_header(&fork, crate::store::header_creation_time(&fork).unwrap())
-			.unwrap();
+		batch.save_block_header(&fork).unwrap();
 		batch.commit().unwrap();
 		request.expected_tip = Some(fork.hash(0).unwrap());
 		let off_chain = chain.test_mempool_accept(&request, &[], &secp).unwrap();
@@ -14309,12 +13899,7 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&block.header,
-					crate::store::header_creation_time(&block.header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&block.header).unwrap();
 			batch.save_body_head(&tip).unwrap();
 			batch
 				.save_spent_commitments(
@@ -14364,88 +13949,6 @@ mod tests {
 	}
 
 	#[test]
-	fn compact_restores_sync_status_after_index_rebuilds() {
-		for (nrd_enabled, previous_status) in [
-			(true, SyncStatus::NoSync),
-			(
-				false,
-				SyncStatus::BodySync {
-					archive_height: 0,
-					current_height: 77,
-					highest_height: 100,
-				},
-			),
-		] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let chain = mine_chain(dir.path().to_str().unwrap(), 78);
-			global::set_local_nrd_enabled(nrd_enabled);
-			{
-				let batch = chain.store.batch_write().unwrap();
-				// Test block processing advances BODY_TAIL; restore it to genesis
-				// so compaction is eligible, and request an output index rebuild.
-				batch
-					.save_body_tail(&Tip::try_from_header(&chain.genesis()).unwrap())
-					.unwrap();
-				batch.set_output_pos_index_complete(false).unwrap();
-				batch.commit().unwrap();
-			}
-			assert!(chain.compact_eligibility().unwrap().0);
-			let sync_state = Arc::new(SyncState::new());
-			sync_state.update(previous_status);
-
-			chain
-				.compact(Some(sync_state.clone()), Arc::new(StopState::new()))
-				.unwrap();
-
-			assert_eq!(chain.store.tail().unwrap().height, 7);
-			assert!(chain
-				.store
-				.batch_read()
-				.unwrap()
-				.is_output_pos_index_complete()
-				.unwrap());
-			assert_eq!(sync_state.status(), previous_status);
-			assert!(!sync_state.is_txhashset_validation());
-		}
-	}
-
-	#[test]
-	fn compact_restores_sync_status_after_index_rebuild_error() {
-		let dir = mwc_crates::tempfile::tempdir().unwrap();
-		let chain = mine_chain(dir.path().to_str().unwrap(), 78);
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_body_tail(&Tip::try_from_header(&chain.genesis()).unwrap())
-				.unwrap();
-			batch.set_output_pos_index_complete(false).unwrap();
-			// Inject a malformed index position so rebuilding fails after it
-			// publishes TxHashsetOutputPosIndexBuild progress.
-			batch
-				.save_output_pos_height(
-					&test_output_identifier().commitment(),
-					CommitPos { pos: 0, height: 0 },
-				)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-		let sync_state = Arc::new(SyncState::new());
-		sync_state.update(SyncStatus::NoSync);
-
-		let err = chain
-			.compact(Some(sync_state.clone()), Arc::new(StopState::new()))
-			.unwrap_err();
-
-		assert!(matches!(
-			err,
-			Error::StoreErr(mwc_store::Error::DataOverflow(ref msg), _)
-				if msg.contains("TxHashSet::init_output_pos_index pos1.pos=0")
-		));
-		assert_eq!(sync_state.status(), SyncStatus::NoSync);
-		assert!(!sync_state.is_txhashset_validation());
-	}
-
-	#[test]
 	fn compact_eligibility_uses_headers_selected_by_head_and_tail() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
@@ -14482,7 +13985,7 @@ mod tests {
 			.height
 			.saturating_add(horizon.saturating_add(horizon / 10));
 		assert_eq!(chain.compact_eligibility().unwrap(), (false, next_compact));
-		chain.compact(None, Arc::new(StopState::new())).unwrap();
+		chain.compact(Arc::new(StopState::new())).unwrap();
 		assert_eq!(chain.store.head().unwrap(), stale_head);
 		assert_eq!(chain.store.tail().unwrap(), stale_tail);
 		assert!(chain.store.pending_chain_operation().unwrap().is_none());
@@ -14520,17 +14023,12 @@ mod tests {
 		// compaction ineligible, so the early-return path must still reject it.
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&off_chain_tail_header,
-					crate::store::header_creation_time(&off_chain_tail_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&off_chain_tail_header).unwrap();
 			batch.save_body_tail(&off_chain_tail).unwrap();
 			batch.commit().unwrap();
 		}
 
-		let err = chain.compact(None, Arc::new(StopState::new())).unwrap_err();
+		let err = chain.compact(Arc::new(StopState::new())).unwrap_err();
 		assert!(matches!(
 			err,
 			Error::InvalidPersistedChainState(ref msg)
@@ -14579,7 +14077,7 @@ mod tests {
 			batch.delete(&mwc_store::to_key(b'b', target_hash)).unwrap();
 			batch.commit().unwrap();
 		}
-		let err = chain.compact(None, Arc::new(StopState::new())).unwrap_err();
+		let err = chain.compact(Arc::new(StopState::new())).unwrap_err();
 		assert!(matches!(
 			err,
 			Error::StoreErr(NotFoundErr(_), ref context)
@@ -14603,7 +14101,7 @@ mod tests {
 				.unwrap();
 			batch.commit().unwrap();
 		}
-		let err = chain.compact(None, Arc::new(StopState::new())).unwrap_err();
+		let err = chain.compact(Arc::new(StopState::new())).unwrap_err();
 		assert!(matches!(
 			err,
 			Error::InvalidPersistedChainState(ref msg)

@@ -49,7 +49,6 @@ pub enum SyncRequestResponses {
 	HasMoreHeadersToApply,
 	WaitingForHeaders,
 	StatePibdReady,
-	BodyReady,
 	SyncDone,
 }
 
@@ -172,12 +171,12 @@ pub fn get_qualify_peers(
 		.iter()
 		.outbound()
 		.connected()
-		.filter(|peer| peer.info.has_known_tip())
+		.filter(|peer| peer.get_info().has_known_tip())
 		.into_iter()
 		.filter(|peer| {
-			let (height, _) = peer.info.get_height_and_difficulty();
+			let (height, _) = peer.get_info().get_height_and_difficulty();
 			Chain::height_2_archive_height(peers.get_context_id(), height) == archive_height
-				&& peer.info.capabilities.contains(capability)
+				&& peer.get_info().capabilities.contains(capability)
 		})
 		.collect()
 }
@@ -185,16 +184,7 @@ pub fn get_qualify_peers(
 #[cfg(test)]
 mod tests {
 	use super::{CachedResponse, QuorumSelection};
-	use mwc_chain::pibd_params;
-	use mwc_util::LatencyTracker;
 	use std::time::Duration;
-
-	#[test]
-	fn empty_latency_history_has_no_average() {
-		let tracker = LatencyTracker::new();
-
-		assert_eq!(tracker.get_average_latency(), None);
-	}
 
 	#[test]
 	fn cached_response_returns_error_for_oversized_timeout() {
@@ -272,19 +262,6 @@ mod tests {
 			QuorumSelection::NeedMoreResponses { responses: 1 }
 		);
 	}
-
-	#[test]
-	fn timeout_latency_sample_is_measured_latency() {
-		let mut tracker = LatencyTracker::new();
-		let timeout_ms = pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as i64 * 1000;
-
-		tracker.add_latency(timeout_ms);
-
-		assert_eq!(
-			tracker.get_average_latency(),
-			Some(Duration::from_millis(timeout_ms as u64))
-		);
-	}
 }
 
 #[cfg(test)]
@@ -309,5 +286,37 @@ mod locator_tests {
 			get_locator_heights(10000),
 			vec![10000, 9998, 9994, 9986, 9970, 9938, 9874, 9746, 9490, 8978, 7954, 5906, 1810, 0,]
 		);
+	}
+}
+
+#[cfg(test)]
+pub(crate) trait TestPeerStatus {
+	fn elapse_no_response_merge_interval(&self, addr: &mwc_p2p::PeerAddr);
+	fn apply_tracker_cleanup(&self);
+	fn get_banned_peers(&self) -> std::collections::HashSet<mwc_p2p::PeerAddr>;
+}
+
+#[cfg(test)]
+impl TestPeerStatus for Peers {
+	fn elapse_no_response_merge_interval(&self, addr: &mwc_p2p::PeerAddr) {
+		if let Some(peer) = self.get_connected_peer(addr) {
+			peer.tracker().write().elapse_no_response_merge_interval();
+		}
+	}
+	fn apply_tracker_cleanup(&self) {
+		let summary = self.clean_peers(
+			usize::MAX,
+			usize::MAX,
+			Capabilities::UNKNOWN,
+			mwc_p2p::P2PConfig::default(),
+		);
+		assert_eq!(summary.persistence_failures, 0);
+	}
+	fn get_banned_peers(&self) -> std::collections::HashSet<mwc_p2p::PeerAddr> {
+		self.find_peers(mwc_p2p::State::Banned, Capabilities::UNKNOWN)
+			.unwrap()
+			.into_iter()
+			.map(|p| p.addr)
+			.collect()
 	}
 }

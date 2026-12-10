@@ -67,7 +67,7 @@ impl ChainAdapter for StatusAdapter {
 		_secp: &mut Secp256k1,
 		_b: &Block,
 		status: BlockStatus,
-		_header_head: Tip,
+		_body_head: Tip,
 	) {
 		*self.last_status.write() = Some(status);
 	}
@@ -615,12 +615,7 @@ fn block_height_range_to_pmmr_indices_rejects_body_chain_predecessor_skip() {
 
 	{
 		let batch = store.batch_write().unwrap();
-		batch
-			.save_block_header(
-				&corrupt_head,
-				crate::store::header_creation_time(&corrupt_head).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&corrupt_head).unwrap();
 		batch.save_body_head(&corrupt_tip).unwrap();
 		batch.commit().unwrap();
 	}
@@ -651,12 +646,7 @@ fn block_height_range_to_pmmr_indices_rejects_non_decreasing_body_predecessor() 
 
 	{
 		let batch = store.batch_write().unwrap();
-		batch
-			.save_block_header(
-				&corrupt_head,
-				crate::store::header_creation_time(&corrupt_head).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&corrupt_head).unwrap();
 		batch.save_body_head(&corrupt_tip).unwrap();
 		batch.commit().unwrap();
 	}
@@ -856,10 +846,6 @@ fn check_compacted_pibd_reset(mode: Option<crate::PibdResetMode>) {
 		let expected_headers = if mode == Some(crate::PibdResetMode::Both) {
 			assert!(chain
 				.get_block_header(&retained_header_head.last_block_h)
-				.unwrap_err()
-				.is_not_found());
-			assert!(chain
-				.get_header_progress_time(&retained_header_head.last_block_h)
 				.unwrap_err()
 				.is_not_found());
 			genesis_head
@@ -2568,6 +2554,97 @@ fn longer_fork() {
 	clean_output_dir(".mwc4");
 }
 
+// Build blocks individually on the source, then commit heights 2–6 together
+// on the target. Block 5 spends the coinbase created inside the batch at 2.
+// Undoing 5 must restore the coinbase, and undoing 2 must remove it again.
+#[test]
+fn block_series_rewinds_an_in_batch_spend() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &[42; 32], false).unwrap();
+	let pb = ProofBuilder::new(&secp, &kc).unwrap();
+	let source_dir = mwc_crates::tempfile::tempdir().unwrap();
+	let target_dir = mwc_crates::tempfile::tempdir().unwrap();
+	let genesis = global::get_genesis_block(&secp, 0).unwrap();
+	let source = init_chain(&secp, source_dir.path().to_str().unwrap(), genesis.clone());
+	let target = init_chain(&secp, target_dir.path().to_str().unwrap(), genesis);
+	let reward = consensus::MWC_FIRST_GROUP_REWARD;
+	let spend = build::transaction(
+		0,
+		&mut secp,
+		KernelFeatures::Plain {
+			fee: 20_000u32.try_into().unwrap(),
+		},
+		&[
+			build::feature_input(
+				reward,
+				OutputFeatures::Coinbase,
+				ExtKeychain::derive_key_id(1, 2, 0, 0, 0).unwrap(),
+			),
+			build::height_tagged_output(
+				reward - 20_000,
+				ExtKeychain::derive_key_id(3, 0, 0, 30, 0).unwrap(),
+				1,
+			),
+		],
+		&kc,
+		&pb,
+	)
+	.unwrap();
+	let mut blocks = Vec::new();
+	for height in 1..=6 {
+		let prev = source.head_header().unwrap();
+		let txs = if height == 5 {
+			std::slice::from_ref(&spend)
+		} else {
+			&[]
+		};
+		let block = prepare_block_tx(&mut secp, &kc, &prev, &source, height, txs);
+		process_block(&mut secp, &source, &block);
+		blocks.push(block);
+	}
+	process_block(&mut secp, &target, &blocks[0]);
+	// As in peer sync, all headers are known before the bodies arrive.
+	let headers: Vec<_> = blocks[1..].iter().map(|b| b.header.clone()).collect();
+	assert!(target
+		.sync_block_headers(&headers, Options::SKIP_POW)
+		.unwrap());
+	// A rewind keeps the stored headers. Replaying them must restore the
+	// selected head even though the batch adds no new headers.
+	assert!(target
+		.reset_chain_head(
+			&secp,
+			&blocks[0].header,
+			mwc_chain::ChainHeadReset::Headers {
+				expected_head: source.head().unwrap().last_block_h,
+			},
+		)
+		.unwrap());
+	assert!(!target
+		.sync_block_headers(&headers, Options::SKIP_POW)
+		.unwrap());
+	assert_eq!(target.header_head().unwrap(), source.head().unwrap());
+	target
+		.process_blocks(&mut secp, &blocks[1..], Options::SKIP_POW, HashSet::new())
+		.unwrap();
+	assert_eq!(target.head().unwrap(), source.head().unwrap());
+	let coinbase = blocks[1].outputs()[0].commitment();
+	assert!(target.get_unspent(coinbase).unwrap().is_none());
+	for block in blocks.iter().rev().skip(1) {
+		target
+			.reset_chain_head(&secp, &block.header, mwc_chain::ChainHeadReset::Body)
+			.unwrap();
+		assert_eq!(target.head_header().unwrap(), block.header);
+		assert_eq!(target.header_head().unwrap(), source.head().unwrap());
+		assert_eq!(
+			target.get_unspent(coinbase).unwrap().is_some(),
+			(2..5).contains(&block.header.height)
+		);
+		target.validate(&secp, false).unwrap();
+	}
+}
+
 #[test]
 fn spend_rewind_spend() {
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
@@ -2880,12 +2957,7 @@ fn migrate_spent_index_deletes_records_outside_active_window() {
 			fork_header.pow.proof.nonces[0] = fork_header.pow.proof.nonces[0].wrapping_add(1);
 			let fork_hash = fork_header.hash(0).unwrap();
 			assert_ne!(fork_hash, body_head_hash);
-			batch
-				.save_block_header(
-					&fork_header,
-					crate::store::header_creation_time(&fork_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&fork_header).unwrap();
 			batch
 				.save_header_head(&Tip::try_from_header(&fork_header).unwrap())
 				.unwrap();
@@ -3708,7 +3780,7 @@ fn spend_in_fork_and_compact() {
 		}
 
 		chain.validate(&secp, false).unwrap();
-		if let Err(e) = chain.compact(None, Arc::new(StopState::new())) {
+		if let Err(e) = chain.compact(Arc::new(StopState::new())) {
 			panic!("Error compacting chain: {:?}", e);
 		}
 		if let Err(e) = chain.validate(&secp, false) {
@@ -3719,8 +3791,9 @@ fn spend_in_fork_and_compact() {
 	clean_output_dir(".mwc6");
 }
 
-fn compact_missing_output_pos_result(test_name: &str, index_complete: bool) -> Option<CommitPos> {
-	let chain_dir = test_chain_dir(test_name);
+#[test]
+fn compact_skips_output_pos_rebuild_when_index_complete() {
+	let chain_dir = test_chain_dir("compact_skips_output_pos_rebuild_when_index_complete");
 	clean_output_dir(&chain_dir);
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
@@ -3732,7 +3805,7 @@ fn compact_missing_output_pos_result(test_name: &str, index_complete: bool) -> O
 	let genesis = genesis_block(&mut secp, &keychain);
 	let genesis_commit = genesis.outputs()[0].commitment();
 
-	let result = {
+	{
 		let chain = init_chain(&secp, &chain_dir, genesis);
 		let mut head = chain.head_header().unwrap();
 		for n in 1..80 {
@@ -3757,34 +3830,17 @@ fn compact_missing_output_pos_result(test_name: &str, index_complete: bool) -> O
 			let batch = store.batch_write().unwrap();
 			assert!(batch.is_output_pos_index_complete().unwrap());
 			batch.delete_output_pos_height(&genesis_commit).unwrap();
-			batch.set_output_pos_index_complete(index_complete).unwrap();
 			batch.commit().unwrap();
 		}
 
-		chain.compact(None, Arc::new(StopState::new())).unwrap();
-		store.get_output_pos_height(&genesis_commit).unwrap()
-	};
+		chain.compact(Arc::new(StopState::new())).unwrap();
+		assert!(store
+			.get_output_pos_height(&genesis_commit)
+			.unwrap()
+			.is_none());
+	}
 
 	clean_output_dir(&chain_dir);
-	result
-}
-
-#[test]
-fn compact_skips_output_pos_rebuild_when_index_complete() {
-	assert!(compact_missing_output_pos_result(
-		"compact_skips_output_pos_rebuild_when_index_complete",
-		true
-	)
-	.is_none());
-}
-
-#[test]
-fn compact_rebuilds_output_pos_when_index_incomplete() {
-	assert!(compact_missing_output_pos_result(
-		"compact_rebuilds_output_pos_when_index_incomplete",
-		false
-	)
-	.is_some());
 }
 
 #[test]
@@ -4143,7 +4199,8 @@ fn test_overflow_cached_rangeproof() {
 				),
 				build::height_tagged_output(
 					consensus::calc_mwc_block_reward(0, chain.head().unwrap().height)
-						- 20000 - u64::from(tx2_fee)
+						- 20000
+						- u64::from(tx2_fee)
 						+ 1_000_000_000_000_000,
 					key_id31.clone(),
 					1,

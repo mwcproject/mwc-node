@@ -44,7 +44,7 @@ const SEGMENTS_REQUEST_LIMIT: [usize; 4] = [20, 30, 40, 40];
 
 /// How long the state sync should wait after requesting a segment from a peer before
 /// deciding the segment isn't going to arrive. The syncer will then re-request the segment
-pub const PIBD_REQUESTS_TIMEOUT_SECS: u32 = 30;
+pub const SYNC_REQUESTS_TIMEOUT_SECS: u32 = 30;
 
 struct SysMemoryInfo {
 	available_memory_mb: u64,
@@ -74,16 +74,10 @@ impl SysMemoryInfo {
 	}
 }
 
-struct NetworkSpeed {
-	last_network_speed_update: Instant,
-	network_speed_multiplier: f64,
-}
-
 /// Pibd Sync related params. Note, most of settings are dynamic calculated to match available resources.
 pub struct PibdParams {
 	cpu_num: usize,
 	sys_memory_info: Arc<RecursiveRwLock<SysMemoryInfo>>,
-	network_speed: RecursiveRwLock<NetworkSpeed>,
 }
 
 impl PibdParams {
@@ -94,10 +88,6 @@ impl PibdParams {
 		let res = PibdParams {
 			cpu_num: num_cores,
 			sys_memory_info: Arc::new(RecursiveRwLock::new(mem_info)),
-			network_speed: RecursiveRwLock::new(NetworkSpeed {
-				last_network_speed_update: Instant::now(),
-				network_speed_multiplier: 1.0,
-			}),
 		};
 		debug!(
 			"PibdParams config: cpu_num={}, available_memory_mb={}",
@@ -171,13 +161,8 @@ impl PibdParams {
 	}
 
 	/// Maximum body-sync tasks, including unanswered requests and buffered blocks.
-	pub fn get_blocks_request_limit(&self, average_latency_ms: Option<u32>) -> usize {
-		let req_limit = self.get_blocks_buffer_size() / 2;
-		cmp::max(
-			1,
-			(req_limit as f64 * self.get_network_speed_multiplier(average_latency_ms)).round()
-				as usize,
-		)
+	pub fn get_blocks_request_limit(&self) -> usize {
+		self.get_blocks_buffer_size() / 2
 	}
 
 	/// Number of simultaneous requests for segments we should make per available peer. Note this is currently
@@ -189,61 +174,13 @@ impl PibdParams {
 
 	/// Maximum number of simultaneous requests. Please note, the data will be processed in a single thread, so
 	/// don't overload much
-	pub fn get_segments_requests_limit(&self, average_latency_ms: Option<u32>) -> usize {
-		let req_limit = Self::calc_mem_adequate_val2(
+	pub fn get_segments_requests_limit(&self) -> usize {
+		Self::calc_mem_adequate_val2(
 			&SEGMENTS_REQUEST_LIMIT,
 			self.get_available_memory_mb(),
 			self.cpu_num,
 		)
-		.expect("PIBD memory parameter values must not be empty");
-		cmp::max(
-			1,
-			(req_limit as f64 * self.get_network_speed_multiplier(average_latency_ms)).round()
-				as usize,
-		)
-	}
-
-	fn get_network_speed_multiplier(&self, average_latency_ms: Option<u32>) -> f64 {
-		let Some(average_latency_ms) = average_latency_ms else {
-			return 1.0;
-		};
-		if average_latency_ms == 0 {
-			return 1.0;
-		}
-		let update_interval = Duration::from_secs(5);
-		{
-			let network_speed = self.network_speed.read();
-			if network_speed.last_network_speed_update.elapsed() <= update_interval {
-				return network_speed.network_speed_multiplier;
-			}
-		}
-
-		let mut network_speed = self.network_speed.write();
-		if network_speed.last_network_speed_update.elapsed() <= update_interval {
-			return network_speed.network_speed_multiplier;
-		}
-
-		network_speed.last_network_speed_update = Instant::now();
-		let expected_latency_ms = PIBD_REQUESTS_TIMEOUT_SECS / 2 * 1000;
-		if average_latency_ms < expected_latency_ms {
-			let update_mul =
-				(expected_latency_ms - average_latency_ms) as f64 / expected_latency_ms as f64;
-			debug_assert!(update_mul >= 0.0 && update_mul <= 1.0);
-			network_speed.network_speed_multiplier =
-				1.0f64.min((network_speed.network_speed_multiplier) * (1.0 + 0.1 * update_mul));
-		} else {
-			let update_mul =
-				(average_latency_ms - expected_latency_ms) as f64 / expected_latency_ms as f64;
-			let update_mul = 1.0f64.min(update_mul);
-			debug_assert!(update_mul >= 0.0 && update_mul <= 1.0);
-			network_speed.network_speed_multiplier =
-				0.05f64.max((network_speed.network_speed_multiplier) / (1.0 + 0.15 * update_mul));
-		}
-		debug!(
-			"for current latency {} ms the new network speed multiplier is {}",
-			average_latency_ms, network_speed.network_speed_multiplier
-		);
-		network_speed.network_speed_multiplier
+		.expect("PIBD memory parameter values must not be empty")
 	}
 
 	fn get_available_memory_mb(&self) -> u64 {
@@ -281,10 +218,9 @@ impl PibdParams {
 
 #[cfg(test)]
 mod tests {
-	use super::{PibdParams, PIBD_REQUESTS_TIMEOUT_SECS};
+	use super::PibdParams;
 	use mwc_crates::num_cpus;
 	use mwc_crates::sysinfo::{MemoryRefreshKind, RefreshKind, System};
-	use std::time::{Duration, Instant};
 
 	#[test]
 	fn calc_mem_adequate_val2_rejects_empty_values() {
@@ -293,24 +229,11 @@ mod tests {
 	}
 
 	#[test]
-	fn missing_latency_uses_full_capacity_multiplier() {
-		let params = PibdParams::new();
-		params.network_speed.write().last_network_speed_update =
-			Instant::now() - Duration::from_secs(6);
-
-		assert_eq!(params.get_network_speed_multiplier(None), 1.0);
-	}
-
-	#[test]
-	fn timeout_latency_is_treated_as_measured_latency() {
-		let params = PibdParams::new();
-		params.network_speed.write().last_network_speed_update =
-			Instant::now() - Duration::from_secs(6);
-
-		let multiplier =
-			params.get_network_speed_multiplier(Some(PIBD_REQUESTS_TIMEOUT_SECS * 1000));
-
-		assert!(multiplier < 1.0);
+	fn single_core_uses_the_smallest_resource_limits() {
+		let mut params = PibdParams::new();
+		params.cpu_num = 1;
+		assert_eq!(params.get_blocks_request_limit(), 7);
+		assert_eq!(params.get_segments_requests_limit(), 20);
 	}
 
 	#[test]

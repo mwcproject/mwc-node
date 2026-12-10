@@ -15,8 +15,8 @@
 
 //! Message types that transit over the network and related serialization code.
 
-use crate::conn::Tracker;
 use crate::tor::arti::canonical_onion_v3;
+use crate::tracker::Tracker;
 use crate::types::{
 	AttachmentUpdate, Capabilities, Error, PeerAddr, ReasonForBan, MAX_BLOCK_HEADERS, MAX_LOCATORS,
 	MAX_PEER_ADDRS,
@@ -39,6 +39,7 @@ use mwc_crates::enum_primitive::{
 };
 use mwc_crates::log::{error, trace};
 use mwc_crates::num::FromPrimitive;
+use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::RangeProof;
 use mwc_crates::serde::{self, Serialize};
 use std::convert::TryFrom;
@@ -293,7 +294,7 @@ pub fn read_message<T: Readable, R: Read>(
 pub fn write_message<W: Write>(
 	stream: &mut W,
 	msgs: &Vec<Msg>,
-	tracker: Arc<Tracker>,
+	tracker: Option<&Arc<RecursiveRwLock<Tracker>>>,
 ) -> Result<(), Error> {
 	// sending tmp buffer.
 	let mut tmp_buf: Vec<u8> = vec![];
@@ -314,7 +315,9 @@ pub fn write_message<W: Write>(
 	}
 
 	if !tmp_buf.is_empty() {
-		tracker.inc_sent(tmp_buf.len() as u64);
+		if let Some(tracker) = tracker {
+			tracker.write().inc_sent(tmp_buf.len() as u64);
+		}
 		trace!("Sending {} bytes of data to the peer stream", tmp_buf.len());
 		stream.write_all(&tmp_buf[..])?;
 		tmp_buf.clear();
@@ -824,7 +827,7 @@ impl Readable for PeerError {
 }
 
 /// Serializable wrapper for the block locator.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Locator {
 	pub hashes: Vec<Hash>,
 }
@@ -1036,7 +1039,7 @@ impl Writeable for HeadersHashSegmentResponse {
 }
 
 /// Request to get PIBD sync request
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct ArchiveHeaderData {
 	/// Hash of the block for which the txhashset should be provided
 	pub hash: Hash,
@@ -1091,7 +1094,7 @@ impl Readable for PibdSyncState {
 }
 
 /// Request to get a segment of a (P)MMR at a particular block.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct SegmentRequest {
 	/// The hash of the block the MMR is associated with
 	pub block_hash: Hash,

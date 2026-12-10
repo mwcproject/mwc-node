@@ -16,7 +16,7 @@
 use super::utils::w;
 use crate::rest::*;
 use crate::types::*;
-use mwc_chain::{Chain, SyncState, SyncStatus};
+use mwc_chain::{Chain, NodeSyncStatus, SyncStatus};
 use mwc_crates::serde_json;
 use mwc_crates::serde_json::json;
 use std::convert::TryInto;
@@ -26,7 +26,7 @@ use std::sync::Weak;
 pub struct StatusHandler {
 	pub chain: Weak<Chain>,
 	pub peers: Weak<mwc_p2p::Peers>,
-	pub sync_state: Weak<SyncState>,
+	pub sync_state: Weak<NodeSyncStatus>,
 }
 
 impl StatusHandler {
@@ -34,7 +34,7 @@ impl StatusHandler {
 		let head = w(&self.chain)?
 			.head()
 			.map_err(|e| Error::Internal(format!("Unable to get chain tip, {}", e)))?;
-		let sync_status = w(&self.sync_state)?.status();
+		let sync_status = w(&self.sync_state)?.get_status();
 		let (api_sync_status, api_sync_info) = sync_status_to_api(sync_status);
 		Ok(Status::from_tip_and_peers(
 			head,

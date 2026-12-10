@@ -170,14 +170,22 @@ pub(crate) fn is_exact_known_header(
 	batch: &store::Batch<'_>,
 ) -> Result<bool, Error> {
 	let bh = header.hash(context_id)?;
-	match batch.get_block_header(&bh) {
+	Ok(matches_stored_header(header, &bh, batch)? && !has_more_work(header, header_head))
+}
+
+fn matches_stored_header(
+	header: &BlockHeader,
+	hash: &Hash,
+	batch: &store::Batch<'_>,
+) -> Result<bool, Error> {
+	match batch.get_block_header(hash) {
 		Ok(existing) => {
 			if existing != *header {
 				return Err(Error::Block(block::Error::Other(
 					"known header hash matches a different header".into(),
 				)));
 			}
-			Ok(!has_more_work(&existing, header_head))
+			Ok(true)
 		}
 		Err(NotFoundErr(_)) => Ok(false),
 		Err(e) => Err(Error::StoreErr(e, "pipe get exact known header".to_owned())),
@@ -673,6 +681,11 @@ pub fn process_blocks_series(
 			// Validate the txhashset roots and sizes against the block header.
 			// Block is invalid if there are any discrepencies.
 			let block_spent_records = apply_block_to_txhashset(b, ext, batch)?;
+			// The fork rewind left the temporary header PMMR at the first parent.
+			// Later bodies need the preceding headers for coinbase maturity checks.
+			if b.header.height < last_block.header.height {
+				ext.header_extension.apply_header(&b.header)?;
+			}
 			let block_hash = b.hash(context_id)?;
 			retained_spent_indexes.push((
 				block_hash,
@@ -776,19 +789,54 @@ pub fn replay_attack_check(
 	Ok(())
 }
 
+/// Check for a duplicate batch under the header PMMR read lock. The caller
+/// validates all context IDs before we hash any headers.
+pub(crate) fn is_known_header_batch(
+	context_id: u32,
+	headers: &[BlockHeader],
+	header_pmmr: &txhashset::PMMRHandle<BlockHeader>,
+	batch: &store::Batch<'_>,
+) -> Result<bool, Error> {
+	let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
+		return Ok(true);
+	};
+	let head = batch.header_head()?;
+	// A stored fork or a tip above a rewound head still needs the full pipeline.
+	if last.height > head.height
+		|| has_more_work(last, &head)
+		|| header_pmmr.get_header_hash_by_height(last.height)? != last.hash(context_id)?
+	{
+		return Ok(false);
+	}
+
+	// A known tip alone cannot authenticate the peer's earlier headers.
+	validate_header_batch_contiguous(context_id, headers)?;
+	let parent = prev_header_store(first, batch)?;
+	let mut prev = &parent;
+	for header in headers {
+		let hash = header.hash(context_id)?;
+		if !matches_stored_header(header, &hash, batch)? {
+			return Ok(false);
+		}
+		validate_header_hash(context_id, &hash)?;
+		validate_header_against_prev(context_id, header, prev)?;
+		prev = header;
+	}
+	header_pmmr.authenticate_header_at_height(last.height, last)?;
+	Ok(true)
+}
+
 /// Process a batch of sequential block headers.
 /// This is only used during header sync.
 /// Will update header_head locally if this batch of headers increases total work.
-/// Returns the maximum stored progress time, or zero for an empty batch.
-/// `base_time` is the caller-selected progress timestamp in Unix microseconds.
+/// Returns true if at least one header was newly stored, including on a losing fork.
 pub fn process_block_headers(
 	context_id: u32,
 	headers: &[BlockHeader],
 	ctx: &mut BlockContext<'_>,
-	base_time: u64,
-) -> Result<u64, Error> {
+) -> Result<bool, Error> {
 	if headers.is_empty() {
-		return Ok(0);
+		return Ok(false);
 	}
 	for header in headers {
 		validate_header_context_id(context_id, header)?;
@@ -823,17 +871,11 @@ pub fn process_block_headers(
 	// incoming batch and the difficulty window can be advanced in memory.
 	// Note: This batch may be rolled back later if the MMR does not validate successfully.
 	// Note: This batch may later be committed even if the MMR itself is rollbacked.
+	let mut has_new_headers = false;
 	for header in headers {
 		let header_hash = header.hash(context_id)?;
-		match ctx.batch.get_block_header(&header_hash) {
-			Ok(existing) if existing != *header => {
-				return Err(Error::Block(block::Error::Other(
-					"known header hash matches a different header".into(),
-				)));
-			}
-			Ok(_) => {}
-			Err(NotFoundErr(_)) => {}
-			Err(e) => return Err(Error::StoreErr(e, "pipe check existing header".to_owned())),
+		if !matches_stored_header(header, &header_hash, &ctx.batch)? {
+			has_new_headers = true;
 		}
 
 		// Apply any ctx specific header validation (denylist) rules.
@@ -875,31 +917,24 @@ pub fn process_block_headers(
 
 	validate_pow_batch_parallel(context_id, headers, ctx)?;
 
-	let mut progress_time = 0;
 	for header in headers {
-		let time = ctx
-			.batch
-			.save_block_header(header, base_time)
-			.map_err(|e| Error::StoreErr(e, "pipe save header progress".into()))?;
-		progress_time = progress_time.max(time);
+		add_block_header(header, &ctx.batch)?;
 	}
 
 	// Now apply this entire chunk of headers to the header MMR.
 	txhashset::header_extending(&mut ctx.header_pmmr, &mut ctx.batch, |ext, batch| {
 		rewind_and_apply_header_fork(context_id, last_header, ext, batch)?;
 
-		// Update our "header_head" if this batch results in an increase in total work.
-		// Otherwise rollback this header extension.
-		// Note the outer batch may still be committed to db assuming no errors occur in the extension.
+		// Only greater work changes the selected chain. A shorter or already
+		// stored fork can still supply the locator for the next request.
 		if has_more_work(last_header, &head) {
 			let last_tip = Tip::try_from_header(last_header)?;
 			update_header_head(&last_tip, &batch)?;
 		} else {
 			ext.force_rollback();
 		}
-		Ok(())
-	})?;
-	Ok(progress_time)
+		Ok(has_new_headers)
+	})
 }
 
 fn validate_header_batch_contiguous(context_id: u32, headers: &[BlockHeader]) -> Result<(), Error> {
@@ -1311,10 +1346,8 @@ fn update_body_tail(bh: &BlockHeader, batch: &store::Batch<'_>) -> Result<(), Er
 
 /// Officially adds the block header to our header chain.
 fn add_block_header(bh: &BlockHeader, batch: &store::Batch<'_>) -> Result<(), Error> {
-	let received_at = u64::try_from(mwc_crates::chrono::Utc::now().timestamp_micros())
-		.map_err(|_| Error::Other("negative local receipt time".into()))?;
 	batch
-		.save_block_header(bh, received_at)
+		.save_block_header(bh)
 		.map_err(|e| Error::StoreErr(e, "pipe save header".to_owned()))?;
 	Ok(())
 }
@@ -1702,7 +1735,6 @@ mod tests {
 		assert_eq!(POW_TEST_CALLS.load(Ordering::SeqCst), chunk_count);
 	}
 
-	#[cfg(feature = "test-support")]
 	#[test]
 	fn incomplete_coinbase_block_is_bad_data() {
 		use mwc_core::ser::ProtocolVersion;
@@ -1731,12 +1763,7 @@ mod tests {
 		let batch = store.batch_write().unwrap();
 		let mut parent = BlockHeader::default(CONTEXT);
 		parent.height = 3;
-		batch
-			.save_block_header(
-				&parent,
-				crate::store::header_creation_time(&parent).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&parent).unwrap();
 		let mut ctx = BlockContext {
 			opts: Options::SKIP_POW,
 			pow_verifier: |_, _| Ok(()),
@@ -1793,19 +1820,9 @@ mod tests {
 		assert_eq!(second_hash, conflicting_second.hash(0).unwrap());
 
 		let batch = chain_store.batch_write().unwrap();
-		batch
-			.save_block_header(
-				&first.header,
-				crate::store::header_creation_time(&first.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&first.header).unwrap();
 		batch.save_block(&first).unwrap();
-		batch
-			.save_block_header(
-				&stored_second.header,
-				crate::store::header_creation_time(&stored_second.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&stored_second.header).unwrap();
 		batch.save_block(&stored_second).unwrap();
 
 		// Even though the first element is already the current head, preflight

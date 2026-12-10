@@ -42,7 +42,7 @@ use crate::mining::stratumserver;
 use crate::mwc::{dandelion_monitor, seed, sync};
 use crate::Error;
 use mwc_api::TLSConfig;
-use mwc_chain::{self, SyncState, SyncStatus};
+use mwc_chain::{self, NodeSyncStatus, SyncStatus};
 use mwc_core::core::hash::{Hashed, ZERO_HASH};
 use mwc_core::ser::ProtocolVersion;
 use mwc_core::stratum::connections;
@@ -116,7 +116,7 @@ pub struct Server {
 	/// in-memory transaction pool
 	pub tx_pool: ServerTxPool,
 	/// Whether we're currently syncing
-	pub sync_state: Arc<SyncState>,
+	pub sync_state: Arc<NodeSyncStatus>,
 	/// To be passed around to collect stats and info
 	state_info: ServerStateInfo,
 	/// Stop flag
@@ -203,8 +203,7 @@ impl Server {
 			pool_net_adapter.clone(),
 		)));
 
-		let sync_state = Arc::new(SyncState::new());
-		sync_state.update(SyncStatus::AwaitingPeers);
+		let sync_state = Arc::new(NodeSyncStatus::new(archive_mode));
 
 		let hooks = init_hooks(&config)?;
 		let chain_hooks = hooks.chain_hooks;
@@ -261,7 +260,9 @@ impl Server {
 
 		// Chain initialization has finished, including any index rebuilds. Clear
 		// their final validation status so startup truncation cannot be skipped.
-		sync_state.update(SyncStatus::AwaitingPeers);
+		sync_state
+			.update_status(SyncStatus::AwaitingPeers)
+			.map_err(|e| Error::ServerError(e.to_string()))?;
 
 		pool_adapter
 			.set_chain(shared_chain.clone())
@@ -318,7 +319,7 @@ impl Server {
 			})?;
 
 		// Initialize various adapters with our dynamic set of connected peers.
-		chain_adapter.init(p2p_server.peers.clone(), sync_manager.clone())?;
+		chain_adapter.init(p2p_server.peers.clone())?;
 		pool_net_adapter
 			.init(p2p_server.peers.clone())
 			.map_err(|e| Error::ServerError(e.to_string()))?;
@@ -867,11 +868,12 @@ impl Server {
 
 		let disk_usage_gb = format!("{:.*}", 3, (disk_usage_bytes as f64 / 1_000_000_000_f64));
 
+		let sync_status = self.sync_state.get_status();
 		Ok(ServerStats {
 			peer_count: self.peer_count(),
 			chain_stats: head_stats,
 			header_stats: header_stats,
-			sync_status: self.sync_state.status(),
+			sync_status,
 			disk_usage_gb: disk_usage_gb,
 			stratum_stats: self.state_info.stratum_stats.clone(),
 			peer_stats: peer_stats,
@@ -882,7 +884,8 @@ impl Server {
 
 	/// Stop the server.
 	pub fn stop(self) {
-		self.sync_state.update(SyncStatus::Shutdown);
+		// A repeated shutdown is logged by update_status. Finish cleanup either way.
+		let _ = self.sync_state.update_status(SyncStatus::Shutdown);
 		self.stop_state.stop();
 
 		// Shutdown is best effort once the server is being consumed. Thread joins,

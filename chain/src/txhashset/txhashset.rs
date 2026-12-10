@@ -25,7 +25,7 @@ use crate::types::{
 	Tip, TxHashSetRoots, TxHashsetStateValidationStage, TXHASHSET_STATE_VALIDATION_STEPS,
 };
 use crate::validation;
-use crate::{SyncState, SyncStatus};
+use crate::{NodeSyncStatus, SyncStatus};
 use mwc_core::consensus;
 use mwc_core::consensus::WEEK_HEIGHT;
 use mwc_core::core::block::{verify_kernel_lock_height, verify_nrd_kernel_for_header_version};
@@ -1177,7 +1177,7 @@ impl TxHashSet {
 	pub fn init_recent_kernel_pos_index(
 		&self,
 		batch: &Batch<'_>,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		if !global::is_nrd_enabled(self.commit_index.get_context_id()) {
@@ -1330,37 +1330,39 @@ impl TxHashSet {
 	}
 
 	fn update_output_pos_index_build_status(
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		status_throttle: &SyncStatusUpdateThrottle,
 		outputs: u64,
 		outputs_total: u64,
 		force: bool,
-	) {
+	) -> Result<(), Error> {
 		if let Some(status) = status {
 			if status_throttle.should_update(force) {
-				status.update(SyncStatus::TxHashsetOutputPosIndexBuild {
+				status.update_status(SyncStatus::TxHashsetOutputPosIndexBuild {
 					outputs: outputs.min(outputs_total),
 					outputs_total,
-				});
+				})?;
 			}
 		}
+		Ok(())
 	}
 
 	fn update_kernel_pos_index_build_status(
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		status_throttle: &SyncStatusUpdateThrottle,
 		kernels: u64,
 		kernels_total: u64,
 		force: bool,
-	) {
+	) -> Result<(), Error> {
 		if let Some(status) = status {
 			if status_throttle.should_update(force) {
-				status.update(SyncStatus::TxHashsetKernelPosIndexBuild {
+				status.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
 					kernels: kernels.min(kernels_total),
 					kernels_total,
-				});
+				})?;
 			}
 		}
+		Ok(())
 	}
 
 	fn should_log_index_rebuild_progress(last_log: &mut Instant, force: bool) -> bool {
@@ -1385,7 +1387,7 @@ impl TxHashSet {
 	pub fn init_kernel_pos_index_chunked(
 		&self,
 		store: &ChainStore,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		let now = Instant::now();
@@ -1418,7 +1420,7 @@ impl TxHashSet {
 			0,
 			total_kernels,
 			true,
-		);
+		)?;
 
 		loop {
 			Self::check_stop_state(&stop_state)?;
@@ -1492,7 +1494,7 @@ impl TxHashSet {
 						total,
 						total_kernels,
 						total == total_kernels,
-					);
+					)?;
 					if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
 						info!(
 							"init_kernel_pos_index_chunked: rebuilt {} of {} kernel_pos entries",
@@ -1525,7 +1527,7 @@ impl TxHashSet {
 			total,
 			total_kernels,
 			true,
-		);
+		)?;
 		info!(
 			"init_kernel_pos_index_chunked: rebuilt {} entries after clearing {} entries, took {}s",
 			total,
@@ -1566,7 +1568,7 @@ impl TxHashSet {
 		to_header: &BlockHeader,
 		header_pmmr: &PMMRHandle<BlockHeader>,
 		batch: &Batch<'_>,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		let context_id = self.commit_index.get_context_id();
@@ -1702,7 +1704,7 @@ impl TxHashSet {
 		to_header: &BlockHeader,
 		prev_size: u64,
 		batch: &Batch<'_>,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 		build_status: bool,
 		mut boundary_at_height: F,
@@ -1772,15 +1774,15 @@ impl TxHashSet {
 		let mut last_progress_log = Instant::now();
 		if let Some(ref s) = status {
 			if build_status {
-				s.update(SyncStatus::TxHashsetKernelPosIndexBuild {
+				s.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
 					kernels: 0,
 					kernels_total: total,
-				});
+				})?;
 			} else {
-				s.update(SyncStatus::TxHashsetKernelsPosValidation {
+				s.update_status(SyncStatus::TxHashsetKernelsPosValidation {
 					kernel_pos: 0,
 					kernel_pos_total: total,
-				});
+				})?;
 			}
 		}
 		while current_pos <= self.kernel_pmmr_h.size {
@@ -1855,15 +1857,15 @@ impl TxHashSet {
 				if let Some(ref s) = status {
 					if status_throttle.should_update(applied == total) {
 						if build_status {
-							s.update(SyncStatus::TxHashsetKernelPosIndexBuild {
+							s.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
 								kernels: applied,
 								kernels_total: total,
-							});
+							})?;
 						} else {
-							s.update(SyncStatus::TxHashsetKernelsPosValidation {
+							s.update_status(SyncStatus::TxHashsetKernelsPosValidation {
 								kernel_pos: applied,
 								kernel_pos_total: total,
-							});
+							})?;
 						}
 					}
 				}
@@ -1897,15 +1899,15 @@ impl TxHashSet {
 
 		if let Some(ref s) = status {
 			if build_status {
-				s.update(SyncStatus::TxHashsetKernelPosIndexBuild {
+				s.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
 					kernels: applied,
 					kernels_total: total,
-				});
+				})?;
 			} else {
-				s.update(SyncStatus::TxHashsetKernelsPosValidation {
+				s.update_status(SyncStatus::TxHashsetKernelsPosValidation {
 					kernel_pos: applied,
 					kernel_pos_total: total,
-				});
+				})?;
 			}
 		}
 		debug!(
@@ -1922,7 +1924,7 @@ impl TxHashSet {
 	pub fn init_output_pos_index(
 		&self,
 		batch: &Batch<'_>,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		let now = Instant::now();
@@ -1936,7 +1938,13 @@ impl TxHashSet {
 			"init_output_pos_index: starting output_pos index rebuild, output_mmr_size {}, utxos {}",
 			self.output_pmmr_h.size, total_utxos
 		);
-		Self::update_output_pos_index_build_status(&status, &status_throttle, 0, total_utxos, true);
+		Self::update_output_pos_index_build_status(
+			&status,
+			&status_throttle,
+			0,
+			total_utxos,
+			true,
+		)?;
 
 		// Iterate over the current output_pos index, removing any entries that
 		// do not point to to the expected output.
@@ -2076,7 +2084,7 @@ impl TxHashSet {
 					processed_outputs,
 					total_utxos,
 					processed_outputs == total_utxos,
-				);
+				)?;
 				if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
 					info!(
 						"init_output_pos_index: processed {} of {} utxos",
@@ -2099,7 +2107,7 @@ impl TxHashSet {
 			processed_outputs,
 			total_utxos,
 			true,
-		);
+		)?;
 		batch.set_output_pos_index_complete(true)?;
 		info!(
 			"init_output_pos_index: finished output_pos index rebuild, updated entries for {} of {} utxos, removed {} stale entries, took {}s",
@@ -4646,21 +4654,22 @@ impl<'a> Extension<'a> {
 	}
 
 	fn update_kernel_sum_progress(
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		status_throttle: &SyncStatusUpdateThrottle,
 		current: u64,
 		total: u64,
 		force: bool,
-	) {
+	) -> Result<(), Error> {
 		if let Some(status) = status {
 			if status_throttle.should_update(force) {
-				status.update(SyncStatus::TxHashsetStateValidation {
+				status.update_status(SyncStatus::TxHashsetStateValidation {
 					stage: TxHashsetStateValidationStage::ValidateKernelSums,
 					current: current.min(total),
 					total: total.max(1),
-				});
+				})?;
 			}
 		}
+		Ok(())
 	}
 
 	fn check_stop_state(stop_state: &Option<Arc<StopState>>) -> Result<(), Error> {
@@ -4713,7 +4722,7 @@ impl<'a> Extension<'a> {
 		&self,
 		genesis: &BlockHeader,
 		header: &BlockHeader,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 		secp: &Secp256k1,
 	) -> Result<(Commitment, Commitment), Error> {
@@ -4726,7 +4735,7 @@ impl<'a> Extension<'a> {
 			header.height, total_outputs, total_kernels, total_progress
 		);
 		let status_throttle = SyncStatusUpdateThrottle::new();
-		Self::update_kernel_sum_progress(&status, &status_throttle, 0, total_progress, true);
+		Self::update_kernel_sum_progress(&status, &status_throttle, 0, total_progress, true)?;
 		let mut last_progress_log = Instant::now();
 		let result = (|| {
 			let overage = header.total_overage(self.context_id, genesis.kernel_mmr_size > 0)?;
@@ -4748,7 +4757,7 @@ impl<'a> Extension<'a> {
 						progress,
 						total_progress,
 						progress == total_progress,
-					);
+					)?;
 					if last_progress_log.elapsed().as_secs()
 						>= KERNEL_SUM_PROGRESS_LOG_INTERVAL_SECS
 					{
@@ -4800,7 +4809,7 @@ impl<'a> Extension<'a> {
 		&self,
 		genesis: &BlockHeader,
 		fast_validation: bool,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		header: &BlockHeader,
 		stop_state: Option<Arc<StopState>>,
 		secp: &Secp256k1,
@@ -4811,13 +4820,13 @@ impl<'a> Extension<'a> {
 			&status,
 			TxHashsetStateValidationStage::ValidateMmrs,
 			0,
-		);
+		)?;
 		self.validate_mmrs()?;
 		Self::update_state_validation_status(
 			&status,
 			TxHashsetStateValidationStage::ValidateRoots,
 			1,
-		);
+		)?;
 		validation::run(
 			context_id,
 			"txhashset roots",
@@ -4828,7 +4837,7 @@ impl<'a> Extension<'a> {
 			&status,
 			TxHashsetStateValidationStage::ValidateSizes,
 			2,
-		);
+		)?;
 		validation::run(
 			context_id,
 			"txhashset sizes",
@@ -4848,11 +4857,11 @@ impl<'a> Extension<'a> {
 				return Ok(None);
 			}
 			if let Some(status) = &status {
-				status.update(SyncStatus::TxHashsetStateValidation {
+				status.update_status(SyncStatus::TxHashsetStateValidation {
 					stage: TxHashsetStateValidationStage::ValidateKernelSums,
 					current: 1,
 					total: 1,
-				});
+				})?;
 			}
 			let zero_commit = secp_static::commit_to_zero_value();
 			validation::mark_done(context_id, |v| &mut v.kernel_sums);
@@ -4908,17 +4917,18 @@ impl<'a> Extension<'a> {
 	}
 
 	fn update_state_validation_status(
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		stage: TxHashsetStateValidationStage,
 		current: u64,
-	) {
+	) -> Result<(), Error> {
 		if let Some(status) = status {
-			status.update(SyncStatus::TxHashsetStateValidation {
+			status.update_status(SyncStatus::TxHashsetStateValidation {
 				stage,
 				current,
 				total: TXHASHSET_STATE_VALIDATION_STEPS,
-			});
+			})?;
 		}
+		Ok(())
 	}
 
 	/// Force the rollback of this extension, no matter the result
@@ -4962,7 +4972,7 @@ impl<'a> Extension<'a> {
 
 	fn verify_kernel_signatures(
 		&self,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		let now = Instant::now();
@@ -5080,7 +5090,7 @@ impl<'a> Extension<'a> {
 	fn wait_for_kernel_tasks(
 		num_cores: usize,
 		running_tasks: &mut VecDeque<ScopedJoinHandle<Result<usize, Error>>>,
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		status_throttle: &SyncStatusUpdateThrottle,
 		kern_count: &mut u64,
 		total_kernels: u64,
@@ -5112,10 +5122,10 @@ impl<'a> Extension<'a> {
 				*kern_count = new_count;
 				if let Some(status) = status {
 					if status_throttle.should_update(*kern_count == total_kernels) {
-						status.update(SyncStatus::TxHashsetKernelsValidation {
+						status.update_status(SyncStatus::TxHashsetKernelsValidation {
 							kernels: *kern_count,
 							kernels_total: total_kernels,
-						});
+						})?;
 					}
 				}
 				// Expected by QT wallet
@@ -5131,7 +5141,7 @@ impl<'a> Extension<'a> {
 
 	fn verify_rangeproofs(
 		&self,
-		status: Option<Arc<SyncState>>,
+		status: Option<Arc<NodeSyncStatus>>,
 		batch_size: Option<usize>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
@@ -5277,7 +5287,7 @@ impl<'a> Extension<'a> {
 		num_cores: usize,
 		running_tasks: &mut VecDeque<ScopedJoinHandle<Result<u64, Error>>>,
 		total_rproofs: u64,
-		status: &Option<Arc<SyncState>>,
+		status: &Option<Arc<NodeSyncStatus>>,
 		status_throttle: &SyncStatusUpdateThrottle,
 	) -> Result<(), Error> {
 		if running_tasks.len() < num_cores {
@@ -5300,10 +5310,10 @@ impl<'a> Extension<'a> {
 
 				if let Some(s) = status {
 					if status_throttle.should_update(proof_count == total_rproofs) {
-						s.update(SyncStatus::TxHashsetRangeProofsValidation {
+						s.update_status(SyncStatus::TxHashsetRangeProofsValidation {
 							rproofs: proof_count,
 							rproofs_total: total_rproofs,
-						});
+						})?;
 					}
 				}
 				Ok(())
@@ -5672,9 +5682,7 @@ mod tests {
 	fn save_block_headers(store: &ChainStore, headers: &[&BlockHeader]) {
 		let batch = store.batch_write().unwrap();
 		for header in headers {
-			batch
-				.save_block_header(header, crate::store::header_creation_time(header).unwrap())
-				.unwrap();
+			batch.save_block_header(header).unwrap();
 		}
 		batch.commit().unwrap();
 	}
@@ -5694,9 +5702,7 @@ mod tests {
 			.set_spent_commitment_record_index_complete(true)
 			.unwrap();
 		for header in &headers {
-			batch
-				.save_block_header(header, crate::store::header_creation_time(header).unwrap())
-				.unwrap();
+			batch.save_block_header(header).unwrap();
 			if header.height > 0 {
 				let mut block = Block::default(0);
 				block.header = header.clone();
@@ -5845,9 +5851,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			for header in &headers {
-				batch
-					.save_block_header(header, crate::store::header_creation_time(header).unwrap())
-					.unwrap();
+				batch.save_block_header(header).unwrap();
 			}
 			batch.commit().unwrap();
 		}
@@ -7500,24 +7504,9 @@ mod tests {
 		substituted_block.header = substituted_head.clone();
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&target,
-					crate::store::header_creation_time(&target).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&selected_head,
-					crate::store::header_creation_time(&selected_head).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&substituted_head,
-					crate::store::header_creation_time(&substituted_head).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&target).unwrap();
+			batch.save_block_header(&selected_head).unwrap();
+			batch.save_block_header(&substituted_head).unwrap();
 			batch.save_block(&substituted_block).unwrap();
 			batch.save_spent_index(&substituted_hash, &[]).unwrap();
 			// Bypass the normal key/hash invariant to model a misindexed record.
@@ -7681,9 +7670,7 @@ mod tests {
 			// invariant to model raw database corruption under the proof-derived key.
 			let batch = store.batch_write().unwrap();
 			for header in [&target, &intermediate, &head] {
-				batch
-					.save_block_header(header, crate::store::header_creation_time(header).unwrap())
-					.unwrap();
+				batch.save_block_header(header).unwrap();
 			}
 			batch
 				.db
@@ -7771,18 +7758,8 @@ mod tests {
 			// Deliberately bypass both normal ingestion and the ChainStore write
 			// invariant to model raw database corruption under the proof-derived key.
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&fork_point,
-					crate::store::header_creation_time(&fork_point).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(
-					&fork_header,
-					crate::store::header_creation_time(&fork_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&fork_point).unwrap();
+			batch.save_block_header(&fork_header).unwrap();
 			batch
 				.db
 				.put_ser(
@@ -8303,15 +8280,8 @@ mod tests {
 			Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Plain, spent_commit)]);
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(
-					&horizon,
-					crate::store::header_creation_time(&horizon).unwrap(),
-				)
-				.unwrap();
-			batch
-				.save_block_header(&head, crate::store::header_creation_time(&head).unwrap())
-				.unwrap();
+			batch.save_block_header(&horizon).unwrap();
+			batch.save_block_header(&head).unwrap();
 			batch.save_block(&head_block).unwrap();
 			batch
 				.set_spent_commitment_record_index_complete(true)
@@ -8433,9 +8403,7 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			batch
-				.save_block_header(&prev, crate::store::header_creation_time(&prev).unwrap())
-				.unwrap();
+			batch.save_block_header(&prev).unwrap();
 			batch.save_spent_index(&head_hash, &[]).unwrap();
 			batch.commit().unwrap();
 		}
@@ -8827,7 +8795,8 @@ mod tests {
 			assert!(flags.output_mmr && flags.rangeproof_mmr && flags.kernel_mmr);
 			assert!(
 				flags.roots
-					&& flags.sizes && flags.output_rangeproof_leaf_sets
+					&& flags.sizes
+					&& flags.output_rangeproof_leaf_sets
 					&& flags.kernel_sums
 			);
 			assert!(!flags.rangeproofs && !flags.kernel_signatures);
@@ -9389,12 +9358,7 @@ mod tests {
 			let batch = store.batch_write().unwrap();
 			batch.save_body_head(&genesis_tip).unwrap();
 			batch.save_header_head(&genesis_tip).unwrap();
-			batch
-				.save_block_header(
-					&archive_header,
-					crate::store::header_creation_time(&archive_header).unwrap(),
-				)
-				.unwrap();
+			batch.save_block_header(&archive_header).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -9452,7 +9416,7 @@ mod tests {
 	}
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod coinbase_binding_tests {
 	use super::*;
 	use mwc_core::core::{FeeFields, Input, OutputFeatures, Transaction};
@@ -9564,12 +9528,7 @@ mod coinbase_binding_tests {
 						parent.height = height;
 						parent.pow.proof.nonces[0] = height;
 					}
-					batch
-						.save_block_header(
-							&parent,
-							crate::store::header_creation_time(&parent).unwrap(),
-						)
-						.unwrap();
+					batch.save_block_header(&parent).unwrap();
 					pmmr.push(&parent).unwrap();
 				}
 				headers.size = pmmr.size();
@@ -9760,12 +9719,7 @@ mod coinbase_binding_tests {
 		block.header.kernel_root = roots.kernel_root;
 		block.header.output_mmr_size = roots.output_mmr_size;
 		block.header.kernel_mmr_size = roots.kernel_mmr_size;
-		batch
-			.save_block_header(
-				&block.header,
-				crate::store::header_creation_time(&block.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&block.header).unwrap();
 		batch.save_block(&block).unwrap();
 		ext.rewind(&f.parent, &batch, None).unwrap();
 		assert!(ext.bitmap_cache.read().is_none());
@@ -9916,12 +9870,7 @@ mod coinbase_binding_tests {
 		before.header.kernel_root = roots.kernel_root;
 		before.header.output_mmr_size = roots.output_mmr_size;
 		before.header.kernel_mmr_size = roots.kernel_mmr_size;
-		batch
-			.save_block_header(
-				&before.header,
-				crate::store::header_creation_time(&before.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&before.header).unwrap();
 		batch.save_block(&before).unwrap();
 
 		// The first active template initializes its bitmap from this branch's
@@ -9991,12 +9940,7 @@ mod coinbase_binding_tests {
 		active.header.kernel_root = roots.kernel_root;
 		active.header.output_mmr_size = roots.output_mmr_size;
 		active.header.kernel_mmr_size = roots.kernel_mmr_size;
-		batch
-			.save_block_header(
-				&active.header,
-				crate::store::header_creation_time(&active.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&active.header).unwrap();
 		batch.save_block(&active).unwrap();
 		assert_eq!(ext.bitmap_hash().unwrap(), bitmap_hash(0..6, 6));
 		assert_eq!(pmmr::n_leaves(ext.output_pmmr.unpruned_size()).unwrap(), 6);
@@ -10043,12 +9987,7 @@ mod coinbase_binding_tests {
 		alternative.header.kernel_root = roots.kernel_root;
 		alternative.header.output_mmr_size = roots.output_mmr_size;
 		alternative.header.kernel_mmr_size = roots.kernel_mmr_size;
-		batch
-			.save_block_header(
-				&alternative.header,
-				crate::store::header_creation_time(&alternative.header).unwrap(),
-			)
-			.unwrap();
+		batch.save_block_header(&alternative.header).unwrap();
 		batch.save_block(&alternative).unwrap();
 		let other = ext
 			.coinbase_binding_for_template(

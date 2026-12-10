@@ -37,7 +37,7 @@ validated chain data.
 | Mode | Initial state and block download | Retained history |
 | --- | --- | --- |
 | Normal node, `archive_mode = false` (default) | Use PIBD when the local fork point is behind the selected archive height, then download subsequent blocks. Otherwise reuse local state. | Retain headers, kernels, required output/rangeproof state and a recent block-body window; older data is subject to pruning. |
-| Archive node, `archive_mode = true` | Skip PIBD **state import** and obtain missing block bodies, starting from genesis for a new database. Header synchronization still applies. | Retain historical full block bodies for archival use and serving other nodes. State-file compaction can still run. |
+| Archive node, `archive_mode = true` | Start directly with PeerSync. Download headers and block bodies from genesis on a new database, skipping checkpoint discovery and PIBD state import. | Retain historical full block bodies for archival use and serving other nodes. State-file compaction can still run. |
 
 Set `archive_mode` in `[server]` in `mwc-server.toml`. Choose archive mode before
 initial synchronization if full block history is required: changing the setting
@@ -59,7 +59,7 @@ assumptions differ.
    begin.
 2. Connect to peers on the configured network and obtain usable height/work
    advertisements and capabilities.
-3. Where bootstrap is needed, select an archive period and synchronize the
+3. On a normal node that needs bootstrap, select an archive period and synchronize the
    headers leading to it. Header-hash checkpoints allow parallel header downloads.
 4. If local state is insufficient and archive mode is disabled, download and
    validate a PIBD snapshot.
@@ -93,9 +93,8 @@ and still be waiting for suitable suppliers or enough matching responses.
 
 Archive-target and header-hash discovery use outbound peers with known tips.
 Snapshot discovery uses eligible `PIBD_HIST` peers in the selected archive
-period, preferring outbound peers when any are available. Ordinary block
-download also checks whether a peer's advertised height/work matches the
-selected header chain and whether it can serve the requested block.
+period, preferring outbound peers when any are available. Ordinary downloads
+can use inbound and outbound suppliers with the required capabilities.
 
 ### Selecting a common snapshot height
 
@@ -122,8 +121,11 @@ point and pruning horizon are different parameters. They are defined in
 [global network parameters](../../core/src/global.rs); the calculation is in
 [Chain::height_2_archive_height](../../chain/src/chain.rs).
 
-Bootstrap target selection requires a strict majority of the eligible outbound
-`HEADERS_HASH` peers to advertise the same archive height, with at least two
+Archive nodes can start with one suitable supplier. They skip the following
+bootstrap votes and use ordinary header and block requests throughout.
+
+On normal nodes, bootstrap target selection requires a strict majority of
+eligible outbound `HEADERS_HASH` peers to advertise the same archive height, with at least two
 matching peers. The target height is the highest advertised height within that
 selected group. Header-hash root selection and snapshot bitmap-root selection
 have their own quorum checks, also requiring at least two matching responses
@@ -138,8 +140,8 @@ the operator to approve a block hash.
 
 ### Header hashes and parallel bootstrap
 
-The node first requests a header-checkpoint root for the selected archive
-height. After selecting a root, it downloads checkpoint-hash segments and
+During PIBD bootstrap the node first requests a header-checkpoint root for
+the selected archive height. After selecting a root, it downloads checkpoint-hash segments and
 checks their Merkle proofs. It then requests batches of actual headers from
 peers that agreed with that root.
 
@@ -157,19 +159,21 @@ snapshot is valid.
 
 Once the state gate is satisfied, ordinary header synchronization uses locators
 containing hashes from progressively earlier heights to find common ancestry.
-It requests headers for greater advertised work and also investigates
-equal-work advertisements with a different height. Responses must substantiate
-the peer's height/work claim.
+It requests headers from peers advertising more work than the local body tip.
+A validated batch with greater work updates the supplier's tip. At equal work,
+the recorded height still limits which bodies the node requests from that peer.
+The height difference alone carries no penalty.
 
-A direct-extension header announcement can advance the header chain after
-validation. An announcement on another branch first requires its ancestry to
-be downloaded. Body downloads continue while ordinary headers are being
-obtained; a visible header-sync stage does not suspend body work.
+For a header with more accumulated work than the applied body tip, the node
+requests the missing block from each capable peer that announces it. A known
+header alone does not satisfy the request. Announcements and PeerSync share
+one outstanding request per peer and block. If the parent header is missing,
+the node checks standalone proof of work and PeerSync fetches the ancestry.
 
 Implementation:
 [header-hash discovery](../../servers/src/mwc/sync/header_pibd_hashes_sync.rs),
 [checkpoint headers](../../servers/src/mwc/sync/header_pibd_sync.rs),
-[ordinary headers](../../servers/src/mwc/sync/header_sync.rs), and
+[ordinary headers](../../servers/src/mwc/sync/peer_sync.rs), and
 [header validation](../../chain/src/pipe.rs).
 
 ## PIBD state synchronization
@@ -241,9 +245,8 @@ has only the coverage provided by those locally retained bodies.
 
 Where coinbase binding is active for the first block after the snapshot, the
 node retains the snapshot session's root endorsements while ordinary block
-validation checks that successor against the imported state. Acceptance of a
-subsequent block ends this recovery tracking. The failure behavior is described
-below.
+validation checks that successor against the imported state. The next sync
+poll clears the retained session tracking once the body head advances.
 
 The source of these rules is
 [StateSync](../../servers/src/mwc/sync/state_sync.rs),
@@ -264,21 +267,28 @@ definitions are in [P2P messages](../../p2p/src/msg.rs).
 
 ## Block download and following the tip
 
-With state ready, [BodySync](../../servers/src/mwc/sync/body_sync.rs) downloads
-missing bodies on the selected header chain. It starts after the imported
-snapshot or after the usable local fork point. A new archive node downloads
-the bodies from genesis onward.
+With state ready, [PeerSync](../../servers/src/mwc/sync/peer_sync.rs) starts
+each peer's download from the applied body tip and continues from that peer's
+last validated header. A new archive node starts at genesis. A header-only
+fork left by a disconnected peer does not force the node to wait for peers
+while a usable peer remains at the body tip.
 
-Requests can run in parallel across peers, but the node validates and applies
-bodies in ancestry order. Supplier selection considers the requested height,
-the peer's verified height/work advertisement, retained history, protocol
-capabilities, latency and outstanding-request capacity. Old bodies require a
-`BLOCK_HIST` supplier when normal peers have already pruned them.
+Requests can run in parallel across peers. The node applies bodies in
+ancestry order. The median height of outbound peers with known tips sets
+the progress target and determines when all suppliers need `BLOCK_HIST`.
+Without outbound tips, PeerSync uses the applied body height.
 
-Full blocks and reconstructed compact blocks enter the same body-processing
-path. A malformed or invalid body does not become accepted state merely
-because its header was downloaded earlier. Requests from an obsolete branch
-are retired when the selected chain changes.
+PeerSync accepts a body only for a matching request to that supplier.
+The [network adapter](../../servers/src/common/adapters.rs) handles single
+header and compact block announcements separately. It can request a full
+block directly from the announcing peer. If a compact block reconstructed
+with local transactions fails validation, the node requests the full body
+before attributing invalid data to the sender. Missing ancestors are
+downloaded by normal synchronization.
+
+During initial synchronization the node suppresses compact block broadcasts.
+While following the tip, it announces the final body head of each commit
+that advances the chain, even if it already knows later headers.
 
 Once caught up, the node continues requesting new headers and bodies. Normal
 operation can include a small moving gap behind peers. Periodic compaction
@@ -317,8 +327,9 @@ without discarding accepted block bodies. During normal operation this fallback
 requires at least two outbound peers with known tips, all advertising less work
 than the selected header tip. The fallback preserves the accepted body chain
 and can retain a supported header prefix. Startup also performs a local header
-fallback after chain validation. Initial header progress is preserved while
-the body chain is still at genesis.
+fallback after chain validation. At genesis, normal nodes retain header
+progress for PIBD. Archive nodes reset the selected header tip to the body
+tip on startup, including at genesis. Stored headers remain available.
 
 ### Timeouts, disagreement and invalid data
 
@@ -337,17 +348,9 @@ and discard the snapshot session before retrying. This includes failures during
 leaf-set finalization or complete-state validation; the code does not prove
 that every such failure was caused by a malicious endorser.
 
-For a retained post-import session, qualifying bad-data failures from three
-**distinct suppliers** for the exact first successor block trigger the same
-session recovery. The block must match the selected header and extend the
-imported head. Timeouts, known-block results and errors requiring local chain
-recovery do not count. Suppliers need not be the snapshot-root endorsers.
-
-This is a recovery heuristic with an explicit false-ban risk: malicious body
-suppliers can cause honest root endorsers to be penalized. Successful chain
-advancement clears the retained session and its failure count. See
-[report_block_result](../../servers/src/mwc/sync/sync_manager.rs) and
-[peer scoring](../../servers/src/mwc/sync/sync_peers.rs).
+After import, an invalid block can implicate the supplier that sent it.
+Repeated block failures alone do not trigger a snapshot reset or a ban of
+the peers that endorsed the snapshot root.
 
 ### Restarting after an interruption
 

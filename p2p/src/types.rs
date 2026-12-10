@@ -34,6 +34,7 @@ use crate::tor::arti;
 use mwc_chain::txhashset::BitmapChunk;
 use mwc_chain::txhashset::Segmenter;
 use mwc_chain::types::HEADERS_PER_BATCH;
+use mwc_chain::SyncStatus;
 use mwc_core::core;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::{OutputIdentifier, Segment, SegmentIdentifier, TxKernel};
@@ -77,11 +78,6 @@ const PEER_MAX_OUTBOUND_COUNT: u32 = 10;
 /// The min preferred outbound peer count
 const PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN: u32 = 8;
 const PEER_MIN_PREFERRED_OUTBOUND_COUNT_FLOO: u32 = 3;
-
-/// During sync process we want to boost peers discovery.
-const PEER_BOOST_OUTBOUND_COUNT_MAIN: u32 = 20;
-/// Booost for floonet is much smaller, there are not many servers
-const PEER_BOOST_OUTBOUND_COUNT_FLOO: u32 = 8;
 
 /// The peer listener buffer count. Allows temporarily accepting more connections
 /// than allowed by PEER_MAX_INBOUND_COUNT to encourage network bootstrapping.
@@ -812,34 +808,23 @@ impl P2PConfig {
 		}
 	}
 
-	/// return maximum outbound peer connections count
-	pub fn peer_max_outbound_count(&self, peers_sync_mode: bool) -> u32 {
-		if peers_sync_mode {
-			PEER_BOOST_OUTBOUND_COUNT_MAIN + PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN
-		} else {
-			match self.peer_max_outbound_count {
-				Some(n) => n,
-				None => PEER_MAX_OUTBOUND_COUNT,
-			}
-		}
+	/// Maximum outbound peer connections for the current sync state.
+	pub fn peer_max_outbound_count(&self, status: SyncStatus) -> u32 {
+		status
+			.max_outbound_peer_count()
+			.or(self.peer_max_outbound_count)
+			.unwrap_or(PEER_MAX_OUTBOUND_COUNT)
 	}
 
-	/// return minimum preferred outbound peer count
-	pub fn peer_min_preferred_outbound_count(&self, context_id: u32, peers_sync_mode: bool) -> u32 {
-		if peers_sync_mode {
-			match get_chain_type(context_id) {
-				ChainTypes::Mainnet => PEER_BOOST_OUTBOUND_COUNT_MAIN,
-				_ => PEER_BOOST_OUTBOUND_COUNT_FLOO,
-			}
-		} else {
-			match self.peer_min_preferred_outbound_count {
-				Some(n) => n,
-				None => match get_chain_type(context_id) {
-					ChainTypes::Mainnet => PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN,
-					_ => PEER_MIN_PREFERRED_OUTBOUND_COUNT_FLOO,
-				},
-			}
-		}
+	/// Preferred outbound peer count for the current sync state.
+	pub fn peer_min_preferred_outbound_count(&self, context_id: u32, status: SyncStatus) -> u32 {
+		status
+			.preferred_outbound_peer_count(context_id)
+			.or(self.peer_min_preferred_outbound_count)
+			.unwrap_or_else(|| match get_chain_type(context_id) {
+				ChainTypes::Mainnet => PEER_MIN_PREFERRED_OUTBOUND_COUNT_MAIN,
+				_ => PEER_MIN_PREFERRED_OUTBOUND_COUNT_FLOO,
+			})
 	}
 }
 
@@ -1233,20 +1218,20 @@ pub trait ChainAdapter: Sync + Send {
 		&self,
 		secp: &mut Secp256k1,
 		b: core::Block,
-		peer_info: &PeerInfo,
+		peer: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error>;
 
 	fn compact_block_received(
 		&self,
 		secp: &mut Secp256k1,
 		cb: core::CompactBlock,
-		peer_info: &PeerInfo,
+		peer: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error>;
 
 	fn header_received(
 		&self,
 		bh: core::BlockHeader,
-		peer_info: &PeerInfo,
+		peer: &Arc<crate::Peer>,
 	) -> Result<bool, mwc_chain::Error>;
 
 	/// A set of block header has been received, typically in response to a
@@ -1256,7 +1241,7 @@ pub trait ChainAdapter: Sync + Send {
 		&self,
 		bh: &[core::BlockHeader],
 		remaining: u64,
-		peer_info: &PeerInfo,
+		peer: &Arc<crate::Peer>,
 	) -> Result<(), mwc_chain::Error>;
 
 	/// Get header locator
@@ -1330,7 +1315,7 @@ pub trait ChainAdapter: Sync + Send {
 
 	fn receive_headers_hash_response(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		archive_height: u64,
 		headers_hash_root: Hash,
 	) -> Result<(), mwc_chain::Error>;
@@ -1343,35 +1328,35 @@ pub trait ChainAdapter: Sync + Send {
 
 	fn receive_header_hashes_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		header_hashes_root: Hash,
 		segment: Segment<Hash>,
 	) -> Result<(), mwc_chain::Error>;
 
 	fn receive_bitmap_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		archive_header_hash: Hash,
 		segment: Segment<BitmapChunk>,
 	) -> Result<(), mwc_chain::Error>;
 
 	fn receive_output_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		archive_header_hash: Hash,
 		segment: Segment<OutputIdentifier>,
 	) -> Result<(), mwc_chain::Error>;
 
 	fn receive_rangeproof_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		archive_header_hash: Hash,
 		segment: Segment<RangeProof>,
 	) -> Result<(), mwc_chain::Error>;
 
 	fn receive_kernel_segment(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		archive_header_hash: Hash,
 		segment: Segment<TxKernel>,
 	) -> Result<(), mwc_chain::Error>;
@@ -1685,6 +1670,42 @@ mod tests {
 		);
 
 		let _ = PeerAdvertised::new(source, addr, usize::MAX, i64::MIN).calc_rank();
+	}
+
+	#[test]
+	fn outbound_targets_follow_sync_status() {
+		let config = P2PConfig::default();
+		let body = SyncStatus::BodySync {
+			archive_height: 0,
+			current_height: 100,
+			highest_height: 110,
+		};
+		let pibd = SyncStatus::HeaderHashSync {
+			completed_blocks: 0,
+			total_blocks: 10,
+		};
+		let target = |status| config.peer_min_preferred_outbound_count(1, status);
+		global::set_local_chain_type(ChainTypes::Mainnet);
+		// Outside a download, discovery uses the configured outbound count.
+		for status in [
+			SyncStatus::Initial,
+			SyncStatus::NoSync,
+			SyncStatus::Shutdown,
+		] {
+			assert_eq!(status.preferred_outbound_peer_count(1), None);
+			assert_eq!(target(status), 8);
+		}
+		// Waiting uses the full boost. Only active body sync reduces the target.
+		assert_eq!(target(SyncStatus::AwaitingPeers), 20);
+		assert_eq!(target(body), 12);
+		assert_eq!(target(pibd), 20);
+		assert_eq!(config.peer_max_outbound_count(body), 28);
+		assert_eq!(config.peer_max_outbound_count(SyncStatus::NoSync), 10);
+		global::set_local_chain_type(ChainTypes::Floonet);
+		assert_eq!(target(SyncStatus::AwaitingPeers), 8);
+		assert_eq!(target(body), 8);
+		assert_eq!(target(pibd), 8);
+		assert_eq!(target(SyncStatus::NoSync), 3);
 	}
 
 	#[test]

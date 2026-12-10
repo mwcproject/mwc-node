@@ -45,7 +45,7 @@ pub trait PoWContext {
 }
 
 /// The difficulty is defined as the maximum target divided by the block hash.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
 pub struct Difficulty {
 	num: u64,
 }

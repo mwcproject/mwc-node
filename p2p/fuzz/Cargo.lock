@@ -3479,7 +3479,6 @@ dependencies = [
  "ed25519-dalek",
  "enum_primitive",
  "env_logger",
- "filetime",
  "fs2",
  "futures",
  "hex",

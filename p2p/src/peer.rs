@@ -16,7 +16,6 @@
 use crate::serv::Server;
 use mwc_crates::parking_lot::{Condvar, Mutex, RecursiveRwLock};
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,9 +27,11 @@ use crate::msg::{
 };
 use crate::protocol::Protocol;
 use crate::tor::tcp_data_stream::TcpDataStream;
+use crate::tracker::{RequestType, State, Tracker};
+use crate::tracker_message::TrackerMessage;
 use crate::types::{Capabilities, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan};
 use mwc_chain;
-use mwc_chain::SyncState;
+use mwc_chain::NodeSyncStatus;
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::SegmentIdentifier;
 use mwc_core::pow::Difficulty;
@@ -38,34 +39,16 @@ use mwc_core::ser::Writeable;
 use mwc_core::{core, global};
 use mwc_crates::chrono::prelude::Utc;
 use mwc_crates::log::{debug, info, trace};
-use mwc_crates::lru::LruCache;
-use mwc_util::LatencyTracker;
 
-const MAX_PEER_MSG_PER_MIN: u64 = 1000;
-const RECEIVED_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(2500).unwrap();
 #[cfg(not(test))]
 const PEER_STARTING_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const PEER_STARTING_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Remind: don't mix up this 'State' with that 'State' in p2p/src/store.rs,
-///   which has different 3 states: {Healthy, Banned, Defunct}.
-///   For example: 'Disconnected' state here could still be 'Healthy' and could reconnect in next loop.
-enum State {
-	Connected,
-	Banned,
-	Defunct,
-}
-
 pub struct Peer {
-	pub info: PeerInfo,
-	state: Arc<RecursiveRwLock<State>>,
+	info: PeerInfo,
 	adapter: Arc<dyn NetAdapter>,
-	// Hashes received from this peer, shared with the protocol to suppress rebroadcasts.
-	received: Arc<RecursiveRwLock<LruCache<Hash, ()>>>,
-	tracker: Arc<conn::Tracker>,
-	latency: Mutex<LatencyTracker>,
+	tracker: Arc<RecursiveRwLock<Tracker>>,
 	connection: Mutex<Option<PeerConnection>>,
 	connection_changed: Condvar,
 	context_id: u32,
@@ -83,52 +66,52 @@ struct ActivePeerConnection {
 
 impl fmt::Debug for Peer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "Peer({:?})", &self.info)
+		write!(f, "Peer({:?})", self.get_info())
 	}
 }
 
 impl Peer {
 	// Only accept and connect can be externally used to build a peer
 	fn new(info: PeerInfo, adapter: Arc<dyn NetAdapter>, context_id: u32) -> Peer {
-		let state = Arc::new(RecursiveRwLock::new(State::Connected));
-		let tracker = Arc::new(conn::Tracker::new());
+		let tracker = Arc::new(RecursiveRwLock::new(Tracker::new()));
 		Peer {
 			info,
-			state,
 			adapter,
-			received: Arc::new(RecursiveRwLock::new(LruCache::new(RECEIVED_CACHE_SIZE))),
 			tracker,
-			latency: Mutex::new(LatencyTracker::new()),
 			connection: Mutex::new(None),
 			connection_changed: Condvar::new(),
 			context_id,
 		}
 	}
 
-	/// Record a complete response duration or a synthetic timeout penalty.
-	pub fn record_response_latency(&self, elapsed: Duration) {
-		if let Ok(latency_ms) = i64::try_from(elapsed.as_millis()) {
-			self.latency.lock().add_latency(latency_ms);
-		}
+	/// Borrow the metadata for this peer.
+	pub fn get_info(&self) -> &PeerInfo {
+		&self.info
 	}
 
-	/// Make unanswered requests count as twice the maximum request timeout.
-	pub fn record_response_timeout(&self) {
-		self.record_response_latency(Duration::from_secs(
-			u64::from(mwc_chain::pibd_params::PIBD_REQUESTS_TIMEOUT_SECS) * 2,
+	/// Record sync feedback on the connection that supplied the data.
+	pub fn report_event(&self, event: crate::EventType) {
+		self.tracker
+			.write()
+			.add_event(event.into(), &self.info.addr);
+	}
+
+	/// Record a timeout against the same request class used to set its deadline.
+	pub fn record_response_timeout(&self, request: RequestType) {
+		let maximum = Duration::from_secs(u64::from(
+			mwc_chain::pibd_params::SYNC_REQUESTS_TIMEOUT_SECS,
 		));
-	}
-
-	pub fn response_latency(&self) -> Option<Duration> {
-		self.latency.lock().get_average_latency()
+		self.tracker
+			.write()
+			.add_latency_duration(request, maximum * 2);
 	}
 
 	/// Fix this budget when sending the request; partial responses do not renew it.
-	pub fn request_timeout(&self) -> Duration {
+	pub fn get_request_timeout(&self, request: RequestType) -> Duration {
 		let maximum = Duration::from_secs(u64::from(
-			mwc_chain::pibd_params::PIBD_REQUESTS_TIMEOUT_SECS,
+			mwc_chain::pibd_params::SYNC_REQUESTS_TIMEOUT_SECS,
 		));
-		self.latency.lock().get_time_out(maximum)
+		self.tracker.read().get_time_out(request, maximum)
 	}
 
 	/// In-memory connection for cross-crate protocol/sync regression tests.
@@ -259,9 +242,9 @@ impl Peer {
 	}
 
 	pub fn start_listening(
-		&self,
+		self: &Arc<Self>,
 		conn: TcpDataStream,
-		sync_state: Arc<SyncState>,
+		sync_state: Arc<NodeSyncStatus>,
 		server: Server,
 	) -> std::io::Result<()> {
 		{
@@ -271,7 +254,7 @@ impl Peer {
 					std::io::ErrorKind::AlreadyExists,
 					format!(
 						"peer {} listener already starting or started",
-						self.info.addr
+						self.get_info().addr
 					),
 				));
 			}
@@ -280,21 +263,17 @@ impl Peer {
 			});
 		}
 
-		let block_extra = self.info.is_block_extra();
-		let handler = Protocol::new(
-			self.adapter.clone(),
-			self.info.clone(),
-			server,
-			self.received.clone(),
-		);
+		let info = self.get_info();
+		let block_extra = info.is_block_extra();
+		let handler = Protocol::new(Arc::downgrade(self), self.adapter.clone(), server);
 		let (send_handle, stop_handle) = match conn::listen(
 			conn,
-			self.info.version,
+			info.version,
 			self.context_id,
 			block_extra,
-			self.tracker.clone(),
 			sync_state,
-			self.info.addr.to_string(),
+			info.addr.to_string(),
+			&self.tracker,
 			handler,
 		) {
 			Ok(handles) => handles,
@@ -331,7 +310,7 @@ impl Peer {
 
 	/// Whether this peer is currently connected.
 	pub fn is_connected(&self) -> bool {
-		if State::Connected != *self.state.read() {
+		if !matches!(self.tracker.read().get_state(), State::Connected) {
 			return false;
 		}
 		self.connection
@@ -360,17 +339,18 @@ impl Peer {
 
 	/// Whether this peer has been banned.
 	pub fn is_banned(&self) -> bool {
-		State::Banned == *self.state.read()
+		matches!(self.tracker.read().get_state(), State::Banned)
 	}
 
 	/// Whether this peer has failed in a way that should mark it defunct.
 	pub fn is_defunct(&self) -> bool {
-		State::Defunct == *self.state.read()
+		matches!(self.tracker.read().get_state(), State::Defunct)
 	}
 
 	/// Return advertised work, height and ping timeout from one live-info snapshot.
 	pub fn check_liveness(&self) -> (Difficulty, u64, bool) {
-		let peer_live_info = self.info.live_info.read();
+		let info = self.get_info();
+		let peer_live_info = info.live_info.read();
 		let now = Utc::now().timestamp();
 		// Ten ping intervals without a response make a peer unresponsive.
 		let dead_ping = (now - peer_live_info.last_seen.timestamp())
@@ -382,24 +362,18 @@ impl Peer {
 		)
 	}
 
-	/// Whether the peer is considered abusive, mostly for spammy nodes
-	pub fn is_abusive(&self) -> bool {
-		let mut rec = self.tracker().received_bytes.write();
-		rec.count_per_min() > MAX_PEER_MSG_PER_MIN
-	}
-
 	/// Tracker tracks sent/received bytes and message counts per minute.
-	pub fn tracker(&self) -> &conn::Tracker {
+	pub fn tracker(&self) -> &Arc<RecursiveRwLock<Tracker>> {
 		&self.tracker
 	}
 
 	/// Set this peer status to banned
 	pub fn set_banned(&self) {
-		*self.state.write() = State::Banned;
+		self.tracker.write().set_state(State::Banned);
 	}
 
 	fn set_defunct(&self) {
-		*self.state.write() = State::Defunct;
+		self.tracker.write().set_state(State::Defunct);
 	}
 
 	/// Send a msg with given msg_type to our peer via the connection.
@@ -412,23 +386,24 @@ impl Peer {
 			_ => {
 				return Err(crate::types::Error::ConnectionClose(format!(
 					"peer: {}",
-					self.info.addr
+					self.get_info().addr
 				)));
 			}
 		};
 		let msg = Msg::new(
 			msg_type,
 			msg,
-			self.info.version,
+			self.get_info().version,
 			self.context_id,
-			self.info.is_block_extra(),
+			self.get_info().is_block_extra(),
 		)?;
 		match connection.send_handle.send(msg) {
 			Ok(()) => Ok(()),
 			Err(e) => {
 				debug!(
 					"Error queueing message to peer {:?}, marking defunct and stopping: {:?}",
-					self.info.addr, e
+					self.get_info().addr,
+					e
 				);
 				self.set_defunct();
 				connection.stop_handle.stop();
@@ -444,6 +419,9 @@ impl Peer {
 			total_difficulty,
 			height,
 		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::PingPong);
 		self.send(ping_msg, msg::Type::Ping)
 	}
 
@@ -455,15 +433,20 @@ impl Peer {
 
 	pub fn send_compact_block(&self, b: &core::CompactBlock) -> Result<bool, Error> {
 		let block_hash = b.hash(self.context_id)?;
-		let has_received = self.received.read().contains(&block_hash);
+		let has_received = self.tracker.read().is_received_by_hash(&block_hash);
 		if !has_received {
-			trace!("Send compact block {} to {}", block_hash, self.info.addr);
+			trace!(
+				"Send compact block {} to {}",
+				block_hash,
+				self.get_info().addr
+			);
 			self.send(b, msg::Type::CompactBlock)?;
 			Ok(true)
 		} else {
 			debug!(
 				"Suppress compact block send {} to {} (already seen)",
-				block_hash, self.info.addr,
+				block_hash,
+				self.get_info().addr,
 			);
 			Ok(false)
 		}
@@ -471,30 +454,32 @@ impl Peer {
 
 	pub fn send_header(&self, bh: &core::BlockHeader) -> Result<bool, Error> {
 		let header_hash = bh.hash(self.context_id)?;
-		let has_received = self.received.read().contains(&header_hash);
+		let has_received = self.tracker.read().is_received_by_hash(&header_hash);
 		if !has_received {
-			debug!("Send header {} to {}", header_hash, self.info.addr);
+			debug!("Send header {} to {}", header_hash, self.get_info().addr);
 			self.send(bh, msg::Type::Header)?;
 			Ok(true)
 		} else {
 			debug!(
 				"Suppress header send {} to {} (already seen)",
-				header_hash, self.info.addr,
+				header_hash,
+				self.get_info().addr,
 			);
 			Ok(false)
 		}
 	}
 
 	pub fn send_tx_kernel_hash(&self, h: Hash) -> Result<bool, Error> {
-		let has_received = self.received.read().contains(&h);
+		let has_received = self.tracker.read().is_received_by_hash(&h);
 		if !has_received {
-			debug!("Send tx kernel hash {} to {}", h, self.info.addr);
+			debug!("Send tx kernel hash {} to {}", h, self.get_info().addr);
 			self.send(h, msg::Type::TransactionKernel)?;
 			Ok(true)
 		} else {
 			debug!(
 				"Not sending tx kernel hash {} to {} (already seen)",
-				h, self.info.addr
+				h,
+				self.get_info().addr
 			);
 			Ok(false)
 		}
@@ -511,7 +496,7 @@ impl Peer {
 			.ok_or_else(|| Error::Internal("send transaction with no kernels".into()))?;
 
 		if self
-			.info
+			.get_info()
 			.capabilities
 			.contains(Capabilities::TX_KERNEL_HASH)
 		{
@@ -519,14 +504,14 @@ impl Peer {
 		}
 
 		let has_received = self
-			.received
+			.tracker
 			.read()
-			.contains(&kernel.hash(self.context_id)?);
+			.is_received_by_hash(&kernel.hash(self.context_id)?);
 		if !has_received {
 			debug!(
 				"Send full tx {} to {}",
 				tx.hash(self.context_id)?,
-				self.info.addr
+				self.get_info().addr
 			);
 			self.send(tx, msg::Type::Transaction)?;
 			Ok(true)
@@ -534,7 +519,7 @@ impl Peer {
 			debug!(
 				"Not sending tx {} to {} (already seen)",
 				tx.hash(self.context_id)?,
-				self.info.addr
+				self.get_info().addr
 			);
 			Ok(false)
 		}
@@ -547,45 +532,57 @@ impl Peer {
 		debug!(
 			"Send (stem) tx {} to {}",
 			tx.hash(self.context_id)?,
-			self.info.addr
+			self.get_info().addr
 		);
 		self.send(tx, msg::Type::StemTransaction)
 	}
 
 	/// Sends a request for block headers from the provided block locator
 	pub fn send_header_request(&self, locator: Vec<Hash>) -> Result<(), Error> {
+		for h in &locator {
+			self.tracker
+				.write()
+				.report_p2p_request(TrackerMessage::Headers(h.clone()));
+		}
 		self.send(&Locator { hashes: locator }, msg::Type::GetHeaders)
-	}
-
-	/// Feed decoded response fragments to the request owner in sync tests.
-	#[cfg(any(test, feature = "test-support"))]
-	pub fn receive_headers_for_test(
-		&self,
-		headers: &[core::BlockHeader],
-		remaining: u64,
-	) -> Result<(), mwc_chain::Error> {
-		self.adapter
-			.headers_received(headers, remaining, &self.info)
 	}
 
 	pub fn send_tx_request(&self, h: Hash) -> Result<(), Error> {
 		debug!(
 			"Requesting tx (kernel hash) {} from peer {}.",
-			h, self.info.addr
+			h,
+			self.get_info().addr
 		);
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::Transaction(h.clone()));
 		self.send(&h, msg::Type::GetTransaction)
 	}
 
-	/// Sends a request for a specific block by hash.
-	/// BodySync owns outstanding requests and response ordering.
+	/// Ensure a request for this block is pending on this connection.
 	pub fn send_block_request(&self, h: Hash) -> Result<(), Error> {
-		debug!("Requesting block {} from peer {}.", h, self.info.addr);
-		self.send(&h, msg::Type::GetBlock)
+		let timeout = self.get_request_timeout(RequestType::Run);
+		if !self.tracker.write().start_block_request(h, timeout) {
+			return Ok(());
+		}
+		debug!("Requesting block {} from peer {}.", h, self.get_info().addr);
+		if let Err(e) = self.send(&h, msg::Type::GetBlock) {
+			self.report_event(crate::EventType::Error(format!(
+				"Failed to request block {}: {}",
+				h, e
+			)));
+			return Err(e);
+		}
+		Ok(())
 	}
 
 	/// Sends a request for a specific compact block by hash
 	pub fn send_compact_block_request(&self, h: Hash) -> Result<(), Error> {
-		debug!("Requesting compact block {} from {}", h, self.info.addr);
+		debug!(
+			"Requesting compact block {} from {}",
+			h,
+			self.get_info().addr
+		);
 		self.send(&h, msg::Type::GetCompactBlock)
 	}
 
@@ -599,7 +596,10 @@ impl Peer {
 		} else {
 			capab
 		};
-		trace!("Asking {} for more peers {:?}", self.info.addr, capab);
+		trace!("Asking {} for more peers {:?}", self.get_info().addr, capab);
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::PeerAddrs);
 		self.send(
 			&GetPeerAddrs {
 				capabilities: capab,
@@ -611,19 +611,26 @@ impl Peer {
 	pub fn send_start_pibd_sync_request(&self, height: u64, hash: Hash) -> Result<(), Error> {
 		info!(
 			"Asking peer {} for pibd sync at {} {}.",
-			self.info.addr, height, hash
+			self.get_info().addr,
+			height,
+			hash
 		);
-		self.send(
-			&ArchiveHeaderData { hash, height },
-			msg::Type::StartPibdSyncRequest,
-		)
+		let hdr_data = ArchiveHeaderData { hash, height };
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::PibdSyncRequest(hdr_data.clone()));
+		self.send(&hdr_data, msg::Type::StartPibdSyncRequest)
 	}
 
 	pub fn send_start_headers_hash_sync_request(&self, archive_height: u64) -> Result<(), Error> {
 		info!(
 			"Asking peer {} for headers hash sync for archive_height {}.",
-			self.info.addr, archive_height
+			self.get_info().addr,
+			archive_height
 		);
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::StartHeadersHash);
 		self.send(
 			&HashHeadersData { archive_height },
 			msg::Type::StartHeadersHashRequest,
@@ -637,16 +644,19 @@ impl Peer {
 	) -> Result<(), Error> {
 		debug!(
 			"Requesting peer {} for headers hashs, root hash {}, id {}",
-			self.info.addr, headers_hash_root, identifier
+			self.get_info().addr,
+			headers_hash_root,
+			identifier
 		);
 
-		self.send(
-			&SegmentRequest {
-				block_hash: headers_hash_root,
-				identifier,
-			},
-			msg::Type::GetHeadersHashesSegment,
-		)
+		let request = SegmentRequest {
+			block_hash: headers_hash_root,
+			identifier,
+		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::HeadersHashesSegment(request.clone()));
+		self.send(&request, msg::Type::GetHeadersHashesSegment)
 	}
 
 	pub fn send_bitmap_segment_request(
@@ -656,15 +666,19 @@ impl Peer {
 	) -> Result<(), Error> {
 		debug!(
 			"Requesting peer {} for outputs bitmap, hash {}, id {}",
-			self.info.addr, h, identifier
+			self.get_info().addr,
+			h,
+			identifier
 		);
-		self.send(
-			&SegmentRequest {
-				block_hash: h,
-				identifier,
-			},
-			msg::Type::GetOutputBitmapSegment,
-		)
+
+		let request = SegmentRequest {
+			block_hash: h,
+			identifier,
+		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::OutputBitmapSegment(request.clone()));
+		self.send(&request, Type::GetOutputBitmapSegment)
 	}
 
 	pub fn send_output_segment_request(
@@ -674,15 +688,19 @@ impl Peer {
 	) -> Result<(), Error> {
 		debug!(
 			"Requesting peer {} for outputs, hash {}, id {}",
-			self.info.addr, h, identifier
+			self.get_info().addr,
+			h,
+			identifier
 		);
-		self.send(
-			&SegmentRequest {
-				block_hash: h,
-				identifier,
-			},
-			msg::Type::GetOutputSegment,
-		)
+
+		let request = SegmentRequest {
+			block_hash: h,
+			identifier,
+		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::OutputSegment(request.clone()));
+		self.send(&request, Type::GetOutputSegment)
 	}
 
 	pub fn send_rangeproof_segment_request(
@@ -692,15 +710,19 @@ impl Peer {
 	) -> Result<(), Error> {
 		debug!(
 			"Requesting peer {} for rangeproofs, hash {}, id {}",
-			self.info.addr, h, identifier
+			self.get_info().addr,
+			h,
+			identifier
 		);
-		self.send(
-			&SegmentRequest {
-				block_hash: h,
-				identifier,
-			},
-			msg::Type::GetRangeProofSegment,
-		)
+
+		let request = SegmentRequest {
+			block_hash: h,
+			identifier,
+		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::RangeProofSegment(request.clone()));
+		self.send(&request, Type::GetRangeProofSegment)
 	}
 
 	pub fn send_kernel_segment_request(
@@ -710,20 +732,23 @@ impl Peer {
 	) -> Result<(), Error> {
 		debug!(
 			"Requesting peer {} for kernels, hash {}, id {}",
-			self.info.addr, h, identifier
+			self.get_info().addr,
+			h,
+			identifier
 		);
-		self.send(
-			&SegmentRequest {
-				block_hash: h,
-				identifier,
-			},
-			msg::Type::GetKernelSegment,
-		)
+		let request = SegmentRequest {
+			block_hash: h,
+			identifier,
+		};
+		self.tracker
+			.write()
+			.report_p2p_request(TrackerMessage::KernelSegment(request.clone()));
+		self.send(&request, Type::GetKernelSegment)
 	}
 
 	/// Stops the peer
 	pub fn stop(&self) {
-		debug!("Stopping peer {:?}", self.info.addr);
+		debug!("Stopping peer {:?}", self.get_info().addr);
 		match self.connection.lock().as_mut() {
 			Some(PeerConnection::Active(connection)) => connection.stop_handle.stop(),
 			Some(PeerConnection::Starting { stop_requested }) => {
@@ -735,7 +760,7 @@ impl Peer {
 
 	/// Waits until the peer's thread exit
 	pub fn wait(&self) -> Result<(), Error> {
-		debug!("Waiting for peer {:?} to stop", self.info.addr);
+		debug!("Waiting for peer {:?} to stop", self.get_info().addr);
 		let stop_handle = {
 			let mut connection = self.connection.lock();
 			let starting_wait_deadline = Instant::now() + PEER_STARTING_WAIT_TIMEOUT;
@@ -778,6 +803,7 @@ mod tests {
 	use super::*;
 	use crate::serv::{set_dummy_adapter_liveness_deferred_for_test, DummyAdapter};
 	use crate::types::{Direction, PeerLiveInfo};
+	use mwc_chain::SyncStatus;
 	use mwc_core::core::TxKernel;
 	use mwc_core::ser::ProtocolVersion;
 	use mwc_crates::secp::Secp256k1;
@@ -787,8 +813,14 @@ mod tests {
 	use std::thread;
 	use std::time::Duration;
 
-	fn test_peer() -> Peer {
-		test_peer_with_user_agent("test".to_string())
+	fn test_peers(store: crate::store::PeerStore, config: &P2PConfig) -> crate::Peers {
+		let status = Arc::new(NodeSyncStatus::new(false));
+		status.update_status(SyncStatus::NoSync).unwrap();
+		crate::Peers::new(store, Arc::new(DummyAdapter {}), config, status)
+	}
+
+	fn test_peer(direction: Direction) -> Peer {
+		test_peer_with_user_agent(direction, "test".to_string())
 	}
 
 	#[test]
@@ -807,8 +839,7 @@ mod tests {
 			Direction::Inbound,
 			Direction::InboundTor,
 		] {
-			let mut peer = test_peer();
-			peer.info.direction = direction;
+			let peer = test_peer(direction);
 			// Include both a fresh handshake and an established tip. Later replies
 			// must meet the current stored work, even when a height is already known.
 			for (old_height, old_work, height, work, refreshes_outbound) in [
@@ -827,23 +858,24 @@ mod tests {
 						(global::PEER_PING_INTERVAL_SECONDS * 11) as i64,
 					);
 				{
-					let mut info = peer.info.live_info.write();
+					let peer_info = peer.get_info();
+					let mut info = peer_info.live_info.write();
 					info.height = old_height;
 					info.total_difficulty = difficulty(old_work);
 					info.last_seen = last_seen;
 				}
-				peer.info.update(height, difficulty(work));
-				if peer.info.is_outbound() && !refreshes_outbound {
+				peer.get_info().update(height, difficulty(work));
+				if peer.get_info().is_outbound() && !refreshes_outbound {
 					assert_eq!(
-						peer.info.get_height_and_difficulty(),
+						peer.get_info().get_height_and_difficulty(),
 						(old_height, difficulty(old_work)),
 						"Rejected outbound updates must leave the stored tip unchanged"
 					);
-					assert_eq!(peer.info.last_seen(), last_seen);
+					assert_eq!(peer.get_info().last_seen(), last_seen);
 				}
 				assert_eq!(
 					peer.check_liveness().2,
-					peer.info.is_outbound() && !refreshes_outbound,
+					peer.get_info().is_outbound() && !refreshes_outbound,
 					"{:?}: stored ({}, {}), update ({}, {})",
 					direction,
 					old_height,
@@ -855,57 +887,33 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn timeout_latency_penalty_recovers_with_successful_responses() {
-		let peer = test_peer();
-		for _ in 0..7 {
-			peer.record_response_latency(Duration::from_secs(4));
-		}
-		peer.record_response_timeout();
-		assert_eq!(peer.response_latency(), Some(Duration::from_secs(12)));
-		assert_eq!(peer.request_timeout(), Duration::from_secs(30));
-		for _ in 0..7 {
-			peer.record_response_latency(Duration::from_secs(4));
-		}
-		assert_eq!(peer.response_latency(), Some(Duration::from_secs(4)));
-		assert_eq!(peer.request_timeout(), Duration::from_secs(16));
-	}
-
-	#[test]
-	fn response_latency_is_independent_per_peer_and_connection() {
-		let fast = test_peer();
-		let mut slow = test_peer();
-		slow.info.addr = PeerAddr::Onion(
-			"oqtl7wlzukgp7r6kdp3uvyelzmc72ngknwd23lo7uw63rwornvcmg3yd.onion".into(),
-		);
-		// A fresh connection to the same address starts without the old history.
-		let fresh = test_peer();
-		fast.record_response_latency(Duration::from_millis(200));
-		slow.record_response_latency(Duration::from_secs(12));
-		assert_eq!(fast.request_timeout(), Duration::from_millis(8400));
-		assert_eq!(slow.request_timeout(), Duration::from_secs(30));
-		assert_eq!(fresh.request_timeout(), Duration::from_secs(30));
-		for _ in 0..30 {
-			fast.record_response_latency(Duration::from_millis(1));
-		}
-		assert_eq!(slow.request_timeout(), Duration::from_secs(30));
-	}
-
-	fn test_peer_with_user_agent(user_agent: String) -> Peer {
-		test_peer_with_user_agent_addr_fee(user_agent, 3414, 0)
+	fn test_peer_with_user_agent(direction: Direction, user_agent: String) -> Peer {
+		test_peer_with_user_agent_addr_fee(Capabilities::UNKNOWN, direction, user_agent, 3414, 0)
 	}
 
 	fn test_peer_with_addr_fee(port: u16, tx_base_fee: u64) -> Peer {
-		test_peer_with_user_agent_addr_fee("test".to_string(), port, tx_base_fee)
+		test_peer_with_user_agent_addr_fee(
+			Capabilities::UNKNOWN,
+			Direction::Outbound,
+			"test".to_string(),
+			port,
+			tx_base_fee,
+		)
 	}
 
-	fn test_peer_with_user_agent_addr_fee(user_agent: String, port: u16, tx_base_fee: u64) -> Peer {
+	fn test_peer_with_user_agent_addr_fee(
+		capabilities: Capabilities,
+		direction: Direction,
+		user_agent: String,
+		port: u16,
+		tx_base_fee: u64,
+	) -> Peer {
 		let peer_info = PeerInfo {
-			capabilities: Capabilities::UNKNOWN,
+			capabilities,
 			user_agent,
 			version: ProtocolVersion::local(),
 			addr: PeerAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
-			direction: Direction::Outbound,
+			direction,
 			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(Difficulty::min()))),
 			tx_base_fee,
 		};
@@ -913,18 +921,27 @@ mod tests {
 	}
 
 	fn connected_test_peer() -> Peer {
-		let peer = test_peer();
+		let peer = test_peer(Direction::Outbound);
 		connect_test_peer(peer)
 	}
 
-	fn connected_test_peer_with_addr_fee(port: u16, tx_base_fee: u64) -> Peer {
-		let peer = test_peer_with_addr_fee(port, tx_base_fee);
+	fn connected_test_peer_with_addr_fee(
+		capabilities: Capabilities,
+		port: u16,
+		tx_base_fee: u64,
+	) -> Peer {
+		let peer = test_peer_with_user_agent_addr_fee(
+			capabilities,
+			Direction::Outbound,
+			"test".to_string(),
+			port,
+			tx_base_fee,
+		);
 		connect_test_peer(peer)
 	}
 
 	fn connected_block_extra_peer(port: u16, fee: u64) -> Peer {
-		let mut peer = connected_test_peer_with_addr_fee(port, fee);
-		peer.info.capabilities = Capabilities::BLOCK_EXTRA;
+		let peer = connected_test_peer_with_addr_fee(Capabilities::BLOCK_EXTRA, port, fee);
 		peer
 	}
 
@@ -954,11 +971,14 @@ mod tests {
 		// A later acceptance broadcast must not queue the compact block back to
 		// that same connection.
 		global::set_local_chain_type(global::ChainTypes::Mainnet);
-		let (peer, receiver) =
-			Peer::connected_for_test(test_peer().info, 0, Arc::new(DummyAdapter {}));
+		let (peer, receiver) = Peer::connected_for_test(
+			test_peer(Direction::Outbound).info,
+			0,
+			Arc::new(DummyAdapter {}),
+		);
 		let compact = core::CompactBlock::from(core::Block::default(0)).unwrap();
 		let hash = compact.hash(0).unwrap();
-		peer.received.write().put(hash, ());
+		peer.tracker.write().add_received_by_hash(hash);
 		assert!(!peer.send_compact_block(&compact).unwrap());
 		assert_eq!(receiver.try_iter().count(), 0);
 	}
@@ -976,7 +996,7 @@ mod tests {
 			Opening::from_slice(&secp, &point.serialize_vec(&secp, true).unwrap()).unwrap();
 
 		for remote in [Capabilities::UNKNOWN, Capabilities::BLOCK_EXTRA] {
-			let mut info = test_peer().info;
+			let mut info = test_peer(Direction::Outbound).info;
 			info.capabilities = remote;
 			let peer = Peer::new(info, Arc::new(DummyAdapter {}), 0);
 			let expected_extra = remote.contains(Capabilities::BLOCK_EXTRA);
@@ -995,7 +1015,7 @@ mod tests {
 				assert!(peer.send_compact_block(&compact).unwrap());
 				let sent = receiver.try_recv().unwrap();
 				let mut frame = Vec::new();
-				msg::write_message(&mut frame, &vec![sent], peer.tracker.clone()).unwrap();
+				msg::write_message(&mut frame, &vec![sent], None).unwrap();
 				let mut source = frame.as_slice();
 				let version = ProtocolVersion::local();
 				match msg::read_header(&mut source, version, 0, expected_extra).unwrap() {
@@ -1027,9 +1047,12 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
-		let peer = Arc::new(test_peer_with_user_agent("x".repeat(10_001)));
-		let addr = peer.info.addr.clone();
+		let peers = test_peers(store, &P2PConfig::default());
+		let peer = Arc::new(test_peer_with_user_agent(
+			Direction::Outbound,
+			"x".repeat(10_001),
+		));
+		let addr = peer.get_info().addr.clone();
 
 		let result = peers.add_connected(peer);
 
@@ -1044,9 +1067,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
-		let peer = Arc::new(test_peer());
-		let addr = peer.info.addr.clone();
+		let peers = test_peers(store, &P2PConfig::default());
+		let peer = Arc::new(test_peer(Direction::Outbound));
+		let addr = peer.get_info().addr.clone();
 		peers
 			.add_banned(addr.clone(), ReasonForBan::ManualBan, "test ban")
 			.unwrap();
@@ -1071,9 +1094,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 
 		let result = peers.broadcast_transaction(&core::Transaction::empty());
@@ -1092,9 +1115,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 
 		let summary = peers
@@ -1113,9 +1136,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		peers.delete_peer(&addr).unwrap();
 
@@ -1135,10 +1158,10 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let stale_peer = Arc::new(connected_test_peer());
 		let replacement_peer = Arc::new(connected_test_peer());
-		let addr = stale_peer.info.addr.clone();
+		let addr = stale_peer.get_info().addr.clone();
 		peers.add_connected(stale_peer.clone()).unwrap();
 
 		let replaced = AtomicBool::new(false);
@@ -1167,10 +1190,10 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let stale_peer = Arc::new(connected_test_peer());
 		let replacement_peer = Arc::new(connected_test_peer());
-		let addr = stale_peer.info.addr.clone();
+		let addr = stale_peer.get_info().addr.clone();
 		peers.add_connected(stale_peer.clone()).unwrap();
 
 		let removed = peers.remove_connected(&addr).unwrap();
@@ -1191,9 +1214,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 
 		let summary = peers.check_all(Difficulty::min(), 0);
@@ -1215,9 +1238,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		peers.delete_peer(&addr).unwrap();
 
@@ -1234,9 +1257,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer.clone()).unwrap();
 		peer.set_defunct();
 
@@ -1259,16 +1282,16 @@ mod tests {
 		] {
 			global::set_local_chain_type(chain_type);
 			let activation = mwc_core::consensus::coinbase_binding_activation_height(0);
-			let mut peer = test_peer();
-			peer.info.live_info.write().height = activation + 100;
+			let mut peer = test_peer(Direction::Outbound);
+			peer.get_info().live_info.write().height = activation + 100;
 			for capable in [false, true] {
 				peer.info.capabilities = Capabilities::BLOCK_HIST;
 				if capable {
 					peer.info.capabilities |= Capabilities::BLOCK_EXTRA;
 				}
-				assert!(peer.info.can_serve_block(0, activation - 1));
-				assert_eq!(peer.info.can_serve_block(0, activation), capable);
-				assert_eq!(peer.info.can_serve_block(0, activation + 1), capable);
+				assert!(peer.get_info().can_serve_block(0, activation - 1));
+				assert_eq!(peer.get_info().can_serve_block(0, activation), capable);
+				assert_eq!(peer.get_info().can_serve_block(0, activation + 1), capable);
 			}
 		}
 	}
@@ -1280,39 +1303,76 @@ mod tests {
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
-		// Discovery must work before any block-extra supplier has been found.
-		for (boost, expected) in [
-			(Capabilities::UNKNOWN, Capabilities::UNKNOWN),
-			(Capabilities::HEADER_HIST, Capabilities::HEADER_HIST),
-			(Capabilities::HEADERS_HASH, Capabilities::HEADERS_HASH),
-			(Capabilities::PIBD_HIST, Capabilities::PIBD_HIST),
-			(
-				Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA,
-				Capabilities::HEADER_HIST,
-			),
+		let status = Arc::new(NodeSyncStatus::new(false));
+		status.update_status(SyncStatus::NoSync).unwrap();
+		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config, status.clone());
+		// Discovery always asks for block extras without enabling sync mode on its own.
+		for required in [
+			Capabilities::UNKNOWN,
+			Capabilities::HEADER_HIST,
+			Capabilities::HEADERS_HASH,
+			Capabilities::PIBD_HIST,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA,
+			Capabilities::HEADER_HIST | Capabilities::BLOCK_HIST | Capabilities::BLOCK_EXTRA,
 		] {
-			peers.set_boost_peers_capabilities(boost);
-			assert_eq!(peers.get_peer_discovery_capabilities(), expected);
+			peers.set_required_peer_capabilities(required);
+			assert_eq!(peers.required_peer_capabilities(), required);
+			assert_eq!(peers.sync_status().preferred_outbound_peer_count(1), None);
+			assert_eq!(peers.peer_connect_interval(0.0), Duration::from_secs(60));
+			assert_eq!(
+				peers.get_peer_discovery_capabilities(),
+				required | Capabilities::BLOCK_EXTRA
+			);
 			assert!(!peers.enough_outbound_peers());
 		}
 
+		// A recent capability change allows fast retries before the first outbound connection.
+		status.update_status(SyncStatus::AwaitingPeers).unwrap();
+		assert_eq!(peers.peer_connect_interval(0.0), Duration::from_secs(10));
+		let target = config.peer_min_preferred_outbound_count(1, SyncStatus::AwaitingPeers);
 		let legacy_capabilities =
 			Capabilities::HEADER_HIST | Capabilities::HEADERS_HASH | Capabilities::PIBD_HIST;
-		for index in 0..config.peer_min_preferred_outbound_count(1, true) {
-			let mut peer = connected_test_peer_with_addr_fee(3520 + index as u16, 0);
+		for index in 0..target {
+			let mut peer =
+				connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3520 + index as u16, 0);
 			peer.info.capabilities = legacy_capabilities;
 			peers.add_connected(Arc::new(peer)).unwrap();
 		}
-		for boost in [
+		for required in [
 			Capabilities::HEADER_HIST,
 			Capabilities::HEADERS_HASH,
 			Capabilities::PIBD_HIST,
 		] {
-			peers.set_boost_peers_capabilities(boost);
-			assert_eq!(peers.get_peer_discovery_capabilities(), boost);
+			peers.set_required_peer_capabilities(required);
+			assert_eq!(
+				peers.get_peer_discovery_capabilities(),
+				required | Capabilities::BLOCK_EXTRA
+			);
 			assert!(peers.enough_outbound_peers());
 		}
+
+		// Legacy peers cannot fill PeerSync slots. Add enough outbound suppliers
+		// for recent blocks, with one supplier missing archive history.
+		let regular = Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA;
+		let archive = regular | Capabilities::BLOCK_HIST;
+		peers.set_required_peer_capabilities(regular);
+		assert!(!peers.enough_outbound_peers());
+		for index in 0..target {
+			let caps = if index == 0 { regular } else { archive };
+			let peer = connected_test_peer_with_addr_fee(caps, 3600 + index as u16, 0);
+			peers.add_connected(Arc::new(peer)).unwrap();
+		}
+		assert!(peers.enough_outbound_peers());
+
+		// Below the horizon, only an outbound archive peer can fill the last slot.
+		peers.set_required_peer_capabilities(archive);
+		let mut inbound = connected_test_peer_with_addr_fee(archive, 3650, 0);
+		inbound.info.direction = Direction::Inbound;
+		peers.add_connected(Arc::new(inbound)).unwrap();
+		assert!(!peers.enough_outbound_peers());
+		let outbound = connected_test_peer_with_addr_fee(archive, 3651, 0);
+		peers.add_connected(Arc::new(outbound)).unwrap();
+		assert!(peers.enough_outbound_peers());
 	}
 
 	#[test]
@@ -1326,7 +1386,8 @@ mod tests {
 			for supports_stage in [false, true] {
 				let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 				let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-				let mut preferred = connected_test_peer_with_addr_fee(3546, 0);
+				let mut preferred =
+					connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3546, 0);
 				preferred.info.capabilities = boost;
 				let preferred = Arc::new(preferred);
 				let mut extra = connected_block_extra_peer(3547, 0);
@@ -1337,9 +1398,9 @@ mod tests {
 				let mut config = P2PConfig::default();
 				config.peer_max_outbound_count = Some(1);
 				config.peers_preferred = Some(crate::msg::PeerAddrs {
-					peers: vec![preferred.info.addr.clone()],
+					peers: vec![preferred.get_info().addr.clone()],
 				});
-				let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+				let peers = test_peers(store, &config);
 				peers.add_connected(preferred.clone()).unwrap();
 				peers.add_connected(extra.clone()).unwrap();
 
@@ -1348,8 +1409,8 @@ mod tests {
 				let summary = peers.clean_peers(10, 1, boost, config);
 
 				assert_eq!(summary.removed_peers, 1);
-				assert!(peers.is_known(&preferred.info.addr));
-				assert!(!peers.is_known(&extra.info.addr));
+				assert!(peers.is_known(&preferred.get_info().addr));
+				assert!(!peers.is_known(&extra.get_info().addr));
 			}
 		}
 	}
@@ -1362,7 +1423,7 @@ mod tests {
 			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peer_max_outbound_count = Some(normal_limit);
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			for port in 3528..3530 {
 				peers
 					.add_connected(Arc::new(connected_block_extra_peer(port, 0)))
@@ -1392,9 +1453,9 @@ mod tests {
 			let mut config = P2PConfig::default();
 			config.peer_max_outbound_count = Some(1);
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
-				peers: vec![preferred.info.addr.clone()],
+				peers: vec![preferred.get_info().addr.clone()],
 			});
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			for peer in [&dead, &excess, &preferred] {
 				peers.add_connected(peer.clone()).unwrap();
 			}
@@ -1403,11 +1464,11 @@ mod tests {
 			let summary = peers.clean_peers(1, 1, Capabilities::UNKNOWN, config);
 
 			assert_eq!(summary.removed_peers, 2);
-			assert!(!peers.is_known(&dead.info.addr));
-			assert!(!peers.is_known(&excess.info.addr));
-			assert!(peers.is_known(&preferred.info.addr));
+			assert!(!peers.is_known(&dead.get_info().addr));
+			assert!(!peers.is_known(&excess.get_info().addr));
+			assert!(peers.is_known(&preferred.get_info().addr));
 			assert_eq!(
-				peers.get_peer(&dead.info.addr).unwrap().flags,
+				peers.get_peer(&dead.get_info().addr).unwrap().flags,
 				crate::store::State::Defunct
 			);
 		}
@@ -1419,7 +1480,7 @@ mod tests {
 		for direction in [Direction::Outbound, Direction::OutboundTor] {
 			let mut peer = connected_test_peer();
 			peer.info.direction = direction;
-			peer.info.live_info.write().last_seen = Utc::now()
+			peer.get_info().live_info.write().last_seen = Utc::now()
 				- mwc_crates::chrono::Duration::seconds(
 					(global::PEER_PING_INTERVAL_SECONDS * 11) as i64,
 				);
@@ -1428,22 +1489,22 @@ mod tests {
 			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
-				peers: vec![peer.info.addr.clone()],
+				peers: vec![peer.get_info().addr.clone()],
 			});
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			peers.add_connected(peer.clone()).unwrap();
 			for _ in 0..3 {
-				peer.info.update(0, Difficulty::min());
+				peer.get_info().update(0, Difficulty::min());
 			}
 			// Health cleanup also removes a preferred peer and the last outbound.
 			let summary = peers.clean_peers(10, 10, Capabilities::UNKNOWN, config);
 			assert_eq!(summary.removed_peers, 1);
 			assert!(!peer.is_connected());
 			assert_eq!(
-				peers.get_peer(&peer.info.addr).unwrap().flags,
+				peers.get_peer(&peer.get_info().addr).unwrap().flags,
 				crate::store::State::Defunct
 			);
-			assert!(!peers.is_banned(&peer.info.addr).unwrap());
+			assert!(!peers.is_banned(&peer.get_info().addr).unwrap());
 		}
 	}
 
@@ -1453,13 +1514,13 @@ mod tests {
 		for direction in [Direction::Inbound, Direction::Outbound] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-			let mut dead = connected_test_peer_with_addr_fee(3550, 0);
-			let mut healthy = connected_test_peer_with_addr_fee(3551, 0);
+			let mut dead = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3550, 0);
+			let mut healthy = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3551, 0);
 			dead.info.direction = direction;
 			healthy.info.direction = direction;
 			dead.info.capabilities = Capabilities::HEADER_HIST;
 			healthy.info.capabilities = Capabilities::HEADER_HIST;
-			dead.info.live_info.write().last_seen = mwc_crates::chrono::Utc::now()
+			dead.get_info().live_info.write().last_seen = mwc_crates::chrono::Utc::now()
 				- mwc_crates::chrono::Duration::seconds(
 					(global::PEER_PING_INTERVAL_SECONDS as i64) * 11,
 				);
@@ -1468,17 +1529,17 @@ mod tests {
 			// A preferred dead peer cannot be selected for capacity eviction. Counting
 			// its pending removal twice would therefore evict the healthy peer too.
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
-				peers: vec![dead.info.addr.clone()],
+				peers: vec![dead.get_info().addr.clone()],
 			});
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			peers.add_connected(dead.clone()).unwrap();
 			peers.add_connected(healthy.clone()).unwrap();
 
 			let summary = peers.clean_peers(1, 1, Capabilities::HEADER_HIST, config);
 
 			assert_eq!(summary.removed_peers, 1);
-			assert!(!peers.is_known(&dead.info.addr));
-			assert!(peers.is_known(&healthy.info.addr));
+			assert!(!peers.is_known(&dead.get_info().addr));
+			assert!(peers.is_known(&healthy.get_info().addr));
 		}
 	}
 
@@ -1493,14 +1554,14 @@ mod tests {
 			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let legacy_capabilities =
 				Capabilities::HEADER_HIST | Capabilities::HEADERS_HASH | Capabilities::PIBD_HIST;
-			let mut preferred = connected_test_peer_with_addr_fee(3552, 0);
-			let mut legacy = connected_test_peer_with_addr_fee(3553, 0);
-			let mut capable = connected_test_peer_with_addr_fee(3554, 0);
-			let mut inbound = connected_test_peer_with_addr_fee(3555, 0);
-			for peer in [&mut preferred, &mut legacy, &mut capable, &mut inbound] {
-				peer.info.capabilities = legacy_capabilities;
-			}
-			capable.info.capabilities |= Capabilities::BLOCK_EXTRA;
+			let preferred = connected_test_peer_with_addr_fee(legacy_capabilities, 3552, 0);
+			let legacy = connected_test_peer_with_addr_fee(legacy_capabilities, 3553, 0);
+			let capable = connected_test_peer_with_addr_fee(
+				legacy_capabilities | Capabilities::BLOCK_EXTRA,
+				3554,
+				0,
+			);
+			let mut inbound = connected_test_peer_with_addr_fee(legacy_capabilities, 3555, 0);
 			inbound.info.direction = Direction::Inbound;
 			let (preferred, legacy, capable, inbound) = (
 				Arc::new(preferred),
@@ -1510,9 +1571,9 @@ mod tests {
 			);
 			let mut config = P2PConfig::default();
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
-				peers: vec![preferred.info.addr.clone()],
+				peers: vec![preferred.get_info().addr.clone()],
 			});
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			for peer in [&preferred, &legacy, &capable, &inbound] {
 				peers.add_connected(peer.clone()).unwrap();
 			}
@@ -1533,15 +1594,15 @@ mod tests {
 
 			assert_eq!(summary.removed_peers, 0);
 			for peer in [&preferred, &legacy] {
-				assert!(peers.is_known(&peer.info.addr));
+				assert!(peers.is_known(&peer.get_info().addr));
 				assert!(!peer.is_banned());
 				assert_eq!(
-					peers.get_peer(&peer.info.addr).unwrap().flags,
+					peers.get_peer(&peer.get_info().addr).unwrap().flags,
 					crate::store::State::Healthy
 				);
 			}
-			assert!(peers.is_known(&capable.info.addr));
-			assert!(peers.is_known(&inbound.info.addr));
+			assert!(peers.is_known(&capable.get_info().addr));
+			assert!(peers.is_known(&inbound.get_info().addr));
 			assert_eq!(peers.iter().connected().count(), 4);
 		}
 	}
@@ -1569,9 +1630,10 @@ mod tests {
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
 				peers: vec![preferred.clone()],
 			});
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			for index in 0..12 {
-				let mut peer = connected_test_peer_with_addr_fee(3700 + index, 0);
+				let mut peer =
+					connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3700 + index, 0);
 				peer.info.capabilities = boost;
 				if index < 3 || index >= 8 {
 					peer.info.capabilities |= Capabilities::BLOCK_EXTRA;
@@ -1650,9 +1712,10 @@ mod tests {
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(6);
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		for index in 0..8 {
-			let mut peer = connected_test_peer_with_addr_fee(3750 + index, 0);
+			let mut peer =
+				connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3750 + index, 0);
 			peer.info.capabilities = if index < 4 {
 				Capabilities::BLOCK_EXTRA
 			} else {
@@ -1693,10 +1756,14 @@ mod tests {
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(3);
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		for port in 3720..3723 {
 			peers
-				.add_connected(Arc::new(connected_test_peer_with_addr_fee(port, 0)))
+				.add_connected(Arc::new(connected_test_peer_with_addr_fee(
+					Capabilities::UNKNOWN,
+					port,
+					0,
+				)))
 				.unwrap();
 		}
 		let now = Instant::now();
@@ -1714,7 +1781,7 @@ mod tests {
 			0
 		);
 		// Inbound churn must not reset or suppress the outbound rotation timer.
-		let mut inbound = connected_test_peer_with_addr_fee(3727, 0);
+		let mut inbound = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3727, 0);
 		inbound.info.direction = Direction::Inbound;
 		inbound.set_defunct();
 		peers.add_connected(Arc::new(inbound)).unwrap();
@@ -1730,7 +1797,11 @@ mod tests {
 		assert_eq!(result.rotated_outbound_peers.len(), 1);
 		assert_eq!(result.outbound_replacement_attempts, 1);
 		peers
-			.add_connected(Arc::new(connected_test_peer_with_addr_fee(3723, 0)))
+			.add_connected(Arc::new(connected_test_peer_with_addr_fee(
+				Capabilities::UNKNOWN,
+				3723,
+				0,
+			)))
 			.unwrap();
 		assert_eq!(
 			peers
@@ -1748,7 +1819,11 @@ mod tests {
 		// Capacity, activation imbalance and the timer all apply, but share one budget.
 		for port in 3724..3727 {
 			peers
-				.add_connected(Arc::new(connected_test_peer_with_addr_fee(port, 0)))
+				.add_connected(Arc::new(connected_test_peer_with_addr_fee(
+					Capabilities::UNKNOWN,
+					port,
+					0,
+				)))
 				.unwrap();
 		}
 		let result = peers.clean_peers_at(
@@ -1779,10 +1854,14 @@ mod tests {
 						.collect(),
 				});
 			}
-			let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+			let peers = test_peers(store, &config);
 			for port in 3740..3740 + count {
 				peers
-					.add_connected(Arc::new(connected_test_peer_with_addr_fee(port, 0)))
+					.add_connected(Arc::new(connected_test_peer_with_addr_fee(
+						Capabilities::UNKNOWN,
+						port,
+						0,
+					)))
 					.unwrap();
 			}
 			let result = peers.clean_peers_at(
@@ -1803,9 +1882,9 @@ mod tests {
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		for port in 3560..3570 {
-			let mut peer = connected_test_peer_with_addr_fee(port, 0);
+			let mut peer = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, port, 0);
 			if port < 3565 {
 				peer.info.capabilities = Capabilities::PIBD_HIST;
 			}
@@ -1824,9 +1903,9 @@ mod tests {
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		for port in 3570..3576 {
-			let mut peer = connected_test_peer_with_addr_fee(port, 0);
+			let mut peer = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, port, 0);
 			if port < 3572 {
 				peer.info.capabilities = Capabilities::PIBD_HIST;
 			}
@@ -1853,17 +1932,17 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let mut preferred = connected_test_peer_with_addr_fee(3580, 0);
+		let mut preferred = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3580, 0);
 		preferred.info.capabilities = Capabilities::HEADER_HIST;
 		let preferred = Arc::new(preferred);
 		let mut config = P2PConfig::default();
 		config.peers_preferred = Some(crate::msg::PeerAddrs {
-			peers: vec![preferred.info.addr.clone()],
+			peers: vec![preferred.get_info().addr.clone()],
 		});
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		peers.add_connected(preferred.clone()).unwrap();
 		for port in 3581..3585 {
-			let mut peer = connected_test_peer_with_addr_fee(port, 0);
+			let mut peer = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, port, 0);
 			peer.info.capabilities = Capabilities::HEADER_HIST;
 			peers.add_connected(Arc::new(peer)).unwrap();
 		}
@@ -1877,7 +1956,7 @@ mod tests {
 			);
 			assert_eq!(summary.removed_peers, 2);
 			assert_eq!(peers.iter().outbound().connected().count(), remaining);
-			assert!(peers.is_known(&preferred.info.addr));
+			assert!(peers.is_known(&preferred.get_info().addr));
 		}
 	}
 
@@ -1891,7 +1970,7 @@ mod tests {
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(1);
 		config.peer_max_outbound_count = Some(1);
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		let peer = Arc::new(connected_block_extra_peer(3500, 2000));
 		peers.add_connected(peer).unwrap();
 
@@ -1907,7 +1986,7 @@ mod tests {
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(3);
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 		for (port, tx_base_fee) in [
 			(3510, 500),
 			(3511, 500),
@@ -1935,7 +2014,7 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let source = PeerAddr::Ip(SocketAddr::from(([8, 8, 8, 8], 3414)));
 		let valid = PeerAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 3414)));
 		let private = PeerAddr::Ip(SocketAddr::from(([10, 1, 2, 3], 3414)));
@@ -1967,7 +2046,7 @@ mod tests {
 		config.peers_preferred = Some(crate::msg::PeerAddrs {
 			peers: vec![preferred.clone()],
 		});
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 
 		NetAdapter::peer_addrs_received(&peers, &source, vec![preferred.clone()]);
 
@@ -1991,7 +2070,7 @@ mod tests {
 		config.peers_preferred = Some(crate::msg::PeerAddrs {
 			peers: vec![preferred.clone()],
 		});
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
+		let peers = test_peers(store, &config);
 
 		NetAdapter::peer_addrs_received(
 			&peers,
@@ -2011,9 +2090,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		peers.delete_peer(&addr).unwrap();
 
@@ -2027,102 +2106,34 @@ mod tests {
 	}
 
 	#[test]
-	fn clean_peers_bans_abusive_peers_after_disconnect() {
+	fn clean_peers_applies_tracker_score() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-
-		for defunct in [false, true] {
-			for abusive in [false, true] {
-				let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-				let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-				let config = P2PConfig::default();
-				let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
-				let peer = Arc::new(connected_test_peer());
-				let addr = peer.info.addr.clone();
-				peers.add_connected(peer.clone()).unwrap();
-				for _ in 0..MAX_PEER_MSG_PER_MIN + u64::from(abusive) {
-					peer.tracker().inc_received(16);
-				}
-
-				// A remote disconnect or connection failure must not erase an abuse ban.
-				peer.stop();
-				if defunct {
-					peer.set_defunct();
-				}
-				assert!(!peer.is_connected());
-
-				let summary = peers.clean_peers(10, 10, Capabilities::UNKNOWN, config);
-
-				assert_eq!(summary.removed_peers, 1);
-				assert_eq!(summary.persistence_failures, 0);
-				assert!(!peers.is_known(&addr));
-				let expected = if abusive {
-					crate::store::State::Banned
-				} else if defunct {
-					crate::store::State::Defunct
-				} else {
-					crate::store::State::Healthy
-				};
-				assert_eq!(
-					peers.get_peer(&addr).unwrap().flags,
-					expected,
-					"defunct={defunct}, abusive={abusive}"
-				);
-				if abusive {
-					assert!(peers
-						.add_connected(Arc::new(connected_test_peer()))
-						.is_err());
-				}
-			}
-		}
-	}
-
-	#[test]
-	fn clean_peers_bans_abusive_peer_after_store_pruning() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &config);
-		let peer = Arc::new(connected_block_extra_peer(3414, 0));
-		let addr = peer.info.addr.clone();
+		let peers = test_peers(store, &config);
+		let peer = Arc::new(connected_test_peer());
+		let addr = &peer.get_info().addr;
 		peers.add_connected(peer.clone()).unwrap();
-		let stored_peer = peers.get_peer(&addr).unwrap();
 
-		// Fill the 3,000-entry cache with newer healthy peers so normal pruning
-		// evicts the older record while its connection remains alive.
-		let newer_peers = (4000..7000)
-			.map(|port| crate::store::PeerData {
-				addr: PeerAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
-				last_connected: stored_peer.last_connected + 1,
-				..stored_peer.clone()
-			})
-			.collect();
-		peers.save_peers(newer_peers).unwrap();
-		assert!(!peers.exists_peer(&addr).unwrap());
-		assert!(peer.is_connected());
-		assert!(peers.is_known(&addr));
-
-		for _ in 0..=MAX_PEER_MSG_PER_MIN {
-			peer.tracker().inc_received(16);
+		// One error leaves the connection healthy. A second error must persist
+		// the ban and remove the connection during the next cleanup pass.
+		for expected in [crate::State::Healthy, crate::State::Banned] {
+			peer.tracker().write().add_event(
+				crate::tracker::EventType::Error("unexpected response".into()).into(),
+				addr,
+			);
+			let summary = peers.clean_peers(
+				10,
+				10,
+				Capabilities::UNKNOWN,
+				config.clone_without_secrets(),
+			);
+			assert_eq!(summary.persistence_failures, 0);
+			assert_eq!(peers.get_peer(addr).unwrap().flags, expected);
+			assert_eq!(peers.is_known(addr), expected == crate::State::Healthy);
+			assert_eq!(peer.is_connected(), expected == crate::State::Healthy);
 		}
-		let summary = peers.clean_peers(10, 10, Capabilities::UNKNOWN, config);
-
-		assert_eq!(summary.removed_peers, 1);
-		assert_eq!(summary.persistence_failures, 0);
-		assert!(summary.first_persistence_error().is_none());
-		assert!(!peer.is_connected());
-		assert!(!peers.is_known(&addr));
-		let banned = peers.get_peer(&addr).unwrap();
-		assert_eq!(banned.flags, crate::store::State::Banned);
-		assert_eq!(banned.ban_reason, ReasonForBan::BadRequest);
-		assert!(banned.last_banned > 0);
-		assert!(matches!(
-			peers.add_connected(Arc::new(connected_block_extra_peer(3414, 0))),
-			Err(Error::ConnectionClose(_))
-		));
-		assert!(!peers.is_known(&addr));
-		assert!(peers.is_banned(&addr).unwrap());
 	}
 
 	#[test]
@@ -2131,9 +2142,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer.clone()).unwrap();
 		peer.set_defunct();
 		peers.delete_peer(&addr).unwrap();
@@ -2158,9 +2169,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
-		let peer = Arc::new(test_peer());
-		let addr = peer.info.addr.clone();
+		let peers = test_peers(store, &P2PConfig::default());
+		let peer = Arc::new(test_peer(Direction::Outbound));
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		peers.delete_peer(&addr).unwrap();
 
@@ -2193,10 +2204,10 @@ mod tests {
 		let _guard = LivenessGuard(previous);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_block_extra_peer(3414, 0));
-		let addr = peer.info.addr.clone();
-		peer.info.live_info.write().last_seen = mwc_crates::chrono::Utc::now()
+		let addr = peer.get_info().addr.clone();
+		peer.get_info().live_info.write().last_seen = mwc_crates::chrono::Utc::now()
 			- mwc_crates::chrono::Duration::seconds(
 				(global::PEER_PING_INTERVAL_SECONDS as i64) * 11,
 			);
@@ -2224,9 +2235,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 
 		let result = peers.broadcast_header(&core::BlockHeader::default(0));
@@ -2245,9 +2256,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		let compact_block = core::CompactBlock::from(core::Block::default(0)).unwrap();
 
@@ -2267,9 +2278,9 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
 		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
-		let peers = crate::Peers::new(store, Arc::new(DummyAdapter {}), &P2PConfig::default());
+		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
-		let addr = peer.info.addr.clone();
+		let addr = peer.get_info().addr.clone();
 		peers.add_connected(peer).unwrap();
 		let mut kernel = TxKernel::with_features(core::KernelFeatures::Plain {
 			fee: core::FeeFields::new(1).unwrap(),
@@ -2290,7 +2301,7 @@ mod tests {
 
 	#[test]
 	fn failed_header_request_send_returns_error() {
-		let peer = test_peer();
+		let peer = test_peer(Direction::Outbound);
 		assert!(peer
 			.send_header_request(vec![Hash::from_vec(&[22])])
 			.is_err());
@@ -2298,7 +2309,7 @@ mod tests {
 
 	#[test]
 	fn stop_records_request_while_connection_is_starting() {
-		let peer = test_peer();
+		let peer = test_peer(Direction::Outbound);
 		*peer.connection.lock() = Some(PeerConnection::Starting {
 			stop_requested: false,
 		});
@@ -2313,7 +2324,7 @@ mod tests {
 
 	#[test]
 	fn wait_blocks_while_connection_is_starting() {
-		let peer = Arc::new(test_peer());
+		let peer = Arc::new(test_peer(Direction::Outbound));
 		*peer.connection.lock() = Some(PeerConnection::Starting {
 			stop_requested: false,
 		});
@@ -2331,7 +2342,7 @@ mod tests {
 			Err(mpsc::RecvTimeoutError::Timeout)
 		));
 
-		let (send_handle, stop_handle) = conn::disconnected_test_handles();
+		let (send_handle, stop_handle, _) = conn::test_handles();
 		{
 			let mut connection = peer.connection.lock();
 			*connection = Some(PeerConnection::Active(ActivePeerConnection {
@@ -2347,7 +2358,7 @@ mod tests {
 
 	#[test]
 	fn wait_times_out_if_connection_stays_starting() {
-		let peer = test_peer();
+		let peer = test_peer(Direction::Outbound);
 		*peer.connection.lock() = Some(PeerConnection::Starting {
 			stop_requested: false,
 		});

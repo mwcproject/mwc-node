@@ -363,8 +363,8 @@ impl LeafSet {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use mwc_crates::filetime::{set_file_mtime, FileTime};
 	use std::fs;
+	use std::time::{Duration, UNIX_EPOCH};
 
 	#[test]
 	fn flush_skips_clean_bitmaps_but_persists_changes_and_snapshots() {
@@ -377,19 +377,18 @@ mod tests {
 		leaves.flush().unwrap();
 		assert_eq!(read_bitmap(&path).unwrap(), Bitmap::of(&[1]));
 
-		let old_time = FileTime::from_unix_time(1, 0);
-		set_file_mtime(&path, old_time).unwrap();
+		let old_time = UNIX_EPOCH + Duration::from_secs(1);
+		fs::File::options()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.set_modified(old_time)
+			.unwrap();
 		leaves.flush().unwrap();
-		assert_eq!(
-			FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
-			old_time
-		);
+		assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_time);
 		let mut reopened = LeafSet::open(&path).unwrap();
 		reopened.flush().unwrap();
-		assert_eq!(
-			FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
-			old_time
-		);
+		assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_time);
 
 		// Copying a snapshot must overwrite the destination even though the
 		// copied bitmap equals its in-memory backup.

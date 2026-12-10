@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::conn::Tracker;
 use crate::msg::{
 	read_body, read_header, write_message, Hand, Msg, MsgHeaderWrapper, Shake, Type,
 	ONION_PROOF_SIGNATURE_LEN, USER_AGENT,
@@ -160,7 +159,6 @@ pub struct Handshake {
 	config: P2PConfig,
 	protocol_version: ProtocolVersion,
 	context_id: u32,
-	tracker: Arc<Tracker>,
 	pub onion_address: Option<String>,
 	// Parse once during setup so every outbound handshake does not create another
 	// temporary copy of the onion identity secret. ExpandedKeypair's secret is
@@ -198,7 +196,6 @@ impl Handshake {
 			config,
 			protocol_version: ProtocolVersion::local(),
 			context_id,
-			tracker: Arc::new(Tracker::new()),
 			onion_address: onion_address,
 			onion_signing_key,
 		}
@@ -566,7 +563,7 @@ impl Handshake {
 			self.context_id,
 			true,
 		)?;
-		write_message(conn, &vec![msg], self.tracker.clone())?;
+		write_message(conn, &vec![msg], None)?;
 
 		// Bound the complete Shake response to one deadline. Repeated partial reads
 		// can otherwise extend a per-read timeout far beyond its intended limit.
@@ -716,7 +713,7 @@ impl Handshake {
 			self.context_id,
 			true,
 		)?;
-		write_message(conn, &vec![msg], self.tracker.clone())?;
+		write_message(conn, &vec![msg], None)?;
 
 		self.observe_inbound_receiver_addr(&hand, &addr);
 

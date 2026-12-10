@@ -478,7 +478,6 @@ mod tests {
 		}
 	}
 
-	#[cfg(feature = "test-support")]
 	mod block_extra_tests {
 		use super::*;
 		use mwc_core::core::{Block, CompactBlock};

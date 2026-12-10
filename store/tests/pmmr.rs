@@ -16,7 +16,6 @@
 use mwc_crates::chrono::prelude::Utc;
 use mwc_crates::croaring::{Bitmap, Portable};
 use mwc_crates::env_logger;
-use mwc_crates::filetime;
 
 use std::fs;
 
@@ -2588,7 +2587,9 @@ fn create_numbered_files(
 ) {
 	let now = std::time::SystemTime::now();
 	let time_to_set = now - std::time::Duration::from_secs(last_accessed_delay_seconds);
-	let time_to_set_ft = filetime::FileTime::from_system_time(time_to_set);
+	let times = fs::FileTimes::new()
+		.set_accessed(time_to_set)
+		.set_modified(time_to_set);
 
 	for rewind_file_num in 0..num_files {
 		let path = std::path::Path::new(&data_dir).join(format!(
@@ -2596,9 +2597,7 @@ fn create_numbered_files(
 			prefix,
 			start_index + rewind_file_num
 		));
-		let file = fs::File::create(path.clone()).unwrap();
-		let _metadata = file.metadata().unwrap();
-		filetime::set_file_times(path, time_to_set_ft, time_to_set_ft).unwrap();
+		fs::File::create(path).unwrap().set_times(times).unwrap();
 	}
 }
 

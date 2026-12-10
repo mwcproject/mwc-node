@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+use super::sync_utils::TestPeerStatus;
 use crate::mwc::sync::header_pibd_hashes_sync::HeadersPibdHashSyncSnapshot;
-use crate::mwc::sync::sync_peers::SyncPeers;
 use crate::mwc::sync::sync_utils::{self, SyncRequestResponses, SyncResponse};
 use mwc_chain::pibd_params::PibdParams;
 use mwc_chain::txhashset::HeaderHashesDesegmenter;
 use mwc_chain::types::HEADERS_PER_BATCH;
-use mwc_chain::{pipe, Chain, Error, Options, SyncState, SyncStatus};
+use mwc_chain::{pipe, Chain, Error, NodeSyncStatus, Options, SyncStatus};
 use mwc_core::core::{
 	hash::{Hash, Hashed},
 	BlockHeader,
@@ -26,6 +27,7 @@ use mwc_core::core::{
 use mwc_crates::log::{debug, info};
 use mwc_crates::parking_lot::{Mutex, RecursiveRwLock};
 use mwc_crates::rand::seq::IteratorRandom;
+use mwc_p2p::RequestType;
 use mwc_p2p::{Capabilities, Peer, PeerAddr, Peers};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
@@ -205,12 +207,7 @@ impl HeaderPibdDownload {
 		self.root == *hashes.get_headers_root_hash() && self.target == hashes.get_target_height()
 	}
 
-	fn expire_tasks(
-		&mut self,
-		now: Instant,
-		scores: &SyncPeers,
-		task_limit: usize,
-	) -> Result<(), Error> {
+	fn expire_tasks(&mut self, now: Instant, task_limit: usize) -> Result<(), Error> {
 		for task in self.tasks.iter_mut().take(task_limit) {
 			let Some(request) = &task.request else {
 				continue;
@@ -225,17 +222,15 @@ impl HeaderPibdDownload {
 					.checked_duration_since(request.sent_at)
 					.ok_or_else(|| Error::Other("Checkpoint deadline precedes send time".into()))?;
 				if let Some(supplier) = request.supplier.upgrade() {
-					supplier.record_response_timeout();
-				}
-				scores.report_no_response(
-					&request.peer,
-					format!(
+					// It is 'Run' because it is Headers sync, and it is part of Run workflow.
+					supplier.record_response_timeout(RequestType::Run);
+					supplier.report_event(mwc_p2p::EventType::NoResponse(format!(
 						"Incomplete checkpoint response at {}: {}/{} headers",
 						task.height,
 						request.headers.len(),
 						BATCH_SIZE
-					),
-				);
+					)));
+				}
 				task.reset();
 			}
 		}
@@ -248,8 +243,6 @@ impl HeaderPibdDownload {
 		headers: &[BlockHeader],
 		remaining: u64,
 		context_id: u32,
-		now: Instant,
-		scores: &SyncPeers,
 	) -> Result<bool, Error> {
 		let Some(first) = headers.first() else {
 			return Ok(false);
@@ -279,28 +272,27 @@ impl HeaderPibdDownload {
 		if task.is_ready() {
 			return Ok(true);
 		}
-		let sent_at = request.sent_at;
 		let supplier = request.supplier.upgrade();
 		match task.receive(headers, remaining, self.target, context_id) {
 			Ok(()) if task.is_ready() => {
+				if let Some(supplier) = supplier {
+					supplier.report_event(mwc_p2p::EventType::Success);
+				}
 				info!(
 					"Received {} block headers from {}, height {}",
 					BATCH_SIZE,
 					peer,
 					task.height + 1,
 				);
-				let elapsed = now.saturating_duration_since(sent_at);
-				if let Some(supplier) = supplier {
-					supplier.record_response_latency(elapsed);
-				}
-				scores.report_ok_response(peer);
 			}
 			Ok(()) => (),
 			Err(err) if err.is_bad_data() => {
-				scores.report_error_response(
-					peer,
-					format!("Invalid checkpoint headers at {}: {}", task.height, err),
-				);
+				if let Some(supplier) = supplier {
+					supplier.report_event(mwc_p2p::EventType::Error(format!(
+						"Invalid checkpoint headers at {}: {}",
+						task.height, err
+					)));
+				}
 				task.reset();
 			}
 			Err(err) => return Err(err),
@@ -320,8 +312,7 @@ pub struct HeaderPibdSync {
 
 impl HeaderPibdSync {
 	pub(super) fn clear_peer_requests(&self, peer: &PeerAddr) {
-		// Sending also holds work_lock, so a delayed send failure cannot add a
-		// timeout after reconnect cleanup. Completed buffers remain usable.
+		// Serialize reconnect cleanup with sending. Completed buffers remain usable.
 		let _work = self.work_lock.lock();
 		if let Some(download) = self.download.lock().as_mut() {
 			for task in &mut download.tasks {
@@ -410,8 +401,7 @@ impl HeaderPibdSync {
 	pub fn request(
 		&self,
 		peers: &Arc<Peers>,
-		sync_state: &SyncState,
-		scores: &SyncPeers,
+		sync_state: &NodeSyncStatus,
 		hashes: &HeadersPibdHashSyncSnapshot,
 		best_height: u64,
 	) -> Result<SyncResponse, Error> {
@@ -457,7 +447,7 @@ impl HeaderPibdSync {
 				}
 				self.prepare_download(&desegmenter, &hashes.agreed_peers)?;
 			}
-			self.apply_ready_tasks(scores)?;
+			self.apply_ready_tasks()?;
 			let pending_target = {
 				let download = self.download.lock();
 				download
@@ -467,15 +457,12 @@ impl HeaderPibdSync {
 			};
 			if let Some(target) = pending_target {
 				let current_height = self.chain.header_head()?.height.min(target);
-				let start_height = sync_state
-					.header_sync_start_height()
-					.unwrap_or(current_height);
-				sync_state.update(SyncStatus::HeaderSync {
-					start_height,
+				sync_state.update_status(SyncStatus::HeaderSync {
+					start_height: current_height,
 					current_height,
 					target_height: target,
-				});
-				let peer_count = self.send_requests(peers, scores)?;
+				})?;
+				let peer_count = self.send_requests(peers)?;
 				return Ok(SyncResponse::new(
 					if peer_count == 0 {
 						SyncRequestResponses::WaitingForPeers
@@ -499,7 +486,6 @@ impl HeaderPibdSync {
 		peer: &PeerAddr,
 		headers: &[BlockHeader],
 		remaining: u64,
-		scores: &SyncPeers,
 		hashes: Option<Arc<RecursiveRwLock<HeaderHashesDesegmenter>>>,
 		peers: &Arc<Peers>,
 	) -> Result<bool, Error> {
@@ -515,26 +501,19 @@ impl HeaderPibdSync {
 			else {
 				return Ok(false);
 			};
-			download.receive_headers(
-				peer,
-				headers,
-				remaining,
-				self.chain.get_context_id(),
-				Instant::now(),
-				scores,
-			)?
+			download.receive_headers(peer, headers, remaining, self.chain.get_context_id())?
 		};
 		if handled {
 			if let Some(_work) = self.work_lock.try_lock() {
-				self.apply_ready_tasks(scores)?;
-				self.send_requests(peers, scores)?;
+				self.apply_ready_tasks()?;
+				self.send_requests(peers)?;
 			}
 		}
 		Ok(handled)
 	}
 
 	// Called with work_lock held. Pop only after the chain commits this task.
-	fn apply_ready_tasks(&self, scores: &SyncPeers) -> Result<(), Error> {
+	fn apply_ready_tasks(&self) -> Result<(), Error> {
 		loop {
 			let headers = {
 				let download = self.download.lock();
@@ -546,15 +525,7 @@ impl HeaderPibdSync {
 				};
 				task.applicable_headers(download.target)?.to_vec()
 			};
-			let last = headers
-				.last()
-				.ok_or_else(|| Error::Other("Empty checkpoint task".into()))?;
-			let result = u64::try_from(last.timestamp.timestamp_micros())
-				.map_err(|_| Error::InvalidBlockTime)
-				.and_then(|time| {
-					self.chain
-						.sync_block_headers(&headers, Options::NONE, time.max(1))
-				});
+			let result = self.chain.sync_block_headers(&headers, Options::NONE);
 			let mut download = self.download.lock();
 			let download = download
 				.as_mut()
@@ -572,10 +543,13 @@ impl HeaderPibdSync {
 					let request = task.request.as_ref().ok_or_else(|| {
 						Error::Other("Complete checkpoint task has no request".into())
 					})?;
-					scores.report_error_response(
-						&request.peer,
-						format!("Invalid checkpoint headers at {}: {}", task.height, err),
-					);
+					if let Some(supplier) = request.supplier.upgrade() {
+						// Chain validation is independent of the elected checkpoints.
+						supplier.report_event(mwc_p2p::EventType::Error(format!(
+							"Invalid checkpoint headers at {}: {}",
+							task.height, err
+						)));
+					}
 					task.reset();
 					return Ok(());
 				}
@@ -585,7 +559,7 @@ impl HeaderPibdSync {
 	}
 
 	// Called with work_lock held. There is exactly one supplier per task.
-	fn send_requests(&self, peers: &Arc<Peers>, scores: &SyncPeers) -> Result<usize, Error> {
+	fn send_requests(&self, peers: &Arc<Peers>) -> Result<usize, Error> {
 		let mut sends = Vec::new();
 		let peer_count;
 		{
@@ -595,14 +569,14 @@ impl HeaderPibdSync {
 			};
 			let task_limit = self.pibd_params.get_headers_buffer_len();
 			let now = Instant::now();
-			download.expire_tasks(now, scores, task_limit)?;
+			download.expire_tasks(now, task_limit)?;
 			let candidates: Vec<Arc<Peer>> = sync_utils::get_qualify_peers(
 				peers,
 				download.target,
 				Capabilities::HEADERS_HASH | Capabilities::HEADER_HIST,
 			)
 			.into_iter()
-			.filter(|peer| download.agreed_peers.contains(&peer.info.addr))
+			.filter(|peer| download.agreed_peers.contains(&peer.get_info().addr))
 			.collect();
 			peer_count = candidates.len();
 			// First eligible zero-based index is floor(peer latency / best latency) - 1.
@@ -611,7 +585,9 @@ impl HeaderPibdSync {
 			let latencies: Vec<_> = candidates
 				.iter()
 				.map(|peer| {
-					peer.response_latency()
+					peer.tracker()
+						.read()
+						.get_average_latency(RequestType::Run)
 						.map(|latency| latency.as_millis().max(1))
 				})
 				.collect();
@@ -645,7 +621,9 @@ impl HeaderPibdSync {
 			let per_peer = self.pibd_params.get_segments_request_per_peer();
 			let Some(max_first_index) = candidates
 				.iter()
-				.filter(|(peer, _)| counts.get(&peer.info.addr).copied().unwrap_or(0) < per_peer)
+				.filter(|(peer, _)| {
+					counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer
+				})
 				.map(|(_, first_index)| *first_index)
 				.max()
 			else {
@@ -663,7 +641,7 @@ impl HeaderPibdSync {
 					.iter()
 					.filter(|(peer, first_index)| {
 						index >= *first_index
-							&& counts.get(&peer.info.addr).copied().unwrap_or(0) < per_peer
+							&& counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer
 					})
 					.map(|(peer, _)| *peer)
 					.choose(&mut rng)
@@ -675,25 +653,26 @@ impl HeaderPibdSync {
 					}
 					continue;
 				};
-				let timeout = peer.request_timeout();
+				let timeout = peer.get_request_timeout(RequestType::Run);
 				let expires_at = now
 					.checked_add(timeout)
 					.ok_or_else(|| Error::Other("Checkpoint request deadline overflow".into()))?;
 				task.request = Some(HeaderPibdTaskRequest {
-					peer: peer.info.addr.clone(),
+					peer: peer.get_info().addr.clone(),
 					supplier: Arc::downgrade(peer),
 					sent_at: now,
 					expires_at,
 					headers: Vec::with_capacity(BATCH_SIZE),
 				});
-				*counts.entry(peer.info.addr.clone()).or_default() += 1;
+				*counts.entry(peer.get_info().addr.clone()).or_default() += 1;
 				sends.push((index, peer.clone(), task.hash));
 			}
 		}
 		for (index, peer, hash) in sends {
 			debug!(
 				"Requesting checkpoint headers after {} from {}",
-				hash, peer.info.addr
+				hash,
+				peer.get_info().addr
 			);
 			if let Err(err) = peer.send_header_request(vec![hash]) {
 				let mut download = self.download.lock();
@@ -706,14 +685,17 @@ impl HeaderPibdSync {
 				if task
 					.request
 					.as_ref()
-					.is_some_and(|request| request.peer == peer.info.addr)
+					.is_some_and(|request| request.peer == peer.get_info().addr)
 					&& !task.is_ready()
 				{
 					task.reset();
-					scores.report_no_response(
-						&peer.info.addr,
-						format!("Failed to send checkpoint headers request: {}", err),
+					let msg = format!(
+						"Failed to send checkpoint headers request to {}: {}",
+						peer.get_info().addr,
+						err
 					);
+					info!("{}", &msg);
+					peer.report_event(mwc_p2p::EventType::NoResponse(msg));
 				}
 			}
 		}
@@ -721,7 +703,7 @@ impl HeaderPibdSync {
 	}
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use mwc_chain::pibd_params;
@@ -832,10 +814,9 @@ mod tests {
 		let second = dummy_headers(512, first.last().unwrap().hash(0).unwrap());
 		let all = [first.clone(), second.clone()].concat();
 		let mut download = download_for(&all, 1024);
-		let scores = SyncPeers::new();
 		let now = Instant::now();
 		assert!(!download
-			.receive_headers(&addr(1), &first[..32], 480, 0, now, &scores)
+			.receive_headers(&addr(1), &first[..32], 480, 0)
 			.unwrap());
 		assert!(download.tasks.iter().all(|task| task.request.is_none()));
 		for task in &mut download.tasks {
@@ -843,11 +824,11 @@ mod tests {
 				task,
 				addr(1),
 				now,
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
 		}
 		assert!(!download
-			.receive_headers(&addr(2), &second[..32], 480, 0, now, &scores)
+			.receive_headers(&addr(2), &second[..32], 480, 0)
 			.unwrap());
 		for offset in (0..512).step_by(32) {
 			for batch in [&second, &first] {
@@ -856,9 +837,7 @@ mod tests {
 						&addr(1),
 						&batch[offset..offset + 32],
 						(480 - offset) as u64,
-						0,
-						now,
-						&scores
+						0
 					)
 					.unwrap());
 				assert!(download
@@ -866,9 +845,7 @@ mod tests {
 						&addr(1),
 						&batch[offset..offset + 32],
 						(480 - offset) as u64,
-						0,
-						now,
-						&scores
+						0
 					)
 					.unwrap());
 			}
@@ -880,7 +857,7 @@ mod tests {
 			.tasks
 			.iter()
 			.all(|task| task.request.as_ref().unwrap().expires_at
-				== now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)));
+				== now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)));
 	}
 
 	// A forward gap can be a delayed response after a retry. Ignore it without
@@ -888,15 +865,14 @@ mod tests {
 	#[test]
 	fn skipped_pages_preserve_buffer_and_deadline() {
 		let headers = dummy_headers(0, hash(1));
-		let scores = SyncPeers::new();
 		let now = Instant::now();
-		let timeout = Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64);
+		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		for received in [0, 32] {
 			let mut download = download_for(&headers, 512);
 			let _supplier = assign(&mut download.tasks[0], addr(1), now, timeout);
 			if received > 0 {
 				download
-					.receive_headers(&addr(1), &headers[..received], 480, 0, now, &scores)
+					.receive_headers(&addr(1), &headers[..received], 480, 0)
 					.unwrap();
 			}
 			let offset = received + 32;
@@ -905,16 +881,14 @@ mod tests {
 					&addr(1),
 					&headers[offset..offset + 32],
 					(480 - offset) as u64,
-					0,
-					now + timeout - Duration::from_millis(1),
-					&scores
+					0
 				)
 				.unwrap());
 			let request = download.tasks[0].request.as_ref().unwrap();
 			assert_eq!(request.headers, headers[..received]);
 			assert_eq!(request.sent_at, now);
 			assert_eq!(request.expires_at, now + timeout);
-			download.expire_tasks(now + timeout, &scores, 1).unwrap();
+			download.expire_tasks(now + timeout, 1).unwrap();
 			assert!(download.tasks[0].request.is_none());
 		}
 	}
@@ -928,25 +902,23 @@ mod tests {
 		let headers = dummy_headers(0, hash(1));
 		let mut download = download_for(&headers, 512);
 		let now = Instant::now();
-		let timeout = Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64);
+		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		let _old_supplier = assign(&mut download.tasks[0], addr(1), now, timeout);
 		download
-			.receive_headers(&addr(1), &headers[..160], 352, 0, now, &f.scores)
+			.receive_headers(&addr(1), &headers[..160], 352, 0)
 			.unwrap();
 		let retried_at = now + timeout;
-		download.expire_tasks(retried_at, &f.scores, 1).unwrap();
+		download.expire_tasks(retried_at, 1).unwrap();
 		assert!(download.tasks[0].request.is_none());
 		let supplier = assign(&mut download.tasks[0], addr(1), retried_at, timeout);
-		let received_at = retried_at + Duration::from_secs(1);
+
 		for offset in (160..512).step_by(32) {
 			assert!(download
 				.receive_headers(
 					&addr(1),
 					&headers[offset..offset + 32],
 					(480 - offset) as u64,
-					0,
-					received_at,
-					&f.scores,
+					0
 				)
 				.unwrap());
 			let request = download.tasks[0].request.as_ref().unwrap();
@@ -954,8 +926,14 @@ mod tests {
 			assert_eq!(request.sent_at, retried_at);
 			assert_eq!(request.expires_at, retried_at + timeout);
 		}
-		assert_eq!(supplier.response_latency(), None);
-		f.scores.apply_peers_status(&f.peers);
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
+		f.peers.apply_tracker_cleanup();
 		assert!(!f.peers.is_banned(&addr(1)).unwrap());
 		for offset in (0..512).step_by(32) {
 			assert!(download
@@ -963,22 +941,26 @@ mod tests {
 					&addr(1),
 					&headers[offset..offset + 32],
 					(480 - offset) as u64,
-					0,
-					received_at,
-					&f.scores,
+					0
 				)
 				.unwrap());
 		}
 		assert!(download.tasks[0].is_ready());
 		assert_eq!(download.tasks[0].request.as_ref().unwrap().headers, headers);
-		assert_eq!(supplier.response_latency(), Some(Duration::from_secs(1)));
+		// Direct sync delivery must not record a second transport sample.
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
 	}
 
 	// A height gap inside an accepted page is still bad data, including in terminal padding.
 	#[test]
 	fn height_gaps_within_pages_reject_the_response_immediately() {
 		let headers = dummy_headers(0, hash(1));
-		let scores = SyncPeers::new();
 		let now = Instant::now();
 		for target in [1, 512] {
 			let mut download = download_for(&headers, target);
@@ -986,13 +968,11 @@ mod tests {
 				&mut download.tasks[0],
 				addr(1),
 				now,
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
 			let mut page = headers[..32].to_vec();
 			page[8].height += 1;
-			assert!(download
-				.receive_headers(&addr(1), &page, 480, 0, now, &scores)
-				.unwrap());
+			assert!(download.receive_headers(&addr(1), &page, 480, 0).unwrap());
 			assert!(download.tasks[0].request.is_none());
 		}
 	}
@@ -1004,34 +984,25 @@ mod tests {
 	fn incomplete_response_keeps_its_deadline_and_retry_ignores_old_supplier() {
 		let headers = dummy_headers(0, hash(1));
 		let mut download = download_for(&headers, 512);
-		let scores = SyncPeers::new();
 		let now = Instant::now();
 		let _old_supplier = assign(
 			&mut download.tasks[0],
 			addr(1),
 			now,
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 		);
 		// Even an explicitly short wire reply is still missing most of the task.
 		assert!(download
-			.receive_headers(
-				&addr(1),
-				&headers[..32],
-				0,
-				0,
-				now + Duration::from_secs(29),
-				&scores
-			)
+			.receive_headers(&addr(1), &headers[..32], 0, 0)
 			.unwrap());
 		assert_eq!(
 			download.tasks[0].request.as_ref().unwrap().expires_at,
-			now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+			now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 		);
 		// The expiration loop resets the incomplete task before it is retried.
 		download
 			.expire_tasks(
-				now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
-				&scores,
+				now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 				1,
 			)
 			.unwrap();
@@ -1039,29 +1010,11 @@ mod tests {
 		assign(
 			&mut download.tasks[0],
 			addr(2),
-			now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+			now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 		);
-		assert!(!download
-			.receive_headers(
-				&addr(1),
-				&headers,
-				0,
-				0,
-				now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
-				&scores
-			)
-			.unwrap());
-		assert!(download
-			.receive_headers(
-				&addr(2),
-				&headers,
-				0,
-				0,
-				now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
-				&scores
-			)
-			.unwrap());
+		assert!(!download.receive_headers(&addr(1), &headers, 0, 0).unwrap());
+		assert!(download.receive_headers(&addr(2), &headers, 0, 0).unwrap());
 		assert!(download.tasks[0].is_ready());
 	}
 
@@ -1071,36 +1024,44 @@ mod tests {
 	#[test]
 	fn late_pages_are_processed_before_the_expiration_loop() {
 		let headers = dummy_headers(0, hash(1));
-		let timeout = Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64);
+		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		let sent_at = Instant::now();
 		let deadline = sent_at + timeout;
 		let received_at = deadline + Duration::from_secs(1);
 		for complete in [false, true] {
-			let scores = SyncPeers::new();
 			let mut download = download_for(&headers, 512);
 			let supplier = assign(&mut download.tasks[0], addr(1), sent_at, timeout);
 			assert!(download
-				.receive_headers(&addr(1), &headers[..32], 480, 0, received_at, &scores)
+				.receive_headers(&addr(1), &headers[..32], 480, 0)
 				.unwrap());
 			let request = download.tasks[0].request.as_ref().unwrap();
 			assert_eq!(request.headers.len(), 32);
 			assert_eq!(request.expires_at, deadline);
 			if complete {
 				assert!(download
-					.receive_headers(&addr(1), &headers[32..], 0, 0, received_at, &scores)
+					.receive_headers(&addr(1), &headers[32..], 0, 0)
 					.unwrap());
 			}
-			download.expire_tasks(received_at, &scores, 1).unwrap();
+			download.expire_tasks(received_at, 1).unwrap();
 			if complete {
 				assert!(download.tasks[0].is_ready());
 				assert_eq!(download.tasks[0].request.as_ref().unwrap().peer, addr(1));
 				assert_eq!(
-					supplier.response_latency(),
-					Some(timeout + Duration::from_secs(1))
+					supplier
+						.tracker()
+						.read()
+						.get_average_latency(RequestType::Run),
+					None
 				);
 			} else {
 				assert!(download.tasks[0].request.is_none());
-				assert_eq!(supplier.response_latency(), Some(timeout * 2));
+				assert_eq!(
+					supplier
+						.tracker()
+						.read()
+						.get_average_latency(RequestType::Run),
+					Some(timeout * 2)
+				);
 			}
 		}
 	}
@@ -1112,7 +1073,6 @@ mod tests {
 	fn expiration_uses_current_window_and_preserves_deferred_tasks() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let mut download = HeaderPibdDownload::new(&[hash(1); 4], hash(42), 1536, 0).unwrap();
-		let scores = SyncPeers::new();
 		let now = Instant::now();
 		let timeout = Duration::from_secs(10);
 		let mut suppliers = Vec::new();
@@ -1122,12 +1082,10 @@ mod tests {
 			header.height = task.height + 1;
 			task.request.as_mut().unwrap().headers.push(header);
 		}
-		download.expire_tasks(now, &scores, 3).unwrap();
+		download.expire_tasks(now, 3).unwrap();
 		// Shrink the window, then allow deferred tasks back into it.
 		for task_limit in [1, 2, 3] {
-			download
-				.expire_tasks(now + timeout, &scores, task_limit)
-				.unwrap();
+			download.expire_tasks(now + timeout, task_limit).unwrap();
 			for (index, task) in download.tasks.iter().enumerate() {
 				if index < task_limit {
 					assert!(task.request.is_none());
@@ -1143,72 +1101,87 @@ mod tests {
 		}
 	}
 
-	// Receive one page after two seconds and finish after four: only completion supplies
-	// a latency sample, giving future attempts a sixteen-second timeout. Verify that the
-	// original deadline stays fixed, other peers keep their own estimates, and bounds apply.
+	// A four-second sample for the complete response gives the next attempt
+	// a twelve-second timeout. The original deadline stays fixed.
 	#[test]
 	fn timeout_uses_complete_response_latency_and_is_fixed_per_attempt() {
 		let headers = dummy_headers(0, hash(1));
 		let mut download = download_for(&headers, 512);
-		let scores = SyncPeers::new();
 		let now = Instant::now();
-		let timeout = Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64);
+		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		let supplier = assign(&mut download.tasks[0], addr(1), now, timeout);
 		assert_eq!(
-			supplier.request_timeout(),
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+			supplier.get_request_timeout(RequestType::Run),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 		);
 		download
-			.receive_headers(
-				&addr(1),
-				&headers[..32],
-				480,
-				0,
-				now + Duration::from_secs(2),
-				&scores,
-			)
+			.receive_headers(&addr(1), &headers[..32], 480, 0)
 			.unwrap();
-		assert_eq!(supplier.response_latency(), None);
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
 		download
-			.receive_headers(
-				&addr(1),
-				&headers[32..],
-				0,
-				0,
-				now + Duration::from_secs(4),
-				&scores,
-			)
+			.receive_headers(&addr(1), &headers[32..], 0, 0)
 			.unwrap();
-		assert_eq!(supplier.request_timeout(), Duration::from_secs(16));
+		// This fixture bypasses Protocol::consume. Supply the four-second
+		// sample that the P2P tracker records on the terminal header page.
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
+		supplier
+			.tracker()
+			.write()
+			.add_latency_duration(RequestType::Run, Duration::from_secs(4));
+		let retry_timeout = supplier.get_request_timeout(RequestType::Run);
+		assert_eq!(retry_timeout, Duration::from_secs(12));
 		assert_eq!(
 			download.tasks[0].request.as_ref().unwrap().expires_at,
-			now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+			now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 		);
 		// Even a shorter adaptive deadline incurs twice the configured maximum.
 		download.tasks[0].reset();
-		assign(
-			&mut download.tasks[0],
-			addr(1),
-			now,
-			Duration::from_secs(16),
-		);
+		assign(&mut download.tasks[0], addr(1), now, retry_timeout);
 		download.tasks[0].request.as_mut().unwrap().supplier = Arc::downgrade(&supplier);
-		download
-			.expire_tasks(now + Duration::from_secs(16), &scores, 1)
-			.unwrap();
-		assert_eq!(supplier.response_latency(), Some(Duration::from_secs(32)));
-		assert_eq!(supplier.request_timeout(), Duration::from_secs(30));
+		download.expire_tasks(now + retry_timeout, 1).unwrap();
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			Some(Duration::from_secs(32))
+		);
+		assert_eq!(
+			supplier.get_request_timeout(RequestType::Run),
+			Duration::from_secs(30)
+		);
 		// Extremely fast and slow samples must respect the minimum and configured maximum.
 		for _ in 0..15 {
-			supplier.record_response_latency(Duration::from_millis(1));
-		}
-		assert_eq!(supplier.request_timeout(), Duration::from_millis(8002));
-		for _ in 0..15 {
-			supplier.record_response_latency(Duration::from_secs(60));
+			supplier
+				.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(1));
 		}
 		assert_eq!(
-			supplier.request_timeout(),
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+			supplier.get_request_timeout(RequestType::Run),
+			Duration::from_millis(4002)
+		);
+		for _ in 0..15 {
+			supplier
+				.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_secs(60));
+		}
+		assert_eq!(
+			supplier.get_request_timeout(RequestType::Run),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 		);
 	}
 
@@ -1218,35 +1191,48 @@ mod tests {
 	#[test]
 	fn checkpoint_validation_rejects_bad_ranges_and_conflicting_duplicates() {
 		let headers = dummy_headers(0, hash(1));
-		for defect in 0..5 {
+		let f = Fixture::new();
+		for defect in 0..6 {
+			let id = addr(defect + 1);
 			let mut download = download_for(&headers, 512);
-			assign(
+			let supplier = assign(
 				&mut download.tasks[0],
-				addr(1),
+				id.clone(),
 				Instant::now(),
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
+			f.peers.add_connected(supplier.clone()).unwrap();
 			let mut bad = headers.clone();
-			// Exercise the start anchor, heights, internal links, end checkpoint, and context.
 			match defect {
 				0 => bad[0].prev_hash = hash(99),
 				1 => bad[8].height += 1,
 				2 => bad[8].prev_hash = hash(99),
 				3 => download.tasks[0].end_hash = Some(hash(99)),
-				_ => bad[8].pow.proof.context_id = 99,
+				4 => bad[8].pow.proof.context_id = 99,
+				_ => {
+					// Unlike genesis, a later starting hash comes from the elected root.
+					download.tasks[0].height = 512;
+					download.target = 1024;
+					bad = dummy_headers(512, hash(99));
+					download.tasks[0].end_hash = Some(bad.last().unwrap().hash(0).unwrap());
+				}
 			}
-			assert!(
-				download.tasks[0].receive(&bad, 0, 512, 0).is_err(),
-				"defect {}",
-				defect
-			);
+			assert!(download.receive_headers(&id, &bad, 0, 0).unwrap());
+			assert!(download.tasks[0].request.is_none(), "defect {}", defect);
+			// Each defect, including either checkpoint mismatch, counts as an ordinary
+			// error. A second error should therefore trigger a ban.
+			f.peers.apply_tracker_cleanup();
+			assert!(!f.peers.is_banned(&id).unwrap(), "defect {}", defect);
+			supplier.report_event(mwc_p2p::EventType::Error("later error".into()));
+			f.peers.apply_tracker_cleanup();
+			assert!(f.peers.is_banned(&id).unwrap(), "defect {}", defect);
 		}
 		let mut download = download_for(&headers, 512);
 		assign(
 			&mut download.tasks[0],
 			addr(1),
 			Instant::now(),
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 		);
 		download.tasks[0]
 			.receive(&headers[..32], 480, 512, 0)
@@ -1269,7 +1255,6 @@ mod tests {
 	struct Fixture {
 		sync: HeaderPibdSync,
 		peers: Arc<Peers>,
-		scores: SyncPeers,
 		_chain_dir: TempDir,
 		_peer_dir: TempDir,
 	}
@@ -1315,8 +1300,8 @@ mod tests {
 					store,
 					Arc::new(DummyAdapter {}),
 					&mwc_p2p::P2PConfig::default(),
+					Arc::new(NodeSyncStatus::new(false)),
 				)),
-				scores: SyncPeers::new(),
 				_chain_dir: chain_dir,
 				_peer_dir: peer_dir,
 			}
@@ -1371,14 +1356,18 @@ mod tests {
 		f.peers
 			.get_connected_peer(&addr(1))
 			.unwrap()
-			.record_response_latency(Duration::from_millis(200));
+			.tracker()
+			.write()
+			.add_latency_duration(RequestType::Run, Duration::from_millis(200));
 		f.peers
 			.get_connected_peer(&addr(2))
 			.unwrap()
-			.record_response_latency(Duration::from_secs(12));
+			.tracker()
+			.write()
+			.add_latency_duration(RequestType::Run, Duration::from_secs(12));
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
-		assert_eq!(f.sync.send_requests(&f.peers, &f.scores).unwrap(), 2);
+		assert_eq!(f.sync.send_requests(&f.peers).unwrap(), 2);
 		let n1 = first.try_iter().count();
 		let n2 = second.try_iter().count();
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
@@ -1397,14 +1386,14 @@ mod tests {
 				if request.peer == addr(2) {
 					assert!(index >= 59);
 				}
-				let millis = if request.peer == addr(1) { 8400 } else { 30000 };
+				let supplier = f.peers.get_connected_peer(&request.peer).unwrap();
 				assert_eq!(
 					request.expires_at - request.sent_at,
-					Duration::from_millis(millis)
+					supplier.get_request_timeout(RequestType::Run)
 				);
 			}
 		}
-		f.sync.send_requests(&f.peers, &f.scores).unwrap();
+		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(first.try_iter().count() + second.try_iter().count(), 0);
 		{
 			let mut state = f.sync.download.lock();
@@ -1415,7 +1404,7 @@ mod tests {
 				.push(dummy_headers(task.height, task.hash)[0].clone());
 			request.expires_at = Instant::now();
 		}
-		f.sync.send_requests(&f.peers, &f.scores).unwrap();
+		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(first.try_iter().count() + second.try_iter().count(), 1);
 		{
 			let state = f.sync.download.lock();
@@ -1434,14 +1423,14 @@ mod tests {
 					task,
 					addr(1),
 					Instant::now(),
-					Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+					Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 				));
 				if task.height > 0 {
 					task.request.as_mut().unwrap().headers = dummy_headers(task.height, task.hash);
 				}
 			}
 		}
-		f.sync.send_requests(&f.peers, &f.scores).unwrap();
+		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(first.try_iter().count() + second.try_iter().count(), 0);
 		assert!(f
 			.sync
@@ -1467,8 +1456,12 @@ mod tests {
 		let fast = f.peers.get_connected_peer(&addr(1)).unwrap();
 		let slow = f.peers.get_connected_peer(&addr(2)).unwrap();
 		for _ in 0..7 {
-			fast.record_response_latency(Duration::from_millis(1));
-			slow.record_response_latency(Duration::from_millis(1));
+			fast.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(1));
+			slow.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(1));
 		}
 		let hashes = vec![hash(1); (target / HEADERS_PER_BATCH as u64 + 1) as usize];
 		let mut download = HeaderPibdDownload::new(&hashes, hash(42), target, 0).unwrap();
@@ -1483,8 +1476,11 @@ mod tests {
 		});
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
-		f.sync.send_requests(&f.peers, &f.scores).unwrap();
-		assert_eq!(slow.response_latency(), Some(Duration::from_millis(8572)));
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(
+			slow.tracker().read().get_average_latency(RequestType::Run),
+			Some(Duration::from_millis(8572))
+		);
 		assert_eq!(fast_messages.try_iter().count(), per_peer);
 		assert_eq!(slow_messages.try_iter().count(), 1);
 		let state = f.sync.download.lock();
@@ -1508,14 +1504,16 @@ mod tests {
 			f.peers
 				.get_connected_peer(&addr(id))
 				.unwrap()
-				.record_response_latency(Duration::from_millis(millis));
+				.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(millis));
 		}
 		let mut download =
 			HeaderPibdDownload::new(&vec![hash(1); 101], hash(42), target, 0).unwrap();
 		download.agreed_peers = [addr(1), addr(2)].into_iter().collect();
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
-		f.sync.send_requests(&f.peers, &f.scores).unwrap();
+		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(fast.try_iter().count(), per_peer);
 		assert_eq!(slow.try_iter().count(), per_peer);
 		let state = f.sync.download.lock();
@@ -1533,7 +1531,8 @@ mod tests {
 			.request
 			.as_ref()
 			.unwrap()
-			.peer == addr(2)));
+			.peer
+			== addr(2)));
 	}
 
 	// Supply enough agreed peers to fill the header buffer while many more tasks remain.
@@ -1557,10 +1556,7 @@ mod tests {
 			.collect();
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
-		assert_eq!(
-			f.sync.send_requests(&f.peers, &f.scores).unwrap(),
-			receivers.len()
-		);
+		assert_eq!(f.sync.send_requests(&f.peers).unwrap(), receivers.len());
 		let requests: Vec<_> = receivers
 			.iter()
 			.map(|receiver| receiver.try_iter().count())
@@ -1600,14 +1596,14 @@ mod tests {
 			let timeout = if expired {
 				Duration::ZERO
 			} else {
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 			};
 			for task in download.tasks.iter_mut().skip(task_limit).take(per_peer) {
 				assign(task, addr(1), now, timeout);
 			}
 			*f.sync.download.lock() = Some(download);
 			let _work = f.sync.work_lock.lock();
-			assert_eq!(f.sync.send_requests(&f.peers, &f.scores).unwrap(), 1);
+			assert_eq!(f.sync.send_requests(&f.peers).unwrap(), 1);
 			let expected_sends = if expired { per_peer } else { 0 };
 			assert_eq!(receiver.try_iter().count(), expected_sends);
 			let state = f.sync.download.lock();
@@ -1630,10 +1626,13 @@ mod tests {
 				.tasks
 				.iter()
 				.filter_map(|task| task.request.as_ref())
-				.all(|request| request
-					.supplier
-					.upgrade()
-					.is_none_or(|supplier| supplier.response_latency().is_none())));
+				.all(
+					|request| request.supplier.upgrade().is_none_or(|supplier| supplier
+						.tracker()
+						.read()
+						.get_average_latency(RequestType::Run)
+						.is_none())
+				));
 		}
 	}
 
@@ -1649,31 +1648,33 @@ mod tests {
 			let mut download = download_for(&headers, 1);
 			let now = Instant::now();
 			for attempt in 0..5 {
-				let _supplier = assign(
-					&mut download.tasks[0],
-					addr(1),
-					now,
-					Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
-				);
+				let supplier = f.peers.get_connected_peer(&addr(1)).unwrap();
+				download.tasks[0].request = Some(HeaderPibdTaskRequest {
+					peer: addr(1),
+					supplier: Arc::downgrade(&supplier),
+					sent_at: now,
+					expires_at: now
+						+ Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
+					headers: Vec::new(),
+				});
 				if partial {
 					download
-						.receive_headers(&addr(1), &headers[..1], 0, 0, now, &f.scores)
+						.receive_headers(&addr(1), &headers[..1], 0, 0)
 						.unwrap();
 				}
 				assert!(!download.tasks[0].is_ready());
 				for _ in 0..10 {
-					f.scores.elapse_no_response_merge_interval(&addr(1));
+					f.peers.elapse_no_response_merge_interval(&addr(1));
 					download
 						.expire_tasks(
 							now + Duration::from_secs(
-								pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64,
+								pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64,
 							),
-							&f.scores,
 							1,
 						)
 						.unwrap();
 				}
-				f.scores.apply_peers_status(&f.peers);
+				f.peers.apply_tracker_cleanup();
 				assert!(!f.peers.is_banned(&addr(1)).unwrap());
 				assert_eq!(
 					f.peers.get_peer(&addr(1)).unwrap().flags == mwc_p2p::State::Defunct,
@@ -1698,20 +1699,28 @@ mod tests {
 			Duration::from_secs(30),
 		);
 		for _ in 0..4 {
-			f.scores.elapse_no_response_merge_interval(&addr(1));
-			f.scores
-				.report_no_response(&addr(1), "before disconnect".into());
+			f.peers.elapse_no_response_merge_interval(&addr(1));
+			f.peers
+				.get_connected_peer(&addr(1))
+				.unwrap()
+				.report_event(mwc_p2p::EventType::NoResponse("before disconnect".into()));
 		}
-		f.scores.elapse_no_response_merge_interval(&addr(1));
+		f.peers.elapse_no_response_merge_interval(&addr(1));
 		// Keep the old Peer alive, as the connection reaper does. A different
 		// connection at this address must not make its old request punishable.
 		supplier.stop();
 		download
-			.expire_tasks(now + Duration::from_secs(60), &f.scores, 1)
+			.expire_tasks(now + Duration::from_secs(60), 1)
 			.unwrap();
 		assert!(download.tasks[0].request.is_none());
-		assert_eq!(supplier.response_latency(), None);
-		f.scores.apply_peers_status(&f.peers);
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
+		f.peers.apply_tracker_cleanup();
 		assert!(!f.peers.is_banned(&addr(1)).unwrap());
 		assert_eq!(
 			f.peers.get_peer(&addr(1)).unwrap().flags,
@@ -1755,7 +1764,7 @@ mod tests {
 		assert!(tasks[1].request.is_none());
 		assert_eq!(
 			tasks[2].request.as_ref().unwrap().peer,
-			suppliers[2].info.addr
+			suppliers[2].get_info().addr
 		);
 	}
 
@@ -1774,12 +1783,18 @@ mod tests {
 		*f.sync.download.lock() = Some(download);
 		for _ in 0..7 {
 			assert!(matches!(
-				f.sync.send_requests(&f.peers, &f.scores),
+				f.sync.send_requests(&f.peers),
 				Err(Error::Other(_))
 			));
 		}
-		assert_eq!(supplier.response_latency(), None);
-		f.scores.apply_peers_status(&f.peers);
+		assert_eq!(
+			supplier
+				.tracker()
+				.read()
+				.get_average_latency(RequestType::Run),
+			None
+		);
+		f.peers.apply_tracker_cleanup();
 		assert!(!f.peers.is_banned(&addr(1)).unwrap());
 	}
 
@@ -1794,22 +1809,33 @@ mod tests {
 		let headers = [first, second].concat();
 		let mut download = download_for(&headers, 1024);
 		for (task, batch) in download.tasks.iter_mut().zip(headers.chunks(512)) {
-			assign(
+			let supplier = assign(
 				task,
 				addr(1),
 				Instant::now(),
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
+			if task.height == 0 {
+				f.peers.add_connected(supplier).unwrap();
+			}
 			task.receive(batch, 0, 1024, 0).unwrap();
 		}
 		*f.sync.download.lock() = Some(download);
-		f.sync.apply_ready_tasks(&f.scores).unwrap();
+		f.sync.apply_ready_tasks().unwrap();
 		let state = f.sync.download.lock();
 		let tasks = &state.as_ref().unwrap().tasks;
 		assert_eq!(tasks.len(), 2);
 		assert!(tasks[0].request.is_none());
 		assert!(tasks[1].is_ready());
 		assert_eq!(f.sync.chain.header_head().unwrap().height, 0);
+
+		// The batch matched the checkpoints but failed independent chain validation.
+		f.peers
+			.get_connected_peer(&addr(1))
+			.unwrap()
+			.report_event(mwc_p2p::EventType::Error("later error".into()));
+		f.peers.apply_tracker_cleanup();
+		assert!(f.peers.is_banned(&addr(1)).unwrap());
 	}
 
 	// Complete a task, then corrupt either the target or its starting height.
@@ -1825,7 +1851,7 @@ mod tests {
 				&mut download.tasks[0],
 				addr(1),
 				Instant::now(),
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
 			download.tasks[0].receive(&headers, 0, 1, 0).unwrap();
 			if defect == 0 {
@@ -1834,10 +1860,7 @@ mod tests {
 				download.tasks[0].height = 2;
 			}
 			*f.sync.download.lock() = Some(download);
-			assert!(matches!(
-				f.sync.apply_ready_tasks(&f.scores),
-				Err(Error::Other(_))
-			));
+			assert!(matches!(f.sync.apply_ready_tasks(), Err(Error::Other(_))));
 			assert_eq!(
 				f.sync.download.lock().as_ref().unwrap().tasks[0]
 					.request
@@ -1864,22 +1887,18 @@ mod tests {
 			&mut download.tasks[0],
 			addr(1),
 			Instant::now(),
-			Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 		);
 		download.tasks[0].receive(&headers, 0, 1, 0).unwrap();
 		*f.sync.download.lock() = Some(download);
-		assert!(matches!(
-			f.sync.apply_ready_tasks(&f.scores),
-			Err(Error::Orphan(_))
-		));
+		assert!(matches!(f.sync.apply_ready_tasks(), Err(Error::Orphan(_))));
 		assert!(matches!(
 			f.sync.receive_headers(
 				&addr(1),
 				&headers,
 				0,
-				&f.scores,
 				Some(Arc::new(RecursiveRwLock::new(hashes))),
-				&f.peers,
+				&f.peers
 			),
 			Err(Error::Orphan(_))
 		));
@@ -1930,22 +1949,26 @@ mod tests {
 		let mut mmr = PMMR::new(&mut backend);
 		mmr.push(&genesis).unwrap();
 		let root = mmr.root().unwrap();
-		let sync_state = SyncState::new();
+		let sync_state = NodeSyncStatus::new(false);
 		let mut hashes = HeadersPibdHashSync::new(f.sync.chain.clone());
 		// Agree on one root with two peers, then satisfy the single checkpoint segment.
 		hashes
-			.request_impl(&f.peers, &sync_state, &f.scores, best_height)
+			.request_impl(&f.peers, &sync_state, best_height)
 			.unwrap();
 		assert_eq!(first.try_iter().count(), 1);
 		assert_eq!(second.try_iter().count(), 1);
 		for id in [1, 2] {
 			assert!(matches!(
-				hashes.receive_headers_hash_response(&addr(id), target, root, &f.scores),
+				hashes.receive_headers_hash_response(
+					&f.peers.get_connected_peer(&addr(id)).unwrap(),
+					target,
+					root
+				),
 				HeadersPibdHashResponseStatus::Accepted
 			));
 		}
 		hashes
-			.request_impl(&f.peers, &sync_state, &f.scores, best_height)
+			.request_impl(&f.peers, &sync_state, best_height)
 			.unwrap();
 		let first_requests = first.try_iter().count();
 		let second_requests = second.try_iter().count();
@@ -1971,14 +1994,18 @@ mod tests {
 		)
 		.unwrap();
 		hashes
-			.receive_header_hashes_segment(&supplier, root, segment, &f.scores)
+			.receive_header_hashes_segment(
+				&f.peers.get_connected_peer(&supplier).unwrap(),
+				root,
+				segment,
+			)
 			.unwrap();
 		assert!(desegmenter.read().is_complete());
 
 		// Start the header download and save a partial page before discovering new peers.
 		let snapshot = hashes.snapshot_for_best_height(best_height);
 		f.sync
-			.request(&f.peers, &sync_state, &f.scores, &snapshot, best_height)
+			.request(&f.peers, &sync_state, &snapshot, best_height)
 			.unwrap();
 		let (assigned_peer, deadline) = {
 			let download = f.sync.download.lock();
@@ -1995,9 +2022,8 @@ mod tests {
 				&assigned_peer,
 				&headers[..32],
 				480,
-				&f.scores,
 				Some(desegmenter.clone()),
-				&f.peers,
+				&f.peers
 			)
 			.unwrap());
 		first.try_iter().for_each(drop);
@@ -2009,17 +2035,21 @@ mod tests {
 			let receiver = f.peer(id, target);
 			assert!(hashes.request_pre(best_height).unwrap().is_none());
 			let response = hashes
-				.request_impl(&f.peers, &sync_state, &f.scores, best_height)
+				.request_impl(&f.peers, &sync_state, best_height)
 				.unwrap();
 			assert_eq!(response.response, SyncRequestResponses::HeadersHashReady);
 			assert_eq!(receiver.try_iter().count(), 1);
 			// Repeated scheduling must not duplicate the outstanding root request.
 			hashes
-				.request_impl(&f.peers, &sync_state, &f.scores, best_height)
+				.request_impl(&f.peers, &sync_state, best_height)
 				.unwrap();
 			assert_eq!(receiver.try_iter().count(), 0);
 			assert!(matches!(
-				hashes.receive_headers_hash_response(&addr(id), target, response_root, &f.scores),
+				hashes.receive_headers_hash_response(
+					&f.peers.get_connected_peer(&addr(id)).unwrap(),
+					target,
+					response_root
+				),
 				HeadersPibdHashResponseStatus::Accepted
 			));
 			if response_root == root {
@@ -2028,7 +2058,7 @@ mod tests {
 			let snapshot = hashes.snapshot_for_best_height(best_height);
 			assert_eq!(snapshot.agreed_peers, agreed);
 			f.sync
-				.request(&f.peers, &sync_state, &f.scores, &snapshot, best_height)
+				.request(&f.peers, &sync_state, &snapshot, best_height)
 				.unwrap();
 			let download = f.sync.download.lock();
 			let download = download.as_ref().unwrap();
@@ -2062,7 +2092,7 @@ mod tests {
 				task,
 				addr(1),
 				now,
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
 			task.receive(&headers[..32], 480, 512, 0).unwrap();
 		}
@@ -2076,7 +2106,7 @@ mod tests {
 			assert_eq!(request.headers.len(), 32);
 			assert_eq!(
 				request.expires_at,
-				now + Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64)
+				now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 			);
 		}
 		f.sync.prepare_download(&second, &agreed).unwrap();
@@ -2089,7 +2119,6 @@ mod tests {
 				&addr(1),
 				&headers,
 				0,
-				&f.scores,
 				Some(Arc::new(RecursiveRwLock::new(first))),
 				&f.peers
 			)
@@ -2119,7 +2148,7 @@ mod tests {
 			for batch in headers.chunks(BATCH_SIZE) {
 				f.sync
 					.chain
-					.sync_block_headers(batch, Options::NONE, 1)
+					.sync_block_headers(batch, Options::NONE)
 					.unwrap();
 			}
 			let mut expected = checkpoints;
@@ -2162,12 +2191,6 @@ mod tests {
 						.sync
 						.chain
 						.get_block_header(&hash)
-						.unwrap_err()
-						.is_not_found());
-					assert!(f
-						.sync
-						.chain
-						.get_header_progress_time(&hash)
 						.unwrap_err()
 						.is_not_found());
 				}
@@ -2313,18 +2336,16 @@ mod tests {
 				100,
 			)))),
 		};
-		let state = SyncState::new();
+		let state = NodeSyncStatus::new(false);
 		// Seven existing headers must display 0%, then the baseline stays fixed.
 		for current_height in [7, 8] {
 			f.sync
 				.chain
-				.sync_block_headers(&headers[..current_height], Options::NONE, 1)
+				.sync_block_headers(&headers[..current_height], Options::NONE)
 				.unwrap();
-			f.sync
-				.request(&f.peers, &state, &f.scores, &snapshot, 100)
-				.unwrap();
+			f.sync.request(&f.peers, &state, &snapshot, 100).unwrap();
 			assert_eq!(
-				state.status(),
+				state.get_status(),
 				SyncStatus::HeaderSync {
 					start_height: 7,
 					current_height: current_height as u64,
@@ -2353,20 +2374,20 @@ mod tests {
 				task,
 				addr(1),
 				Instant::now(),
-				Duration::from_secs(pibd_params::PIBD_REQUESTS_TIMEOUT_SECS as u64),
+				Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 			);
 		}
 		download.tasks[1]
 			.receive(&last, 0, 513, context_id)
 			.unwrap();
 		*f.sync.download.lock() = Some(download);
-		f.sync.apply_ready_tasks(&f.scores).unwrap();
+		f.sync.apply_ready_tasks().unwrap();
 		assert_eq!(f.sync.chain.header_head().unwrap().height, 0);
 		// Completing the missing front range also makes the already-buffered tail applicable.
 		f.sync.download.lock().as_mut().unwrap().tasks[0]
 			.receive(&valid[..512], 0, 513, context_id)
 			.unwrap();
-		f.sync.apply_ready_tasks(&f.scores).unwrap();
+		f.sync.apply_ready_tasks().unwrap();
 		assert_eq!(f.sync.chain.header_head().unwrap().height, 513);
 		assert!(f.sync.download.lock().as_ref().unwrap().tasks.is_empty());
 		assert_eq!(f.sync.chain.get_header_by_height(513).unwrap(), valid[512]);
@@ -2411,7 +2432,7 @@ mod tests {
 			*f.sync.download.lock() = None;
 			let response = f
 				.sync
-				.request(&f.peers, &SyncState::new(), &f.scores, &snapshot, 1024)
+				.request(&f.peers, &NodeSyncStatus::new(false), &snapshot, 1024)
 				.unwrap();
 			assert_eq!(response.response, SyncRequestResponses::HeadersPibdReady);
 			assert!(f.sync.download.lock().is_none());

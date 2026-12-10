@@ -37,7 +37,6 @@ pub use dirs;
 pub use easy_jsonrpc_mwc;
 pub use enum_primitive;
 pub use env_logger;
-pub use filetime;
 pub use fs2;
 pub use futures;
 pub use hex;
