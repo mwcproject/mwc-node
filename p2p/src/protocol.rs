@@ -331,77 +331,24 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::Headers(data) => {
-				let mut tr = tracker.write();
-
-				// Each locator alternative is tracked separately. Matching one intentionally
-				// leaves the unused alternatives in the bounded LRU cache; later insertions
-				// eventually evict them. We do not explicitly clean up the whole locator.
-				let match_response = match data.headers.first() {
-					Some(h) => {
-						if data.remaining > 0 {
-							// partial response
-							match tr
-								.report_p2p_partial_response(TrackerMessage::Headers(h.prev_hash))
-							{
-								Some(start) => {
-									// registeting the next event with original stating time
-									if let Some(h) = data.headers.last() {
-										let hash = h
-											.hash(self.server.get_context_id())
-											.map_err(mwc_chain::Error::from)?;
-										tr.report_p2p_partial_request(
-											TrackerMessage::Headers(hash),
-											start,
-										);
-									}
-									true
-								}
-								None => {
-									tr.add_event(
-										EventType::Error("Unexpected Headers message".into())
-											.into(),
-										&peer_info.addr,
-									);
-									false
-								}
-							}
-						} else {
-							// Last package with headers must be finally reported well
-							if !tr.report_p2p_response(TrackerMessage::Headers(h.prev_hash)) {
-								tr.add_event(
-									EventType::Error("Unexpected Headers message".into()).into(),
-									&peer_info.addr,
-								);
-								false
-							} else {
-								true
-							}
-						}
-					}
-					None => {
-						// Intentional policy: we request headers from peers advertising greater
-						// total difficulty, so we expect them to provide some headers. An empty
-						// response therefore receives a penalty under that assumption.
-						tr.add_event(
-							EventType::Error("Empty Headers message".into()).into(),
-							&peer_info.addr,
-						);
-						false
-					}
+				let (Some(first), Some(last)) = (data.headers.first(), data.headers.last()) else {
+					peer.report_event(EventType::Error("Empty Headers message".into()));
+					return Ok(Consumed::None);
 				};
-				drop(tr);
-
-				if match_response {
+				let next = if data.remaining > 0 {
+					Some(
+						last.hash(self.server.get_context_id())
+							.map_err(mwc_chain::Error::from)?,
+					)
+				} else {
+					None
+				};
+				let matched =
+					tracker
+						.write()
+						.report_headers_response(first.prev_hash, next, &peer_info.addr);
+				if matched {
 					adapter.headers_received(&data.headers, data.remaining, &peer)?;
-				} else if let Some(first) = data.headers.first() {
-					info!(
-						"Unmatched Headers fragment from {}, first height {}, prev {}, count {}, remaining {}",
-						peer_info.addr,
-						first.height,
-						first.prev_hash,
-						data.headers.len(),
-						data.remaining
-					);
 				}
 				Consumed::None
 			}
@@ -523,7 +470,7 @@ impl MessageHandler for Protocol {
 			// a requested segment, log the failure and let the peer retry or fall
 			// back through normal sync. Bad received segments are reported to state
 			// sync where peers are penalized, so keep this protocol layer coarse and
-			// only split out cases that need a response, such as archive mismatch.
+			// handle archive mismatches and oversized requests explicitly.
 			Message::StartHeadersHashRequest(sm_req) => {
 				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(400));
 				debug!(
@@ -591,7 +538,9 @@ impl MessageHandler for Protocol {
 			}
 			Message::StartHeadersHashResponse(sm_req) => {
 				let mut tr = tracker.write();
-				let match_response = if !tr.report_p2p_response(TrackerMessage::StartHeadersHash) {
+				let match_response = if !tr
+					.report_p2p_response(TrackerMessage::StartHeadersHash(sm_req.archive_height))
+				{
 					tr.add_event(
 						EventType::Error("Unexpected StartHeadersHash message".into()).into(),
 						&peer_info.addr,
@@ -852,6 +801,11 @@ impl MessageHandler for Protocol {
 							block_extra,
 						)?)
 					}
+					Err(e @ mwc_chain::Error::OversizedSegmentRequest(..)) => {
+						let reason = format!("GetOutputSegment {}: {}", identifier, e);
+						adapter.ban_peer(&peer_info.addr, ReasonForBan::BadRequest, &reason)?;
+						Consumed::Disconnect
+					}
 					Err(e) => {
 						warn!(
 							"Failed to process GetOutputSegment for block_hash={} and identifier={:?}. Error: {}",
@@ -889,6 +843,11 @@ impl MessageHandler for Protocol {
 							self.server.get_context_id(),
 							block_extra,
 						)?)
+					}
+					Err(e @ mwc_chain::Error::OversizedSegmentRequest(..)) => {
+						let reason = format!("GetRangeProofSegment {}: {}", identifier, e);
+						adapter.ban_peer(&peer_info.addr, ReasonForBan::BadRequest, &reason)?;
+						Consumed::Disconnect
 					}
 					Err(e) => {
 						warn!(

@@ -33,20 +33,20 @@ regex = "1.12"
 serial_test = "4.0"
 
 # Tor / Arti onion-service stack used by `p2p/src/tor/*` and the Tor playground.
-arti_client = { package = "arti-client", version = "0.48", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-service", "onion-service-client", "pt-client", "keymgr", "ephemeral-keystore", "experimental-api"] }
+arti_client = { package = "arti-client", version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-service", "onion-service-client", "pt-client", "keymgr", "ephemeral-keystore", "experimental-api"] }
 safelog = "0.10"
-tor_cell = { package = "tor-cell", version = "0.48.0" }
-tor_config = { package = "tor-config", version = "0.48.0" }
-tor_error = { package = "tor-error", version = "0.48.0" }
-tor_hscrypto = { package = "tor-hscrypto", version = "0.48.0" }
-tor_hsservice = { package = "tor-hsservice", version = "0.48.0" }
-tor_keymgr = { package = "tor-keymgr", version = "0.48.0" }
-tor_llcrypto = { package = "tor-llcrypto", version = "0.48.0" }
-tor_proto = { package = "tor-proto", version = "0.48.0", features = ["stream-ctrl"] }
-tor_rtcompat = { package = "tor-rtcompat", version = "0.48.0", default-features = false, features = ["tokio", "rustls"] }
+tor_cell = { package = "tor-cell", version = "0.49.0" }
+tor_config = { package = "tor-config", version = "0.49.0" }
+tor_error = { package = "tor-error", version = "0.49.0" }
+tor_hscrypto = { package = "tor-hscrypto", version = "0.49.0" }
+tor_hsservice = { package = "tor-hsservice", version = "0.49.0" }
+tor_keymgr = { package = "tor-keymgr", version = "0.49.0" }
+tor_llcrypto = { package = "tor-llcrypto", version = "0.49.0" }
+tor_proto = { package = "tor-proto", version = "0.49.0", features = ["stream-ctrl"] }
+tor_rtcompat = { package = "tor-rtcompat", version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
 tracing = "0.1"
 tracing_subscriber = { package = "tracing-subscriber", version = "0.3", default-features = false, features = ["registry", "std"] }
-# Bundle SQLite for Windows; use 0.40.x within Arti 0.48's supported range.
+# Bundle SQLite for Windows; use 0.40.x within Arti 0.49's supported range.
 rusqlite = { version = "0.40", features = ["bundled"] }
 
 # Async runtimes and transport glue shared by Tor, REST, stratum, and p2p networking.

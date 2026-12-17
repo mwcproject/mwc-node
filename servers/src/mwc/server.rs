@@ -884,7 +884,7 @@ impl Server {
 
 	/// Stop the server.
 	pub fn stop(self) {
-		// A repeated shutdown is logged by update_status. Finish cleanup either way.
+		// Finish cleanup even if shutdown has already started.
 		let _ = self.sync_state.update_status(SyncStatus::Shutdown);
 		self.stop_state.stop();
 

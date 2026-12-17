@@ -241,6 +241,9 @@ pub enum Error {
 	/// Error from the core calls
 	#[error("Core error, {0}")]
 	CoreErr(#[from] core::Error),
+	/// Required leaves and positions alone exceed the serving payload limit.
+	#[error("Minimum PIBD segment payload {0} exceeds limit {1}")]
+	OversizedSegmentRequest(u64, u64),
 	/// Other issue with segment
 	#[error("Invalid segment: {0}")]
 	InvalidSegment(String),
@@ -359,6 +362,7 @@ impl Error {
 			| Error::SegmentError(_)
 			| Error::InvalidSegmentHeight
 			| Error::CoreErr(_)
+			| Error::OversizedSegmentRequest(_, _)
 			| Error::InvalidSegment(_)
 			| Error::InvalidBitmapRoot
 			| Error::InvalidHeadersRoot

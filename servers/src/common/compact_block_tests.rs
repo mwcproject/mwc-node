@@ -927,14 +927,10 @@ fn missing_ancestry_is_fetched_while_the_announced_body_is_pending() {
 			f.chain.header_head().unwrap().last_block_h,
 			child.hash(f.context).unwrap()
 		);
-		// An early full body was discarded. A header announcement already
-		// requested the child, so PeerSync only needs to request the parent.
+		// PeerSync schedules both missing bodies, even when the announcement
+		// already triggered a request for the child on this connection.
 		f.manager.sync_request(&f.peers).unwrap();
-		if full_block {
-			assert_messages(&receiver, &[Type::GetBlock; 2]);
-		} else {
-			assert_messages(&receiver, &[Type::GetBlock]);
-		}
+		assert_messages(&receiver, &[Type::GetBlock; 2]);
 		assert!(f.peers.block_received(&mut f.secp, parent, &peer).unwrap());
 		f.manager.sync_request(&f.peers).unwrap();
 		assert_eq!(f.chain.head().unwrap().height, 4);

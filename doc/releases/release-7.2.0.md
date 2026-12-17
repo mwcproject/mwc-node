@@ -6,7 +6,7 @@
 - Rework header, block and PIBD synchronization to verify that data from peers advances the blockchain and ban dishonest peers.
 - Add `testmempoolaccept` RPC to check unsigned transaction metadata, dependencies and timelocks without publishing transactions.
 - Replace `webtunnel_bridge` with `tor_bridge` for custom bridges, transports and SOCKS/HTTP proxies. Tor connects directly by default; transport helpers must be installed separately.
-- Upgrade Arti (Tor embedded client) to latest 0.48.
+- Upgrade the embedded Tor client to Arti 0.49.0.
 
 ## Fixed issues
 

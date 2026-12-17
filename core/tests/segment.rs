@@ -231,7 +231,7 @@ fn segment_from_pmmr_bitmap_applies_size_limit_after_pruning() {
 	let root = mmr.root().unwrap();
 	let result_size_limit = 40;
 
-	// The two physical leaves require 48 bytes in the temporary copy, but the
+	// The two physical leaves would require 48 bytes, but the
 	// fully pruned result contains one 40-byte hash entry and must be accepted.
 	let bitmap = Bitmap::new();
 	let segment =
@@ -260,7 +260,7 @@ fn segment_from_pmmr_accepts_sparse_h10_result_at_twice_pibd_limit() {
 	let root = mmr.root().unwrap();
 
 	// Match RangeProof PMMR accounting: 683 bytes per leaf plus its position.
-	// A dense temporary copy exceeds the 2x PIBD limit, while the sparse
+	// A dense segment exceeds the 2x PIBD limit, while the sparse
 	// resulting segment remains comfortably below it.
 	let rangeproof_leaf_size = 683;
 	let twice_pibd_limit = 2 * 256 * 1034;
@@ -276,6 +276,72 @@ fn segment_from_pmmr_accepts_sparse_h10_result_at_twice_pibd_limit() {
 	)
 	.unwrap();
 	segment.validate(0, mmr_size, Some(&bitmap), &root).unwrap();
+}
+
+#[test]
+fn prunable_builder_skips_empty_subtrees_and_stops_at_payload_limit() {
+	use mwc_core::core::hash::DefaultHashable;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	// VecBackend calls as_elmt when reading the stored leaf data.
+	static READS: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Clone, Debug)]
+	struct CountedLeaf(TestElem);
+
+	impl DefaultHashable for CountedLeaf {}
+
+	impl ser::Writeable for CountedLeaf {
+		fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+			self.0.write(writer)
+		}
+	}
+
+	impl ser::PMMRable for CountedLeaf {
+		type E = TestElem;
+
+		fn as_elmt(&self) -> Result<Self::E, ser::Error> {
+			READS.fetch_add(1, Ordering::Relaxed);
+			Ok(self.0)
+		}
+
+		fn elmt_size() -> Option<u16> {
+			TestElem::elmt_size()
+		}
+	}
+
+	let id = SegmentIdentifier::new(10, 0);
+	let mut backend = pmmr::VecBackend::new(0);
+	let mut mmr = pmmr::PMMR::new(&mut backend);
+	for i in 0..1024 {
+		mmr.push(&CountedLeaf(TestElem([0, 0, 0, i]))).unwrap();
+	}
+	let source = mmr.readonly_pmmr();
+	let mut bitmap = Bitmap::new();
+	bitmap.add(511);
+	READS.store(0, Ordering::Relaxed);
+	let segment =
+		Segment::<TestElem>::from_pmmr(id, &source, Some(&bitmap), 16, usize::MAX).unwrap();
+	assert_eq!(READS.load(Ordering::Relaxed), 2);
+	assert_eq!(segment.leaf_iter().count(), 2);
+	assert_eq!(segment.hash_iter().count(), 9);
+	segment
+		.validate(
+			0,
+			source.unpruned_size(),
+			Some(&bitmap),
+			&source.root().unwrap(),
+		)
+		.unwrap();
+
+	// With all leaves live, the second leaf exceeds a one-leaf budget.
+	bitmap.add_range(0..1024);
+	READS.store(0, Ordering::Relaxed);
+	assert!(matches!(
+		Segment::<TestElem>::from_pmmr(id, &source, Some(&bitmap), 16, 24),
+		Err(SegmentError::SegmentSizeAboveLimit)
+	));
+	assert!(READS.load(Ordering::Relaxed) <= 2);
 }
 
 #[test]
@@ -464,4 +530,178 @@ fn unprunable_mmr() {
 #[test]
 fn unprunable_mmr_2618() {
 	test_unprunable_size(10, 2618);
+}
+
+mod prunable_equivalence {
+	use super::*;
+	use mwc_crates::rand::{rngs::StdRng, RngExt, SeedableRng};
+
+	type Source<'a> = pmmr::ReadonlyPMMR<'a, TestElem, pmmr::VecBackend<TestElem>>;
+	const LEAF_SIZE: usize = 16;
+
+	// Test-only reference for the previous copy, prune, compact and extract
+	// algorithm. Return the payload charged before redundant hashes were trimmed.
+	fn legacy_segment(
+		source: &Source<'_>,
+		id: SegmentIdentifier,
+		bitmap: &Bitmap,
+	) -> (Segment<TestElem>, usize) {
+		let size = source.unpruned_size();
+		let (first, last) = id.segment_pos_range(size).unwrap();
+		let mut backend = pmmr::VecBackend::new(0);
+		let mut copy = pmmr::PMMR::new(&mut backend);
+		copy.update_index_offset(first);
+		let mut prune = Vec::new();
+		for pos in first..=last {
+			if let Some(data) = source.get_data_from_file(pos).unwrap() {
+				copy.push(&data).unwrap();
+				let leaf = pmmr::pmmr_leaf_to_insertion_index(pos).unwrap() as u32;
+				if !bitmap.contains(leaf) && !bitmap.contains(leaf ^ 1) && pos != size - 1 {
+					prune.push(pos - first);
+				}
+			} else if pos - first >= copy.size() {
+				if let Some(hash) = source.get_from_file(pos).unwrap() {
+					copy.push_pruned_subtree(hash, pos - first).unwrap();
+				}
+			}
+		}
+		for pos in prune {
+			assert!(copy.prune(pos).unwrap());
+		}
+		let copy_size = copy.size();
+		backend.compact(true).unwrap();
+		let copy = pmmr::ReadonlyPMMR::at(&backend, copy_size);
+		let (mut hash_pos, mut hashes) = (Vec::new(), Vec::new());
+		let (mut leaf_pos, mut data) = (Vec::new(), Vec::new());
+		for pos in 0..copy_size {
+			if let Some(leaf) = copy.get_data(pos).unwrap() {
+				leaf_pos.push(first + pos);
+				data.push(leaf);
+			} else if let Some(hash) = copy.get_from_file(pos).unwrap() {
+				hash_pos.push(first + pos);
+				hashes.push(hash);
+			}
+		}
+		let charged = data.len() * (LEAF_SIZE + 8) + hashes.len() * (32 + 8);
+
+		// A fully compacted segment borrows its first available ancestor.
+		// This hash was outside the payload accounting in the old builder.
+		let branch = pmmr::family_branch(last, size).unwrap();
+		let mut start = last;
+		if data.is_empty() && hashes.is_empty() {
+			for &(parent, _) in &branch {
+				if let Some(hash) = source.get_from_file(parent).unwrap() {
+					hash_pos.push(parent);
+					hashes.push(hash);
+					start = parent;
+					break;
+				}
+			}
+		}
+
+		// Derive the proof independently using the public PMMR API.
+		let mut proof = Vec::new();
+		for &(parent, sibling) in &branch {
+			if parent > start {
+				proof.push(source.get_from_file(sibling).unwrap().unwrap());
+			}
+		}
+		let peak = branch.last().map(|&(pos, _)| pos).unwrap_or(last);
+		proof.extend(source.bag_the_rhs(peak).unwrap());
+		for pos in pmmr::peaks(size).unwrap().into_iter().rev() {
+			if pos < first {
+				proof.push(source.get_peak_from_file(pos).unwrap().unwrap());
+			}
+		}
+		let mut bytes = (proof.len() as u64).to_be_bytes().to_vec();
+		for hash in proof {
+			bytes.extend_from_slice(hash.as_ref());
+		}
+		let proof = ser::deserialize_default::<SegmentProof, _>(0, &mut &bytes[..], true).unwrap();
+		let segment = Segment::from_parts(id, hash_pos, hashes, leaf_pos, data, proof).unwrap();
+		// Validation performs the same trimming as the old builder.
+		let segment = segment
+			.validate(0, size, Some(bitmap), &source.root().unwrap())
+			.unwrap();
+		(segment, charged)
+	}
+
+	fn compare(source: &Source<'_>, bitmap: &Bitmap, id: SegmentIdentifier, case: &str) {
+		let (expected, limit) = legacy_segment(source, id, bitmap);
+		let build =
+			|limit| Segment::<TestElem>::from_pmmr(id, source, Some(bitmap), LEAF_SIZE, limit);
+		let actual = build(limit).unwrap_or_else(|e| panic!("{} {} at {}: {}", case, id, limit, e));
+		let serialize = |segment: &Segment<TestElem>| {
+			ser::ser_vec(0, segment, ser::ProtocolVersion(1), true).unwrap()
+		};
+		assert_eq!(serialize(&actual), serialize(&expected), "{} {}", case, id);
+		actual
+			.validate(
+				0,
+				source.unpruned_size(),
+				Some(bitmap),
+				&source.root().unwrap(),
+			)
+			.unwrap();
+		if limit > 0 {
+			assert!(
+				matches!(build(limit - 1), Err(SegmentError::SegmentSizeAboveLimit)),
+				"{} {} should reject limit {}",
+				case,
+				id,
+				limit - 1
+			);
+		}
+	}
+
+	#[test]
+	fn matches_legacy_across_fill_ratios_and_compaction_states() {
+		// Three smaller peaks follow the first 128 leaves, ending on an unpaired leaf.
+		const N: u32 = 141;
+		let mut rng = StdRng::seed_from_u64(0x51_47_4d_54);
+		let mut backend = pmmr::VecBackend::new(0);
+		let mut full = pmmr::PMMR::new(&mut backend);
+		for _ in 0..N {
+			full.push(&TestElem(rng.random())).unwrap();
+		}
+		let full = full.readonly_pmmr();
+
+		for fill in [0, 2, 20, 50, 90, 100] {
+			let mut bitmap = Bitmap::new();
+			for i in 0..N {
+				if rng.random_range(0..100) < fill {
+					bitmap.add(i);
+				}
+			}
+
+			// Replace empty eight-leaf subtrees by their root alone, so even
+			// get_data_from_file cannot recover the compacted leaves.
+			let mut compact_backend = pmmr::VecBackend::new(0);
+			let mut compact = pmmr::PMMR::new(&mut compact_backend);
+			for first in (0..N).step_by(8) {
+				let end = (first + 8).min(N);
+				if end - first == 8 && bitmap.range_cardinality(first..end) == 0 {
+					let pos = pmmr::insertion_to_pmmr_index(u64::from(end - 1)).unwrap() + 3;
+					compact
+						.push_pruned_subtree(full.get_from_file(pos).unwrap().unwrap(), pos)
+						.unwrap();
+				} else {
+					for i in first..end {
+						let pos = pmmr::insertion_to_pmmr_index(u64::from(i)).unwrap();
+						compact.push(&full.get_data(pos).unwrap().unwrap()).unwrap();
+					}
+				}
+			}
+			let compact = compact.readonly_pmmr();
+			assert_eq!(compact.root().unwrap(), full.root().unwrap());
+			for (source, state) in [(&full, "full"), (&compact, "compact")] {
+				let case = format!("fill={}%, source={}", fill, state);
+				for height in [0, 2, 3, 5, 7, 8] {
+					for idx in 0..u64::from(N).div_ceil(1 << height) {
+						compare(source, &bitmap, SegmentIdentifier { height, idx }, &case);
+					}
+				}
+			}
+		}
+	}
 }

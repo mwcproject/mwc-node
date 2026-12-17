@@ -18,7 +18,7 @@
 use crate::tracker_message::TrackerMessage;
 use crate::PeerAddr;
 use mwc_core::core::hash::Hash;
-use mwc_crates::log::{debug, error, info, warn};
+use mwc_crates::log::{debug, info, warn};
 use mwc_crates::lru::LruCache;
 use mwc_util::RateCounter;
 use std::collections::VecDeque;
@@ -122,6 +122,17 @@ impl From<EventType> for Event {
 	}
 }
 
+pub(crate) const MAX_REQUEST_TIMEOUT: Duration =
+	Duration::from_secs(mwc_chain::pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
+
+const REQUEST_LIMIT: usize = 100;
+
+struct RequestInfo {
+	last_request: Instant,
+	outstanding: u32,
+	answered: bool,
+}
+
 pub struct Tracker {
 	state: State,
 
@@ -142,7 +153,7 @@ pub struct Tracker {
 	peer_events: VecDeque<Event>,
 
 	// Tracking for p2p messages
-	p2p_requests: LruCache<TrackerMessage, Instant>,
+	p2p_requests: LruCache<TrackerMessage, RequestInfo>,
 }
 
 impl Tracker {
@@ -156,7 +167,7 @@ impl Tracker {
 			latency_run: Latency::new(),
 			received_by_hash: LruCache::new(NonZeroUsize::new(100).unwrap()),
 			peer_events: VecDeque::new(),
-			p2p_requests: LruCache::new(NonZeroUsize::new(100).unwrap()),
+			p2p_requests: LruCache::new(NonZeroUsize::new(REQUEST_LIMIT).unwrap()),
 		}
 	}
 
@@ -177,53 +188,78 @@ impl Tracker {
 	}
 
 	pub fn report_p2p_request(&mut self, request: TrackerMessage) {
-		self.p2p_requests.put(request, Instant::now());
+		self.record_request(request, Instant::now());
 	}
 
-	/// Announcements and sync share one outstanding request per block on this peer.
-	pub(crate) fn start_block_request(&mut self, hash: Hash, timeout: Duration) -> bool {
-		let request = TrackerMessage::Block(hash);
-		if self
+	fn record_request(&mut self, request: TrackerMessage, now: Instant) -> &mut RequestInfo {
+		let entry = self
 			.p2p_requests
-			.peek(&request)
-			.is_some_and(|sent| sent.elapsed() < timeout)
-		{
+			.get_or_insert_mut(request, || RequestInfo {
+				last_request: now,
+				outstanding: 0,
+				answered: false,
+			});
+		entry.last_request = now;
+		entry.outstanding = entry.outstanding.saturating_add(1);
+		entry.answered = false;
+		entry
+	}
+
+	/// Whether a repeated announcement can rely on a recent unanswered request.
+	pub fn block_request_pending(&self, hash: Hash) -> bool {
+		let timeout = self.get_time_out(RequestType::Run, MAX_REQUEST_TIMEOUT);
+		self.p2p_requests
+			.peek(&TrackerMessage::Block(hash))
+			.is_some_and(|entry| !entry.answered && entry.last_request.elapsed() < timeout)
+	}
+
+	fn take_response(&mut self, request: TrackerMessage, next: Option<TrackerMessage>) -> bool {
+		let Some(entry) = self.p2p_requests.get_mut(&request) else {
 			return false;
+		};
+		let start = entry.last_request;
+		// Only a request sent once has an unambiguous latency.
+		let measure_latency = !entry.answered && entry.outstanding == 1;
+		entry.outstanding = entry.outstanding.saturating_sub(1);
+		entry.answered = true;
+		if entry.outstanding == 0 {
+			self.p2p_requests.pop(&request);
 		}
-		self.report_p2p_request(request);
+
+		if let Some(next) = next {
+			// Carry the original send time through to the final chunk.
+			self.record_request(next, start).answered = !measure_latency;
+		} else if measure_latency {
+			self.add_latency_duration(request.get_request_type(), start.elapsed());
+		}
 		true
 	}
 
-	pub fn report_p2p_partial_request(&mut self, request: TrackerMessage, start: Instant) {
-		self.p2p_requests.put(request, start);
+	pub(crate) fn report_p2p_response(&mut self, request: TrackerMessage) -> bool {
+		// A reply consumes an attempt even if its data fails validation.
+		// The adapter owns validation and ignores already completed work.
+		self.take_response(request, None)
 	}
 
-	pub fn report_p2p_response(&mut self, request: TrackerMessage) -> bool {
-		match self.p2p_requests.pop(&request) {
-			Some(start) => {
-				let latency = Instant::now().saturating_duration_since(start);
-				match u64::try_from(latency.as_millis()) {
-					Ok(l) => {
-						self.add_latency(l, request.get_request_type());
-						true
-					}
-					Err(_) => {
-						error!(
-							"Request {:?} latency {} ms is too high",
-							request,
-							latency.as_millis()
-						);
-						false
-					}
-				}
-			}
-			None => false,
+	/// Each chunk ends at the hash that the next chunk must extend.
+	pub(crate) fn report_headers_response(
+		&mut self,
+		prev: Hash,
+		next: Option<Hash>,
+		peer: &PeerAddr,
+	) -> bool {
+		let matched = self.take_response(
+			TrackerMessage::Headers(prev),
+			next.map(TrackerMessage::Headers),
+		);
+		// Count an unexpected message once, on its last chunk.
+		if !matched && next.is_none() {
+			self.add_event(
+				EventType::Error("Unexpected Headers message".into()).into(),
+				peer,
+			);
 		}
-	}
-
-	// Return starting time form the found request. Latency will not be reported
-	pub fn report_p2p_partial_response(&mut self, request: TrackerMessage) -> Option<Instant> {
-		self.p2p_requests.pop(&request)
+		matched
 	}
 
 	pub fn inc_received(&mut self, size: u64) {
@@ -536,7 +572,7 @@ mod tests {
 		let Some(start) = start else {
 			return;
 		};
-		tr.report_p2p_partial_request(TrackerMessage::Transaction(hash), start);
+		tr.record_request(TrackerMessage::Transaction(hash), start);
 		assert!(!tr.report_p2p_response(TrackerMessage::Block(hash)));
 		assert!(!tr.report_p2p_response(TrackerMessage::Transaction(Hash::from_vec(&[2; 32]))));
 		assert_eq!(tr.p2p_requests.len(), 1);
@@ -549,61 +585,87 @@ mod tests {
 	}
 
 	#[test]
-	fn partial_headers_preserve_start_and_record_latency_only_on_completion() {
-		// Move a header request to its continuation hash without recording a
-		// sample. Completion must measure from the original request timestamp.
+	fn header_latency_is_recorded_on_the_last_fragment() {
 		let mut tr = Tracker::new();
+		let peer = PeerAddr::Ip(([127, 0, 0, 1], 3414).into());
 		let first = Hash::from_vec(&[1; 32]);
-		let next = Hash::from_vec(&[2; 32]);
-		let start = Instant::now().checked_sub(Duration::from_secs(2));
-		assert!(start.is_some());
-		let Some(start) = start else {
-			return;
-		};
-		tr.report_p2p_partial_request(TrackerMessage::Headers(first), start);
-		assert_eq!(
-			tr.report_p2p_partial_response(TrackerMessage::Headers(first)),
-			Some(start)
+		let next = Hash::from_vec(&[3; 32]);
+		tr.record_request(
+			TrackerMessage::Headers(first),
+			Instant::now() - Duration::from_secs(2),
 		);
-		assert_eq!(
-			tr.report_p2p_partial_response(TrackerMessage::Headers(first)),
-			None
-		);
+		assert!(tr.report_headers_response(first, Some(next), &peer));
 		assert!(tr.latency_run.history.is_empty());
-		tr.report_p2p_partial_request(TrackerMessage::Headers(next), start);
-		assert!(tr.report_p2p_response(TrackerMessage::Headers(next)));
+		assert!(tr.report_headers_response(next, None, &peer));
 		assert_eq!(tr.latency_run.history.len(), 1);
 		assert!(tr.latency_run.sum >= 2000);
+		assert!(!tr.report_headers_response(first, None, &peer));
+	}
+
+	#[test]
+	fn repeated_headers_count_messages_not_fragments() {
+		let mut tr = Tracker::new();
+		let peer = PeerAddr::Ip(([127, 0, 0, 1], 3414).into());
+		let hash = |i| Hash::from_vec(&[i; 32]);
+		for _ in 0..5 {
+			tr.report_p2p_request(TrackerMessage::Headers(hash(0)));
+		}
+		for reply in 0..6 {
+			for i in 0..16 {
+				let next = (i < 15).then(|| hash(i + 1));
+				assert_eq!(tr.report_headers_response(hash(i), next, &peer), reply < 5);
+			}
+			assert_eq!(tr.peer_events.len(), usize::from(reply == 5));
+		}
+		assert!(tr.latency_run.history.is_empty());
 		assert!(tr.p2p_requests.is_empty());
 	}
 
 	#[test]
-	fn block_request_can_be_retried_after_timeout_or_response() {
-		// Sharing a pending request preserves its original latency measurement.
-		// Expiration and receipt each allow a fresh request to this peer.
+	fn locator_and_continuation_share_the_same_counter() {
 		let mut tr = Tracker::new();
-		let hash = Hash::from_vec(&[42; 32]);
-		let timeout = Duration::from_secs(30);
-		assert!(tr.start_block_request(hash, timeout));
-		assert!(!tr.start_block_request(hash, timeout));
-		tr.report_p2p_partial_request(TrackerMessage::Block(hash), Instant::now() - timeout);
-		assert!(tr.start_block_request(hash, timeout));
-		assert!(tr.report_p2p_response(TrackerMessage::Block(hash)));
-		assert!(tr.start_block_request(hash, timeout));
+		let peer = PeerAddr::Ip(([127, 0, 0, 1], 3414).into());
+		let first = Hash::from_vec(&[1; 32]);
+		let next = Hash::from_vec(&[2; 32]);
+		tr.report_p2p_request(TrackerMessage::Headers(first));
+		tr.report_p2p_request(TrackerMessage::Headers(next));
+		assert!(tr.report_headers_response(first, Some(next), &peer));
+		assert!(tr.report_headers_response(next, None, &peer));
+		assert!(tr.report_headers_response(next, None, &peer));
+		assert!(!tr.report_headers_response(next, None, &peer));
 	}
 
 	#[test]
-	fn repeated_request_replaces_timestamp_without_adding_an_entry() {
-		// Register the same key again; the replacement timestamp must fall
-		// within the second call, and only one pending entry may remain.
+	fn block_request_can_be_retried_after_timeout_or_response() {
 		let mut tr = Tracker::new();
-		tr.report_p2p_request(TrackerMessage::PingPong);
-		let before = Instant::now();
-		tr.report_p2p_request(TrackerMessage::PingPong);
-		let after = Instant::now();
+		let hash = Hash::from_vec(&[42; 32]);
+		let timeout = Duration::from_secs(30);
+		tr.record_request(TrackerMessage::Block(hash), Instant::now() - timeout);
+		assert!(!tr.block_request_pending(hash));
+		tr.report_p2p_request(TrackerMessage::Block(hash));
+		assert!(tr.block_request_pending(hash));
+		assert!(tr.report_p2p_response(TrackerMessage::Block(hash)));
+		assert!(!tr.block_request_pending(hash));
+		assert!(tr.report_p2p_response(TrackerMessage::Block(hash)));
+		assert!(!tr.report_p2p_response(TrackerMessage::Block(hash)));
+	}
+
+	#[test]
+	fn repeated_requests_count_all_replies_even_after_timeout() {
+		let mut tr = Tracker::new();
+		tr.record_request(
+			TrackerMessage::PingPong,
+			Instant::now() - Duration::from_secs(120),
+		);
+		for _ in 0..REQUEST_LIMIT {
+			tr.report_p2p_request(TrackerMessage::PingPong);
+		}
 		assert_eq!(tr.p2p_requests.len(), 1);
-		let start = tr.report_p2p_partial_response(TrackerMessage::PingPong);
-		assert!(start.is_some_and(|time| time >= before && time <= after));
+		for _ in 0..=REQUEST_LIMIT {
+			assert!(tr.report_p2p_response(TrackerMessage::PingPong));
+		}
+		assert!(!tr.report_p2p_response(TrackerMessage::PingPong));
+		assert!(tr.latency_ping.history.is_empty());
 	}
 
 	#[test]
@@ -615,13 +677,8 @@ mod tests {
 			tr.report_p2p_request(TrackerMessage::Block(Hash::from_vec(&[value; 32])));
 		}
 		assert_eq!(tr.p2p_requests.len(), 100);
-		assert_eq!(
-			tr.report_p2p_partial_response(TrackerMessage::Block(Hash::from_vec(&[0; 32]))),
-			None
-		);
-		assert!(tr
-			.report_p2p_partial_response(TrackerMessage::Block(Hash::from_vec(&[100; 32])))
-			.is_some());
+		assert!(!tr.report_p2p_response(TrackerMessage::Block(Hash::from_vec(&[0; 32]))));
+		assert!(tr.report_p2p_response(TrackerMessage::Block(Hash::from_vec(&[100; 32]))));
 	}
 
 	#[test]
@@ -739,9 +796,7 @@ mod tests {
 			tr.get_average_latency(RequestType::Ping),
 			Some(Duration::from_millis(200))
 		);
-		assert!(tr
-			.report_p2p_partial_response(TrackerMessage::PingPong)
-			.is_some());
+		assert!(tr.report_p2p_response(TrackerMessage::PingPong));
 	}
 
 	#[test]

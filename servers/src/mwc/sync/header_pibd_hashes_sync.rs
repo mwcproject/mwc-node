@@ -1300,12 +1300,13 @@ mod task_tests {
 			.unwrap();
 		f.sync.tasks[0].request.as_mut().unwrap().expires_at = Instant::now();
 		f.schedule();
+		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		assert_eq!(
 			supplier
 				.tracker()
 				.read()
 				.get_average_latency(RequestType::Sync),
-			Some((previous_latency + Duration::from_secs(60)) / 2)
+			Some((previous_latency + timeout) / 2)
 		);
 		assert_eq!(f.sync.tasks[0].id, id);
 		assert!(f.sync.tasks[0].request.is_some());

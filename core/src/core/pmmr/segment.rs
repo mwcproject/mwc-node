@@ -16,7 +16,7 @@
 //! Segment of a PMMR.
 
 use crate::core::hash::Hash;
-use crate::core::pmmr::{self, Backend, ReadablePMMR, ReadonlyPMMR, VecBackend, PMMR};
+use crate::core::pmmr::{self, Backend, ReadablePMMR, ReadonlyPMMR};
 use crate::ser::{
 	Error, PMMRIndexHashable, PMMRable, Readable, Reader, Writeable, Writer, READ_VEC_SIZE_LIMIT,
 };
@@ -334,6 +334,26 @@ fn add_leaf_payload_size(segment_size: usize, leaf_size: usize) -> Result<usize,
 		})
 }
 
+// The legacy prunable scan included a final iteration past the last position,
+// so checking after each item preserves its exact size boundary.
+struct PrunablePayload {
+	size: usize,
+	limit: usize,
+	leaf_size: usize,
+}
+
+impl PrunablePayload {
+	fn add_leaf(&mut self) -> Result<(), SegmentError> {
+		self.size = add_leaf_payload_size(self.size, self.leaf_size)?;
+		check_segment_size_limit(self.size, self.limit)
+	}
+
+	fn add_hash(&mut self) -> Result<(), SegmentError> {
+		self.size = add_segment_payload_size(self.size, SEGMENT_HASH_PAYLOAD_SIZE)?;
+		check_segment_size_limit(self.size, self.limit)
+	}
+}
+
 impl<T> Segment<T> {
 	/// Creates an empty segment
 	fn empty(identifier: SegmentIdentifier) -> Self {
@@ -526,136 +546,17 @@ where
 		}
 
 		let (segment_first_pos, segment_last_pos) = segment.segment_pos_range(mmr_size)?;
-		let mmr_last_pos = mmr_size.checked_sub(1).ok_or_else(|| {
-			SegmentError::DataOverflow(format!("Segment::from_pmmr, mmr_size={}", mmr_size))
-		})?;
-
-		// Segment validity is defined by payload size, not by an independent
-		// height/range cap. Large sparse bitmap segments are valid protocol data,
-		// so keep segment_size_limit as the only size criterion here.
-		// Note, we can estimate size (segment_size_limit) after the prune step
-		// only!!! Temporary segment can be much larger, so we can't apply size limit logic to it.
 		if let Some(bitmap) = bitmap {
-			// Build a temporary segment copy and prune it before applying the result
-			// size limit. The temporary representation depends on the serving node's
-			// local compaction state and is not part of the resulting segment payload.
-			let mut segm_copy_data: VecBackend<T> = VecBackend::new(pmmr.get_context_id());
-			let mut segm_copy = PMMR::new(&mut segm_copy_data);
-			segm_copy.update_index_offset(segment_first_pos);
-
-			// Construct the temporary segment in memory.
-			let mut prune_pos = Vec::new();
-			for pos0 in segment_first_pos..=segment_last_pos {
-				if pmmr::is_leaf(pos0) {
-					let keeping = bitmap_keeps_leaf(pos0, mmr_last_pos, bitmap)?;
-					match pmmr.get_data_from_file(pos0)? {
-						Some(data) => {
-							let data = T::from(data);
-							segm_copy.push(&data).map_err(|e| {
-								SegmentError::GenericError(format!(
-									"Unable to build a segment, {}",
-									e
-								))
-							})?;
-
-							if !keeping {
-								prune_pos.push(pos0);
-							}
-							continue;
-						}
-						None if keeping => return Err(SegmentError::MissingLeaf(pos0)),
-						None => {}
-					}
-				}
-				if let Some(hash) = pmmr.get_from_file(pos0)? {
-					let pos0_copy = pos0.checked_sub(segment_first_pos).ok_or_else(|| {
-						SegmentError::DataOverflow(format!(
-							"Segment::from_pmmr, pos0={} segment_first_pos={}",
-							pos0, segment_first_pos
-						))
-					})?;
-					if pos0_copy >= segm_copy.size() {
-						segm_copy
-							.push_pruned_subtree(hash, pos0_copy)
-							.map_err(|e| {
-								SegmentError::GenericError(format!(
-									"push_pruned_subtree error, {}",
-									e
-								))
-							})?;
-					}
-				}
-			}
-
-			// Pruning elements that wasn't in the bitmap. It is expected that some data might not be pruned
-			// Note: we need to insert all data first and prune after. Also, there is no prpone at the end of PIBD download
-			for ps in prune_pos {
-				let prune_pos = ps.checked_sub(segment_first_pos).ok_or_else(|| {
-					SegmentError::DataOverflow(format!(
-						"Segment::from_pmmr, ps={} segment_first_pos={}",
-						ps, segment_first_pos
-					))
-				})?;
-				let res = segm_copy.prune(prune_pos).map_err(|e| {
-					SegmentError::GenericError(format!("Unable to build a segment, {}", e))
-				})?;
-				if !res {
-					return Err(SegmentError::GenericError(format!(
-						"Unable to prune segment leaf {}",
-						prune_pos
-					)));
-				}
-			}
-
-			let copy_size = segm_copy.unpruned_size();
-
-			segm_copy_data.compact(true)?;
-
-			let mut segm_copy = PMMR::at(&mut segm_copy_data, copy_size);
-			segm_copy.update_index_offset(segment_first_pos);
-
-			// Now we can retry to build the segment from this local copy of PMMR
-			// Keep the legacy PIBD segment-size rule exactly as-is: check the accumulated
-			// leaf/hash payload at the start of each iteration with `>`, before adding
-			// the next item. This boundary behavior is part of consensus compatibility
-			// for segment selection, so proof bytes and the item that crosses the limit
-			// are intentionally not rejected here.
-			let mut segment_size = 0;
-			for pos0 in 0..=segm_copy.unpruned_size() {
-				check_segment_size_limit(segment_size, segment_size_limit)?;
-				if pmmr::is_leaf(pos0) {
-					if let Some(data) = segm_copy.get_data(pos0)? {
-						segment.leaf_data.push(T::from(data));
-						segment
-							.leaf_pos
-							.push(pos0.checked_add(segment_first_pos).ok_or_else(|| {
-								SegmentError::DataOverflow(format!(
-									"Segment::from_pmmr, pos0={} segment_first_pos={}",
-									pos0, segment_first_pos
-								))
-							})?);
-						segment_size = add_leaf_payload_size(segment_size, leaf_size)?;
-						continue;
-					}
-				}
-				if let Some(hash) = segm_copy.get_from_file(pos0)? {
-					segment.hashes.push(hash);
-					segment
-						.hash_pos
-						.push(pos0.checked_add(segment_first_pos).ok_or_else(|| {
-							SegmentError::DataOverflow(format!(
-								"Segment::from_pmmr, pos0={} segment_first_pos={}",
-								pos0, segment_first_pos
-							))
-						})?);
-					segment_size =
-						add_segment_payload_size(segment_size, SEGMENT_HASH_PAYLOAD_SIZE)?;
-				}
-			}
+			segment.collect_prunable_segment(
+				pmmr,
+				bitmap,
+				(segment_first_pos, segment_last_pos),
+				leaf_size,
+				segment_size_limit,
+			)?;
 		} else {
-			// Not prunable scenario
-			// Keep the legacy PIBD segment-size rule exactly as-is; see the bitmap
-			// branch above for why this is intentionally a pre-add `>` check.
+			// Non-prunable segments retain the legacy pre-add check. The final
+			// item can cross the limit if there is no subsequent position.
 			let mut segment_size = 0;
 			for pos0 in segment_first_pos..=segment_last_pos {
 				check_segment_size_limit(segment_size, segment_size_limit)?;
@@ -719,6 +620,91 @@ where
 		)?;
 
 		Ok(segment)
+	}
+
+	fn collect_prunable_segment<M: ReadablePMMR>(
+		&mut self,
+		pmmr: &M,
+		bitmap: &Bitmap,
+		(first, last): (u64, u64),
+		leaf_size: usize,
+		limit: usize,
+	) -> Result<(), SegmentError>
+	where
+		T: From<M::Item>,
+	{
+		let mut payload = PrunablePayload {
+			size: 0,
+			limit,
+			leaf_size,
+		};
+		let mmr_size = pmmr.unpruned_size();
+		if self.full_segment(mmr_size)? {
+			match self.collect_prunable_subtree(pmmr, bitmap, last, &mut payload) {
+				Ok(_) => (),
+				// Compaction can fold the entire segment into an ancestor.
+				// Leave it empty for the existing ancestor proof fallback.
+				Err(SegmentError::MissingHash(pos)) if pos == last => (),
+				Err(e) => return Err(e),
+			}
+		} else {
+			// A partial final segment consists of the remaining peaks. Visit
+			// them left to right to keep both position vectors sorted.
+			for peak in pmmr::peaks(mmr_size)? {
+				if (first..=last).contains(&peak) {
+					self.collect_prunable_subtree(pmmr, bitmap, peak, &mut payload)?;
+				}
+			}
+		}
+		Ok(())
+	}
+
+	// The return value indicates whether the old compacted PMMR stored this
+	// position, which affects how its parent was counted against the limit.
+	fn collect_prunable_subtree<M: ReadablePMMR>(
+		&mut self,
+		pmmr: &M,
+		bitmap: &Bitmap,
+		pos0: u64,
+		payload: &mut PrunablePayload,
+	) -> Result<bool, SegmentError>
+	where
+		T: From<M::Item>,
+	{
+		let mmr_size = pmmr.unpruned_size();
+		let mmr_last_pos = mmr_size.checked_sub(1).ok_or(SegmentError::NonExistent)?;
+		if let Some((left, right)) = pmmr::children(pos0)? {
+			if bitmap.range_cardinality(Self::subtree_leaf_range(pos0, mmr_size)?) != 0 {
+				let left_stored = self.collect_prunable_subtree(pmmr, bitmap, left, payload)?;
+				let right_stored = self.collect_prunable_subtree(pmmr, bitmap, right, payload)?;
+				// VecBackend::compact(true) removed a parent only if both
+				// children were still present. Other parent hashes counted
+				// toward the limit but were trimmed before serialization.
+				let stored = !(left_stored && right_stored);
+				if stored {
+					payload.add_hash()?;
+				}
+				return Ok(stored);
+			}
+		} else if bitmap_keeps_leaf(pos0, mmr_last_pos, bitmap)? {
+			let data = pmmr
+				.get_data_from_file(pos0)?
+				.ok_or(SegmentError::MissingLeaf(pos0))?;
+			payload.add_leaf()?;
+			self.leaf_pos.push(pos0);
+			self.leaf_data.push(T::from(data));
+			return Ok(true);
+		}
+
+		// No retained leaves. A single stored hash covers all descendants,
+		// regardless of whether the local backend has compacted them yet.
+		let hash = pmmr
+			.get_from_file(pos0)?
+			.ok_or(SegmentError::MissingHash(pos0))?;
+		payload.add_hash()?;
+		self.hash_pos.push(pos0);
+		self.hashes.push(hash);
+		Ok(true)
 	}
 }
 

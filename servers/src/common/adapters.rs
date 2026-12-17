@@ -1187,6 +1187,10 @@ where
 	fn request_announced_block(&self, peer: &mwc_p2p::Peer, hash: Hash, height: u64) {
 		let info = peer.get_info();
 		if peer.is_connected() && info.can_serve_block(self.context_id, height) {
+			// Only announcements defer to an existing request. PeerSync owns its deadlines.
+			if peer.tracker().read().block_request_pending(hash) {
+				return;
+			}
 			if let Err(e) = peer.send_block_request(hash) {
 				info!(
 					"Failed to request advertised block {} from {}: {}",

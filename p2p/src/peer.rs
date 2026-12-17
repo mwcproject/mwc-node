@@ -27,7 +27,7 @@ use crate::msg::{
 };
 use crate::protocol::Protocol;
 use crate::tor::tcp_data_stream::TcpDataStream;
-use crate::tracker::{RequestType, State, Tracker};
+use crate::tracker::{RequestType, State, Tracker, MAX_REQUEST_TIMEOUT};
 use crate::tracker_message::TrackerMessage;
 use crate::types::{Capabilities, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan};
 use mwc_chain;
@@ -98,20 +98,16 @@ impl Peer {
 
 	/// Record a timeout against the same request class used to set its deadline.
 	pub fn record_response_timeout(&self, request: RequestType) {
-		let maximum = Duration::from_secs(u64::from(
-			mwc_chain::pibd_params::SYNC_REQUESTS_TIMEOUT_SECS,
-		));
 		self.tracker
 			.write()
-			.add_latency_duration(request, maximum * 2);
+			.add_latency_duration(request, MAX_REQUEST_TIMEOUT);
 	}
 
 	/// Fix this budget when sending the request; partial responses do not renew it.
 	pub fn get_request_timeout(&self, request: RequestType) -> Duration {
-		let maximum = Duration::from_secs(u64::from(
-			mwc_chain::pibd_params::SYNC_REQUESTS_TIMEOUT_SECS,
-		));
-		self.tracker.read().get_time_out(request, maximum)
+		self.tracker
+			.read()
+			.get_time_out(request, MAX_REQUEST_TIMEOUT)
 	}
 
 	/// In-memory connection for cross-crate protocol/sync regression tests.
@@ -376,8 +372,13 @@ impl Peer {
 		self.tracker.write().set_state(State::Defunct);
 	}
 
-	/// Send a msg with given msg_type to our peer via the connection.
-	fn send<T: Writeable>(&self, msg: T, msg_type: Type) -> Result<(), Error> {
+	/// Queue a message and track its possible reply keys.
+	fn send<T: Writeable>(
+		&self,
+		msg: T,
+		msg_type: Type,
+		requests: impl IntoIterator<Item = TrackerMessage>,
+	) -> Result<(), Error> {
 		let connection = self.connection.lock();
 		let connection = match connection.as_ref() {
 			Some(PeerConnection::Active(connection)) if !connection.stop_handle.is_stopped() => {
@@ -397,7 +398,22 @@ impl Peer {
 			self.context_id,
 			self.get_info().is_block_extra(),
 		)?;
-		match connection.send_handle.send(msg) {
+		// Hold the tracker across the nonblocking enqueue so a fast response cannot
+		// arrive before registration. Failed sends leave no request outstanding.
+		let mut requests = requests.into_iter().peekable();
+		let result = if requests.peek().is_some() {
+			let mut tracker = self.tracker.write();
+			let result = connection.send_handle.send(msg);
+			if result.is_ok() {
+				for request in requests {
+					tracker.report_p2p_request(request);
+				}
+			}
+			result
+		} else {
+			connection.send_handle.send(msg)
+		};
+		match result {
 			Ok(()) => Ok(()),
 			Err(e) => {
 				debug!(
@@ -419,16 +435,13 @@ impl Peer {
 			total_difficulty,
 			height,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::PingPong);
-		self.send(ping_msg, msg::Type::Ping)
+		self.send(ping_msg, msg::Type::Ping, Some(TrackerMessage::PingPong))
 	}
 
 	/// Send the ban reason before banning
 	pub fn send_ban_reason(&self, ban_reason: ReasonForBan) -> Result<(), Error> {
 		let ban_reason_msg = BanReason { ban_reason };
-		self.send(ban_reason_msg, msg::Type::BanReason).map(|_| ())
+		self.send(ban_reason_msg, msg::Type::BanReason, None)
 	}
 
 	pub fn send_compact_block(&self, b: &core::CompactBlock) -> Result<bool, Error> {
@@ -440,7 +453,7 @@ impl Peer {
 				block_hash,
 				self.get_info().addr
 			);
-			self.send(b, msg::Type::CompactBlock)?;
+			self.send(b, msg::Type::CompactBlock, None)?;
 			Ok(true)
 		} else {
 			debug!(
@@ -457,7 +470,7 @@ impl Peer {
 		let has_received = self.tracker.read().is_received_by_hash(&header_hash);
 		if !has_received {
 			debug!("Send header {} to {}", header_hash, self.get_info().addr);
-			self.send(bh, msg::Type::Header)?;
+			self.send(bh, msg::Type::Header, None)?;
 			Ok(true)
 		} else {
 			debug!(
@@ -473,7 +486,7 @@ impl Peer {
 		let has_received = self.tracker.read().is_received_by_hash(&h);
 		if !has_received {
 			debug!("Send tx kernel hash {} to {}", h, self.get_info().addr);
-			self.send(h, msg::Type::TransactionKernel)?;
+			self.send(h, msg::Type::TransactionKernel, None)?;
 			Ok(true)
 		} else {
 			debug!(
@@ -513,7 +526,7 @@ impl Peer {
 				tx.hash(self.context_id)?,
 				self.get_info().addr
 			);
-			self.send(tx, msg::Type::Transaction)?;
+			self.send(tx, msg::Type::Transaction, None)?;
 			Ok(true)
 		} else {
 			debug!(
@@ -534,17 +547,18 @@ impl Peer {
 			tx.hash(self.context_id)?,
 			self.get_info().addr
 		);
-		self.send(tx, msg::Type::StemTransaction)
+		self.send(tx, msg::Type::StemTransaction, None)
 	}
 
 	/// Sends a request for block headers from the provided block locator
 	pub fn send_header_request(&self, locator: Vec<Hash>) -> Result<(), Error> {
-		for h in &locator {
-			self.tracker
-				.write()
-				.report_p2p_request(TrackerMessage::Headers(h.clone()));
-		}
-		self.send(&Locator { hashes: locator }, msg::Type::GetHeaders)
+		let locator = Locator { hashes: locator };
+		// Track each possible starting hash. The LRU evicts unused alternatives.
+		self.send(
+			&locator,
+			msg::Type::GetHeaders,
+			locator.hashes.iter().copied().map(TrackerMessage::Headers),
+		)
 	}
 
 	pub fn send_tx_request(&self, h: Hash) -> Result<(), Error> {
@@ -553,20 +567,17 @@ impl Peer {
 			h,
 			self.get_info().addr
 		);
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::Transaction(h.clone()));
-		self.send(&h, msg::Type::GetTransaction)
+		self.send(
+			&h,
+			msg::Type::GetTransaction,
+			Some(TrackerMessage::Transaction(h)),
+		)
 	}
 
-	/// Ensure a request for this block is pending on this connection.
+	/// Queue a full block request. The caller decides when to retry.
 	pub fn send_block_request(&self, h: Hash) -> Result<(), Error> {
-		let timeout = self.get_request_timeout(RequestType::Run);
-		if !self.tracker.write().start_block_request(h, timeout) {
-			return Ok(());
-		}
 		debug!("Requesting block {} from peer {}.", h, self.get_info().addr);
-		if let Err(e) = self.send(&h, msg::Type::GetBlock) {
+		if let Err(e) = self.send(&h, msg::Type::GetBlock, Some(TrackerMessage::Block(h))) {
 			self.report_event(crate::EventType::Error(format!(
 				"Failed to request block {}: {}",
 				h, e
@@ -583,7 +594,7 @@ impl Peer {
 			h,
 			self.get_info().addr
 		);
-		self.send(&h, msg::Type::GetCompactBlock)
+		self.send(&h, msg::Type::GetCompactBlock, None)
 	}
 
 	pub fn send_peer_request(
@@ -597,14 +608,12 @@ impl Peer {
 			capab
 		};
 		trace!("Asking {} for more peers {:?}", self.get_info().addr, capab);
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::PeerAddrs);
 		self.send(
 			&GetPeerAddrs {
 				capabilities: capab,
 			},
 			msg::Type::GetPeerAddrs,
+			Some(TrackerMessage::PeerAddrs),
 		)
 	}
 
@@ -616,10 +625,11 @@ impl Peer {
 			hash
 		);
 		let hdr_data = ArchiveHeaderData { hash, height };
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::PibdSyncRequest(hdr_data.clone()));
-		self.send(&hdr_data, msg::Type::StartPibdSyncRequest)
+		self.send(
+			&hdr_data,
+			msg::Type::StartPibdSyncRequest,
+			Some(TrackerMessage::PibdSyncRequest(hdr_data.clone())),
+		)
 	}
 
 	pub fn send_start_headers_hash_sync_request(&self, archive_height: u64) -> Result<(), Error> {
@@ -628,12 +638,10 @@ impl Peer {
 			self.get_info().addr,
 			archive_height
 		);
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::StartHeadersHash);
 		self.send(
 			&HashHeadersData { archive_height },
 			msg::Type::StartHeadersHashRequest,
+			Some(TrackerMessage::StartHeadersHash(archive_height)),
 		)
 	}
 
@@ -653,10 +661,11 @@ impl Peer {
 			block_hash: headers_hash_root,
 			identifier,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::HeadersHashesSegment(request.clone()));
-		self.send(&request, msg::Type::GetHeadersHashesSegment)
+		self.send(
+			&request,
+			msg::Type::GetHeadersHashesSegment,
+			Some(TrackerMessage::HeadersHashesSegment(request.clone())),
+		)
 	}
 
 	pub fn send_bitmap_segment_request(
@@ -675,10 +684,11 @@ impl Peer {
 			block_hash: h,
 			identifier,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::OutputBitmapSegment(request.clone()));
-		self.send(&request, Type::GetOutputBitmapSegment)
+		self.send(
+			&request,
+			Type::GetOutputBitmapSegment,
+			Some(TrackerMessage::OutputBitmapSegment(request.clone())),
+		)
 	}
 
 	pub fn send_output_segment_request(
@@ -697,10 +707,11 @@ impl Peer {
 			block_hash: h,
 			identifier,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::OutputSegment(request.clone()));
-		self.send(&request, Type::GetOutputSegment)
+		self.send(
+			&request,
+			Type::GetOutputSegment,
+			Some(TrackerMessage::OutputSegment(request.clone())),
+		)
 	}
 
 	pub fn send_rangeproof_segment_request(
@@ -719,10 +730,11 @@ impl Peer {
 			block_hash: h,
 			identifier,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::RangeProofSegment(request.clone()));
-		self.send(&request, Type::GetRangeProofSegment)
+		self.send(
+			&request,
+			Type::GetRangeProofSegment,
+			Some(TrackerMessage::RangeProofSegment(request.clone())),
+		)
 	}
 
 	pub fn send_kernel_segment_request(
@@ -740,10 +752,11 @@ impl Peer {
 			block_hash: h,
 			identifier,
 		};
-		self.tracker
-			.write()
-			.report_p2p_request(TrackerMessage::KernelSegment(request.clone()));
-		self.send(&request, Type::GetKernelSegment)
+		self.send(
+			&request,
+			Type::GetKernelSegment,
+			Some(TrackerMessage::KernelSegment(request.clone())),
+		)
 	}
 
 	/// Stops the peer
@@ -967,19 +980,19 @@ mod tests {
 
 	#[test]
 	fn compact_block_relay_skips_its_supplier() {
-		// The protocol records a received compact hash before accepting its body.
-		// A later acceptance broadcast must not queue the compact block back to
-		// that same connection.
+		// Full blocks, compact blocks and headers share a block hash.
 		global::set_local_chain_type(global::ChainTypes::Mainnet);
 		let (peer, receiver) = Peer::connected_for_test(
 			test_peer(Direction::Outbound).info,
 			0,
 			Arc::new(DummyAdapter {}),
 		);
-		let compact = core::CompactBlock::from(core::Block::default(0)).unwrap();
-		let hash = compact.hash(0).unwrap();
+		let block = core::Block::default(0);
+		let hash = block.hash(0).unwrap();
+		let compact = core::CompactBlock::from(block).unwrap();
 		peer.tracker.write().add_received_by_hash(hash);
 		assert!(!peer.send_compact_block(&compact).unwrap());
+		assert!(!peer.send_header(&compact.header).unwrap());
 		assert_eq!(receiver.try_iter().count(), 0);
 	}
 
@@ -2300,11 +2313,39 @@ mod tests {
 	}
 
 	#[test]
+	fn repeated_header_sends_only_count_successful_enqueues() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let (peer, queue) = Peer::connected_for_test(
+			test_peer(Direction::Outbound).info,
+			0,
+			Arc::new(DummyAdapter {}),
+		);
+		let hash = Hash::from_vec(&[22; 32]);
+		let alternate = Hash::from_vec(&[23; 32]);
+		for _ in 0..3 {
+			peer.send_header_request(vec![hash, alternate]).unwrap();
+		}
+		assert_eq!(queue.len(), 3);
+		drop(queue);
+		assert!(peer.send_header_request(vec![hash, alternate]).is_err());
+		let mut tr = peer.tracker.write();
+		for prev in [hash, alternate] {
+			for _ in 0..3 {
+				assert!(tr.report_headers_response(prev, None, &peer.info.addr));
+			}
+			assert!(!tr.report_headers_response(prev, None, &peer.info.addr));
+		}
+	}
+
+	#[test]
 	fn failed_header_request_send_returns_error() {
 		let peer = test_peer(Direction::Outbound);
-		assert!(peer
-			.send_header_request(vec![Hash::from_vec(&[22])])
-			.is_err());
+		let hash = Hash::from_vec(&[22]);
+		assert!(peer.send_header_request(vec![hash]).is_err());
+		assert!(!peer
+			.tracker
+			.write()
+			.report_headers_response(hash, None, &peer.info.addr));
 	}
 
 	#[test]

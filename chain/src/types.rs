@@ -425,6 +425,10 @@ impl NodeSyncStatus {
 	pub fn update_status(&self, mut new_status: SyncStatus) -> Result<(), Error> {
 		use SyncStatus::*;
 		let mut current = self.status.write();
+		// A sync request already in flight can finish during shutdown.
+		if *current == Shutdown {
+			return Err(Error::Stopped);
+		}
 		let allowed = match new_status {
 			Initial => *current == Initial,
 			Shutdown | AwaitingPeers | NoSync => true,
@@ -443,7 +447,7 @@ impl NodeSyncStatus {
 			}
 			_ => !self.is_state_ready(),
 		};
-		if *current == Shutdown || !allowed {
+		if !allowed {
 			let error = Error::Other(format!(
 				"Invalid sync transition from {:?} to {:?}",
 				*current, new_status
@@ -501,7 +505,7 @@ impl NodeSyncStatus {
 
 #[cfg(test)]
 mod sync_progress_tests {
-	use super::{NodeSyncStatus, SyncStatus};
+	use super::{Error, NodeSyncStatus, SyncStatus};
 	use std::time::Duration;
 
 	#[test]
@@ -680,8 +684,9 @@ mod sync_progress_tests {
 	fn shutdown_rejects_late_updates_and_manual_reset() {
 		let state = NodeSyncStatus::new(false);
 		state.update_status(SyncStatus::Shutdown).unwrap();
-		assert!(state.update_status(SyncStatus::NoSync).is_err());
-		assert!(state.update_status(SyncStatus::AwaitingPeers).is_err());
+		for status in [SyncStatus::NoSync, SyncStatus::AwaitingPeers] {
+			assert!(matches!(state.update_status(status), Err(Error::Stopped)));
+		}
 		assert!(state.reset().is_err());
 		assert_eq!(state.get_status(), SyncStatus::Shutdown);
 		assert!(!state.is_state_ready());

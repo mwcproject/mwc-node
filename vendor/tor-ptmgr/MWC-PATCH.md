@@ -1,23 +1,17 @@
 # MWC tor-ptmgr patch
 
-This directory vendors `tor-ptmgr` 0.48.0 from crates.io, whose source commit is
-[`7c038125baef924a4bf287429c192c5af606f79c`](https://gitlab.torproject.org/tpo/core/arti/-/tree/7c038125baef924a4bf287429c192c5af606f79c/crates/tor-ptmgr).
+This directory vendors `tor-ptmgr` 0.49.0 from crates.io, whose source commit is
+[`1feb307b60d84e6e87d5477728d2465b785e2f42`](https://gitlab.torproject.org/tpo/core/arti/-/tree/1feb307b60d84e6e87d5477728d2465b785e2f42/crates/tor-ptmgr).
 
 ## Upgrade review
 
-The published 0.48.0 `src/ipc.rs` is byte-for-byte identical to 0.47.0.
-Upstream has not fixed quiet-child shutdown or reaping after forced termination.
-The manifest is refreshed from the published 0.48.0 crate, including the updated
-Tor and non-Tor dependencies. The new upstream lint declarations in `src/lib.rs`
-are also included. The existing process supervisor and quiet-child regression
-test remain necessary and are unchanged.
-
-See [the vendor review](../README.md) for the other patch removed during this
-upgrade.
+The published 0.49.0 `src/ipc.rs` is byte-for-byte identical to 0.48.0.
+The upgrade follows the upstream manifest and lint changes in `src/lib.rs`.
+The local process supervisor and quiet-child regression test remain unchanged.
 
 ## Problem
 
-Upstream 0.48.0 moves the `Child`, its `ChildStdin`, and its blocking stdout
+Upstream 0.49.0 moves the `Child`, its `ChildStdin`, and its blocking stdout
 reader into one OS thread. That thread notices that `AsyncPtChild` was dropped
 only when it tries to forward another stdout line into the disconnected channel.
 After PT negotiation, `webtunnelclient` is normally quiet while waiting for

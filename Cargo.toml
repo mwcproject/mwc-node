@@ -16,7 +16,7 @@ members = ["api", "chain", "config", "core", "keychain", "mwc_crates", "p2p", "s
 exclude = ["etc/gen_gen", "vendor/tor-ptmgr"]
 
 [patch.crates-io]
-# Arti 0.48 still leaves quiet PT children running after transport destruction.
+# Arti 0.49 still leaves quiet PT children running after transport destruction.
 # Keep the shutdown/reaping fix until it is released upstream; see vendor/README.md.
 tor-ptmgr = { path = "vendor/tor-ptmgr" }
 

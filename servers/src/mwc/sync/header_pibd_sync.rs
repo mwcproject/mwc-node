@@ -1060,7 +1060,7 @@ mod tests {
 						.tracker()
 						.read()
 						.get_average_latency(RequestType::Run),
-					Some(timeout * 2)
+					Some(timeout)
 				);
 			}
 		}
@@ -1146,7 +1146,7 @@ mod tests {
 			download.tasks[0].request.as_ref().unwrap().expires_at,
 			now + Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64)
 		);
-		// Even a shorter adaptive deadline incurs twice the configured maximum.
+		// A shorter adaptive deadline still records the configured maximum.
 		download.tasks[0].reset();
 		assign(&mut download.tasks[0], addr(1), now, retry_timeout);
 		download.tasks[0].request.as_mut().unwrap().supplier = Arc::downgrade(&supplier);
@@ -1156,12 +1156,9 @@ mod tests {
 				.tracker()
 				.read()
 				.get_average_latency(RequestType::Run),
-			Some(Duration::from_secs(32))
+			Some((Duration::from_secs(4) + timeout) / 2)
 		);
-		assert_eq!(
-			supplier.get_request_timeout(RequestType::Run),
-			Duration::from_secs(30)
-		);
+		assert_eq!(supplier.get_request_timeout(RequestType::Run), timeout);
 		// Extremely fast and slow samples must respect the minimum and configured maximum.
 		for _ in 0..15 {
 			supplier
@@ -1405,11 +1402,14 @@ mod tests {
 			request.expires_at = Instant::now();
 		}
 		f.sync.send_requests(&f.peers).unwrap();
-		assert_eq!(first.try_iter().count() + second.try_iter().count(), 1);
+		// At 15.1 s and 12 s both peers can start at task 0. The first peer
+		// has one free slot. The second can fill any unused capacity.
+		assert_eq!(first.try_iter().count(), 1);
+		assert_eq!(n2 + second.try_iter().count(), per_peer);
 		{
 			let state = f.sync.download.lock();
-			// The timed-out peer moves back; the faster peer is still at capacity.
-			assert!(state.as_ref().unwrap().tasks[0].request.is_none());
+			let retry = state.as_ref().unwrap().tasks[0].request.as_ref().unwrap();
+			assert!(retry.headers.is_empty());
 		}
 
 		// A stalled front task plus ready later tasks fill the memory window.
@@ -1467,19 +1467,21 @@ mod tests {
 		let mut download = HeaderPibdDownload::new(&hashes, hash(42), target, 0).unwrap();
 		download.agreed_peers = [addr(1), addr(2)].into_iter().collect();
 		let now = Instant::now();
+		let timeout_ms = u64::from(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS) * 1000;
 		download.tasks[0].request = Some(HeaderPibdTaskRequest {
 			peer: addr(2),
 			supplier: Arc::downgrade(&slow),
-			sent_at: now - Duration::from_secs(30),
+			sent_at: now - Duration::from_millis(timeout_ms),
 			expires_at: now,
 			headers: Vec::new(),
 		});
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
 		f.sync.send_requests(&f.peers).unwrap();
+		// The seven samples now include six 1 ms responses and one timeout.
 		assert_eq!(
 			slow.tracker().read().get_average_latency(RequestType::Run),
-			Some(Duration::from_millis(8572))
+			Some(Duration::from_millis((timeout_ms + 6) / 7))
 		);
 		assert_eq!(fast_messages.try_iter().count(), per_peer);
 		assert_eq!(slow_messages.try_iter().count(), 1);

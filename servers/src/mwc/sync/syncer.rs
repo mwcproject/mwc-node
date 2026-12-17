@@ -123,6 +123,9 @@ impl SyncRunner {
 			}
 			// Sync manager requests are the source of regular visible sync progress updates.
 			thread::sleep(time::Duration::from_millis(sleep_time));
+			if self.stop_state.is_stopped() {
+				return;
+			}
 
 			// Onle in a while let's dump the peers. Needed to understand how network is doing
 			if last_peer_dump.elapsed() > time::Duration::from_secs(60 * 20) {
@@ -155,6 +158,7 @@ impl SyncRunner {
 			// The coordinator completes PIBD before running regular header/body sync.
 			let sync_response = match self.sync_manager.sync_request(&self.peers) {
 				Ok(resp) => resp,
+				Err(mwc_chain::Error::Stopped) => return,
 				Err(e) => {
 					error!("Sync request error: {}", e);
 					continue;
@@ -221,10 +225,14 @@ impl SyncRunner {
 					for _ in 0..20 {
 						if !self.stop_state.is_stopped() {
 							thread::sleep(time::Duration::from_secs(1));
+							if self.stop_state.is_stopped() {
+								return;
+							}
 							match self.sync_manager.sync_request(&self.peers) {
 								Ok(response)
 									if response.response == SyncRequestResponses::SyncDone => {}
 								Ok(_) => break,
+								Err(mwc_chain::Error::Stopped) => return,
 								Err(error) => {
 									info!("Sync request failed; will retry: {}", error);
 									break;

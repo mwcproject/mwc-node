@@ -35,6 +35,7 @@ use std::time::Instant;
 // Accept alternate peer segment layouts, but do not let one request scan an
 // unbounded sparse prunable PMMR range before the payload limit is reached.
 const MAX_PRUNABLE_SEGMENT_SCAN_POSITIONS: u64 = 2_000_000;
+const PRUNABLE_PAYLOAD_LIMIT: usize = 2 * pibd_params::PIBD_MESSAGE_SIZE_LIMIT;
 const SEGMENT_POSITION_BYTES: usize = 8;
 
 fn segment_leaf_count(id: SegmentIdentifier, mmr_size: u64) -> Result<u64, Error> {
@@ -166,6 +167,31 @@ fn validate_prunable_segment_scan_span(
 	Ok(())
 }
 
+// Count only unspent leaves and their positions. Construction may also
+// require spent siblings and hashes, which we omit from this lower bound.
+fn validate_prunable_minimum(
+	id: SegmentIdentifier,
+	bitmap: &Bitmap,
+	leaf_size: usize,
+	limit: usize,
+) -> Result<(), Error> {
+	let start = id.leaf_offset()?;
+	let last = start
+		.checked_add(id.segment_capacity()? - 1)
+		.ok_or_else(|| Error::DataOverflow(format!("PIBD segment end for {}", id)))?;
+	let start = u32::try_from(start)
+		.map_err(|_| Error::DataOverflow(format!("PIBD bitmap start for {}", id)))?;
+	let leaves = bitmap.range_cardinality(start..=u32::try_from(last).unwrap_or(u32::MAX));
+	let minimum = leaf_size
+		.checked_add(SEGMENT_POSITION_BYTES)
+		.and_then(|bytes| leaves.checked_mul(bytes as u64))
+		.ok_or_else(|| Error::DataOverflow(format!("PIBD minimum payload for {}", id)))?;
+	if minimum > limit as u64 {
+		return Err(Error::OversizedSegmentRequest(minimum, limit as u64));
+	}
+	Ok(())
+}
+
 /// Cheaply validate a kernel segment request before initializing a Segmenter.
 pub fn validate_kernel_segment_request(
 	id: SegmentIdentifier,
@@ -232,7 +258,7 @@ pub struct Segmenter {
 	header_pmmr: Arc<RecursiveRwLock<VecBackend<Hash>>>,
 	txhashset: Arc<RecursiveRwLock<TxHashSet>>,
 	bitmap_snapshot: Arc<BitmapAccumulator>,
-	bitmap: Bitmap,
+	bitmap: Arc<Bitmap>,
 	header: BlockHeader,
 	requires_init_recovery: Arc<AtomicBool>,
 	state_generation: Arc<AtomicU64>,
@@ -277,7 +303,7 @@ impl Segmenter {
 			header_pmmr,
 			txhashset,
 			bitmap_snapshot: Arc::new(bitmap_snapshot),
-			bitmap,
+			bitmap: Arc::new(bitmap),
 			header,
 			requires_init_recovery,
 			state_generation,
@@ -401,12 +427,13 @@ impl Segmenter {
 		let leaf_size = OutputIdentifier::elmt_size()
 			.map(usize::from)
 			.ok_or_else(|| Error::Other("OutputIdentifier size must be fixed".into()))?;
+		validate_prunable_minimum(id, &self.bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT)?;
 		let segment = Segment::<OutputIdentifier>::from_pmmr(
 			id,
 			&output_pmmr,
 			Some(&self.bitmap),
 			leaf_size,
-			pibd_params::PIBD_MESSAGE_SIZE_LIMIT * 2, // In reality 1x should be enough, using 2x to cover some edge cases
+			PRUNABLE_PAYLOAD_LIMIT,
 		)?;
 		debug!(
 			"output_segment: id: {}, leaves: {}, hashes: {}, proof hashes: {}, took {}ms",
@@ -456,17 +483,16 @@ impl Segmenter {
 		self.ensure_current()?;
 		let pmmr = txhashset.rangeproof_pmmr_at(&self.header);
 		validate_prunable_segment_scan_span("rangeproof_segment", id, pmmr.unpruned_size())?;
-		let segment_size_limit = pibd_params::PIBD_MESSAGE_SIZE_LIMIT * 2;
 		let leaf_size = RangeProof::elmt_size()
 			.map(usize::from)
 			.ok_or_else(|| Error::Other("RangeProof size must be fixed".into()))?;
-		// Some overhead is fine, there are chances that we can't make optimal segments
+		validate_prunable_minimum(id, &self.bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT)?;
 		let segment = Segment::<RangeProof>::from_pmmr(
 			id,
 			&pmmr,
 			Some(&self.bitmap),
 			leaf_size,
-			segment_size_limit, // In reality 1x should be enough, using 2x to cover some edge cases
+			PRUNABLE_PAYLOAD_LIMIT,
 		)?;
 		debug!(
 			"rangeproof_segment: id: {}, leaves: {}, hashes: {}, proof hashes: {}, took {}ms",
@@ -478,5 +504,70 @@ impl Segmenter {
 		);
 		self.ensure_current()?;
 		Ok(segment)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::txhashset::Desegmenter;
+
+	#[test]
+	fn prunable_preflight_matches_downloader_layouts() {
+		let leaves = 16385;
+		let mut bitmap = Bitmap::new();
+		for bit in 0..leaves as u32 {
+			bitmap.add(bit);
+		}
+		let mmr_size = pmmr::insertion_to_pmmr_index(leaves).unwrap();
+		let proof_size = usize::from(RangeProof::elmt_size().unwrap());
+		for (planning_size, leaf_size) in [
+			(
+				mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE,
+				usize::from(OutputIdentifier::elmt_size().unwrap()),
+			),
+			(proof_size, proof_size),
+		] {
+			let ids = Desegmenter::generate_segments(
+				planning_size,
+				pibd_params::PIBD_MESSAGE_SIZE_LIMIT,
+				mmr_size,
+				Some(&bitmap),
+			)
+			.unwrap();
+			for id in ids {
+				validate_prunable_minimum(id, &bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT).unwrap();
+			}
+			assert!(matches!(
+				validate_prunable_minimum(SegmentIdentifier::new(14, 0), &bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT),
+				Err(Error::OversizedSegmentRequest(minimum, limit))
+					if minimum == 16384 * (leaf_size as u64 + 8) && minimum > limit
+			));
+			validate_prunable_minimum(
+				SegmentIdentifier::new(14, 1),
+				&bitmap,
+				leaf_size,
+				PRUNABLE_PAYLOAD_LIMIT,
+			)
+			.unwrap();
+		}
+	}
+
+	#[test]
+	fn prunable_preflight_counts_only_unspent_leaves_in_range() {
+		let mut bitmap = Bitmap::new();
+		bitmap.add(1);
+		bitmap.add(2);
+		bitmap.add(4);
+		// Only leaf 2 is live in [2, 4). Its spent sibling and any hashes
+		// must not trigger a ban when that one leaf fits exactly.
+		let id = SegmentIdentifier::new(1, 1);
+		validate_prunable_minimum(id, &bitmap, 32, 40).unwrap();
+		assert!(matches!(
+			validate_prunable_minimum(id, &bitmap, 32, 39),
+			Err(Error::OversizedSegmentRequest(40, 39))
+		));
+		bitmap.remove(2);
+		validate_prunable_minimum(id, &bitmap, 32, 39).unwrap();
 	}
 }

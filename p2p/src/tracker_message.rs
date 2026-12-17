@@ -16,15 +16,15 @@ use crate::msg::{ArchiveHeaderData, SegmentRequest};
 use crate::tracker::RequestType;
 use mwc_core::core::hash::Hash;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TrackerMessage {
 	PingPong,          // ping -> pong
 	Transaction(Hash), // GetTransaction -> Transaction
 	Block(Hash),       // GetBlock -> Block
 	// Note, the compact block is skiped because we never request it and it is
-	Headers(Hash), // GetHeaders -> Headers,  Note, we must emit one event per every location Hash
-	PeerAddrs,     // GetPeerAddrs -> PeerAddrs
-	StartHeadersHash, // StartHeadersHashRequest -> StartHeadersHashResponse
+	Headers(Hash),         // GetHeaders -> Headers starting after this locator hash.
+	PeerAddrs,             // GetPeerAddrs -> PeerAddrs
+	StartHeadersHash(u64), // Archive height
 	HeadersHashesSegment(SegmentRequest), // HeaderHash request
 	PibdSyncRequest(ArchiveHeaderData), // Start PIBD request
 	OutputBitmapSegment(SegmentRequest),
@@ -40,7 +40,7 @@ impl TrackerMessage {
 			Self::Transaction(_) | Self::PeerAddrs | Self::Block(_) | Self::Headers(_) => {
 				RequestType::Run
 			}
-			Self::StartHeadersHash
+			Self::StartHeadersHash(_)
 			| Self::HeadersHashesSegment(_)
 			| Self::PibdSyncRequest(_)
 			| Self::OutputBitmapSegment(_)

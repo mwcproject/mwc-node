@@ -458,7 +458,7 @@ where
 							// Incoming connection.
 							let request: &IncomingStreamRequest = stream_request.request();
 							match request {
-								IncomingStreamRequest::Begin(begin) if begin.port() == 80 => {
+								IncomingStreamRequest::Begin(begin) if begin.port().get() == 80 => {
 									let accept_result = match arti::arti_async_block(async move {
 										tokio::time::timeout(
 											tokio::time::Duration::from_secs(10),
