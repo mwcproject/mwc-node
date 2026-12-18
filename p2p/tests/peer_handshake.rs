@@ -53,9 +53,9 @@ fn test_setup(context_id: u32) {
 
 fn write_hand_message(socket: &mut StdTcpStream, hand: mwc_p2p::msg::Hand, context_id: u32) {
 	let version = ProtocolVersion::local();
-	let body = ser::ser_vec(context_id, &hand, version, true).unwrap();
+	let body = ser::serialize_network_vec(context_id, &hand, version, true).unwrap();
 	let header = mwc_p2p::msg::MsgHeader::new(context_id, mwc_p2p::msg::Type::Hand, body.len());
-	let header = ser::ser_vec(context_id, &header, version, true).unwrap();
+	let header = ser::serialize_network_vec(context_id, &header, version, true).unwrap();
 	socket.write_all(&header).unwrap();
 	socket.write_all(&body).unwrap();
 	socket.flush().unwrap();
@@ -77,7 +77,7 @@ fn peer_handshake() {
 	let db_root = TempDir::new().unwrap();
 	let net_adapter = Arc::new(mwc_p2p::DummyAdapter {});
 	let stop_state = Arc::new(StopState::new());
-	let server_inner = mwc_p2p::Server::new(
+	let server_inner = mwc_p2p::P2PServer::new(
 		HANDSHAKE_TEST_CONTEXT_ID,
 		db_root.path().to_str().unwrap(),
 		mwc_p2p::Capabilities::UNKNOWN,
@@ -171,7 +171,7 @@ fn peer_connect_rejects_banned_outbound_peer() {
 
 	let db_root = TempDir::new().unwrap();
 	let net_adapter = Arc::new(mwc_p2p::DummyAdapter {});
-	let server_inner = mwc_p2p::Server::new(
+	let server_inner = mwc_p2p::P2PServer::new(
 		BANNED_OUTBOUND_TEST_CONTEXT_ID,
 		db_root.path().to_str().unwrap(),
 		mwc_p2p::Capabilities::UNKNOWN,
@@ -248,7 +248,7 @@ fn server_connect_rejects_banned_peer_before_dialing() {
 	tor_config.tor_enabled = Some(false);
 
 	let db_root = TempDir::new().unwrap();
-	let server = mwc_p2p::Server::new(
+	let server = mwc_p2p::P2PServer::new(
 		BANNED_OUTBOUND_PREDIAL_TEST_CONTEXT_ID,
 		db_root.path().to_str().unwrap(),
 		mwc_p2p::Capabilities::UNKNOWN,
@@ -301,7 +301,7 @@ fn inbound_bad_handshake_bans_known_ip_source() {
 	let db_root = TempDir::new().unwrap();
 	let net_adapter = Arc::new(mwc_p2p::DummyAdapter {});
 	let stop_state = Arc::new(StopState::new());
-	let server_inner = mwc_p2p::Server::new(
+	let server_inner = mwc_p2p::P2PServer::new(
 		BAD_INBOUND_HANDSHAKE_TEST_CONTEXT_ID,
 		db_root.path().to_str().unwrap(),
 		mwc_p2p::Capabilities::UNKNOWN,

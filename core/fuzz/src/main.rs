@@ -40,7 +40,7 @@ fn main() {
 	.unwrap();
 }
 
-fn generate<W: ser::Writeable>(
+fn generate<W: ser::NetworkWriteable>(
 	target: &str,
 	version: ser::ProtocolVersion,
 	obj: W,
@@ -59,7 +59,7 @@ fn generate<W: ser::Writeable>(
 	let pattern_path = dir_path.join("pattern");
 	if !pattern_path.exists() {
 		let mut file = File::create(&pattern_path).map_err(ser::Error::IOErr)?;
-		ser::serialize(&mut file, version, 0, &obj, true)
+		ser::serialize_network(&mut file, version, 0, &obj, true)
 	} else {
 		Ok(())
 	}

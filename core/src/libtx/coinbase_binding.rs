@@ -711,10 +711,11 @@ mod tests {
 			mwc_crates::serde_json::from_str::<Opening>(&json).unwrap(),
 			opening
 		);
-		let encoded = ser::ser_vec(0, &opening, ProtocolVersion(1), true).unwrap();
+		let encoded = ser::serialize_network_vec(0, &opening, ProtocolVersion(1), true).unwrap();
 		assert_eq!(encoded, bytes);
 		let decoded: Opening =
-			ser::deserialize_strict(&mut encoded.as_slice(), ProtocolVersion(1), 0, true).unwrap();
+			ser::deserialize_network_strict(&mut encoded.as_slice(), ProtocolVersion(1), 0, true)
+				.unwrap();
 		assert_eq!(decoded, opening);
 		let mut trailing = encoded.clone();
 		trailing.push(0);
@@ -730,7 +731,7 @@ mod tests {
 			uncompressed,
 			invalid_point,
 		] {
-			assert!(ser::deserialize_strict::<Opening, _>(
+			assert!(ser::deserialize_network_strict::<Opening, _>(
 				&mut invalid.as_slice(),
 				ProtocolVersion(1),
 				0,

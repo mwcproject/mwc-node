@@ -26,7 +26,9 @@ use mwc_core::core::pmmr::segment::{Segment, SegmentIdentifier, SegmentProof};
 use mwc_core::core::pmmr::{
 	self, Backend, ReadablePMMR, ReadonlyPMMR, VecBackend, VecBackendTail, PMMR,
 };
-use mwc_core::ser::{self, PMMRable, Readable, Reader, Writeable, Writer};
+use mwc_core::ser::{
+	self, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter, PMMRable,
+};
 use mwc_crates::enum_primitive::FromPrimitive;
 use mwc_crates::enum_primitive::{
 	enum_from_primitive, enum_from_primitive_impl, enum_from_primitive_impl_ty,
@@ -402,22 +404,18 @@ impl PMMRable for BitmapChunk {
 	fn as_elmt(&self) -> Result<BitmapChunk, ser::Error> {
 		Ok(self.clone())
 	}
-
-	fn elmt_size() -> Option<u16> {
-		Some(Self::LEN_BYTES as u16)
-	}
 }
 
 impl DefaultHashable for BitmapChunk {}
 
-impl Writeable for BitmapChunk {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.0.to_bytes().write(writer)
+impl NetworkWriteable for BitmapChunk {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.0.to_bytes().write_network(writer)
 	}
 }
 
-impl Readable for BitmapChunk {
-	fn read<R: Reader>(reader: &mut R) -> Result<BitmapChunk, ser::Error> {
+impl NetworkReadable for BitmapChunk {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<BitmapChunk, ser::Error> {
 		let bytes = reader.read_fixed_bytes(Self::LEN_BYTES)?;
 		let bits = BitVec::from_bytes(&bytes);
 		if bits.len() != Self::LEN_BITS {
@@ -440,26 +438,26 @@ pub struct BitmapSegment {
 	proof: SegmentProof,
 }
 
-impl Writeable for BitmapSegment {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.identifier, writer)?;
+impl NetworkWriteable for BitmapSegment {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.identifier, writer)?;
 		writer.write_u16(u16::try_from(self.blocks.len()).map_err(|_| {
 			ser::Error::DataOverflow(format!(
-				"BitmapSegment::write, blocks_len={}",
+				"BitmapSegment::write_network, blocks_len={}",
 				self.blocks.len()
 			))
 		})?)?;
 		for block in &self.blocks {
-			Writeable::write(block, writer)?;
+			NetworkWriteable::write_network(block, writer)?;
 		}
-		Writeable::write(&self.proof, writer)?;
+		NetworkWriteable::write_network(&self.proof, writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for BitmapSegment {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let identifier: SegmentIdentifier = Readable::read(reader)?;
+impl NetworkReadable for BitmapSegment {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let identifier: SegmentIdentifier = NetworkReadable::read_network(reader)?;
 
 		let n_blocks_raw = reader.read_u16()?;
 		let n_blocks = n_blocks_raw as usize;
@@ -480,7 +478,7 @@ impl Readable for BitmapSegment {
 			.map(|x| x / BitmapBlock::NCHUNKS as u64)
 			.ok_or_else(|| {
 				ser::Error::DataOverflow(format!(
-					"BitmapSegment::read, segment_capacity={}",
+					"BitmapSegment::read_network, segment_capacity={}",
 					segment_capacity
 				))
 			})?;
@@ -496,7 +494,7 @@ impl Readable for BitmapSegment {
 		let mut blocks = Vec::<BitmapBlock>::with_capacity(n_blocks);
 		let mut decoded_chunks = 0usize;
 		for block_idx in 0..n_blocks {
-			let block: BitmapBlock = Readable::read(reader)?;
+			let block: BitmapBlock = NetworkReadable::read_network(reader)?;
 			let block_chunks = block.checked_n_chunks()?;
 			if block_chunks == 0 {
 				return Err(ser::Error::CorruptedData(format!(
@@ -529,7 +527,7 @@ impl Readable for BitmapSegment {
 			}
 			blocks.push(block);
 		}
-		let proof = Readable::read(reader)?;
+		let proof = NetworkReadable::read_network(reader)?;
 
 		Ok(Self {
 			identifier,
@@ -888,21 +886,21 @@ impl BitmapBlock {
 	}
 }
 
-impl Writeable for BitmapBlock {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for BitmapBlock {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let length = self.inner.len();
 		// Safe on supported targets: NBITS is 2^16, and BitmapBlock::NCHUNKS
 		// already relies on this constant fitting in usize.
 		let max_bits = Self::NBITS as usize;
 		if length > max_bits {
 			return Err(ser::Error::DataOverflow(format!(
-				"BitmapBlock::write, length={} max_bits={}",
+				"BitmapBlock::write_network, length={} max_bits={}",
 				length, max_bits
 			)));
 		}
 		if length % BitmapChunk::LEN_BITS != 0 {
 			return Err(ser::Error::DataOverflow(format!(
-				"BitmapBlock::write, length={} chunk_bits={}",
+				"BitmapBlock::write_network, length={} chunk_bits={}",
 				length,
 				BitmapChunk::LEN_BITS
 			)));
@@ -910,7 +908,7 @@ impl Writeable for BitmapBlock {
 		let n_chunks = length / BitmapChunk::LEN_BITS;
 		if n_chunks > Self::NCHUNKS {
 			return Err(ser::Error::DataOverflow(format!(
-				"BitmapBlock::write, n_chunks={} max_chunks={}",
+				"BitmapBlock::write_network, n_chunks={} max_chunks={}",
 				n_chunks,
 				Self::NCHUNKS
 			)));
@@ -929,7 +927,7 @@ impl Writeable for BitmapBlock {
 		let length = length as u32;
 		let count_neg = length.checked_sub(count_pos).ok_or_else(|| {
 			ser::Error::DataOverflow(format!(
-				"BitmapBlock::write, length={} count_pos={}",
+				"BitmapBlock::write_network, length={} count_pos={}",
 				length, count_pos
 			))
 		})?;
@@ -940,7 +938,7 @@ impl Writeable for BitmapBlock {
 			// Write positive indices
 			// Safe: sparse mode is selected only below threshold (4096), and the
 			// validated block length limits bit indexes to 0..=65535.
-			Writeable::write(&BitmapBlockSerialization::Positive, writer)?;
+			NetworkWriteable::write_network(&BitmapBlockSerialization::Positive, writer)?;
 			writer.write_u16(count_pos as u16)?;
 			for (i, _) in self.inner.iter().enumerate().filter(|&(_, v)| v) {
 				writer.write_u16(i as u16)?;
@@ -949,19 +947,19 @@ impl Writeable for BitmapBlock {
 			// Write negative indices
 			// Safe: sparse mode is selected only below threshold (4096), and the
 			// validated block length limits bit indexes to 0..=65535.
-			Writeable::write(&BitmapBlockSerialization::Negative, writer)?;
+			NetworkWriteable::write_network(&BitmapBlockSerialization::Negative, writer)?;
 			writer.write_u16(count_neg as u16)?;
 			for (i, _) in self.inner.iter().enumerate().filter(|&(_, v)| !v) {
 				writer.write_u16(i as u16)?;
 			}
 		} else {
 			// Write raw bytes
-			Writeable::write(&BitmapBlockSerialization::Raw, writer)?;
+			NetworkWriteable::write_network(&BitmapBlockSerialization::Raw, writer)?;
 			let bytes = self.inner.to_bytes();
 			let max_bytes = max_bits / 8;
 			if bytes.len() > max_bytes {
 				return Err(ser::Error::DataOverflow(format!(
-					"BitmapBlock::write, byte_len={} max_bytes={}",
+					"BitmapBlock::write_network, byte_len={} max_bytes={}",
 					bytes.len(),
 					max_bytes
 				)));
@@ -973,8 +971,8 @@ impl Writeable for BitmapBlock {
 	}
 }
 
-impl Readable for BitmapBlock {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+impl NetworkReadable for BitmapBlock {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		let n_chunks = reader.read_u8()?;
 		if n_chunks as usize > BitmapBlock::NCHUNKS {
 			return Err(ser::Error::TooLargeReadErr(format!(
@@ -985,7 +983,7 @@ impl Readable for BitmapBlock {
 		}
 		let n_bits = n_chunks as usize * BitmapChunk::LEN_BITS;
 
-		let mode = Readable::read(reader)?;
+		let mode = NetworkReadable::read_network(reader)?;
 		let inner = match mode {
 			BitmapBlockSerialization::Raw => {
 				// Raw bytes
@@ -1109,14 +1107,14 @@ enum_from_primitive! {
 	}
 }
 
-impl Writeable for BitmapBlockSerialization {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for BitmapBlockSerialization {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u8(*self as u8)
 	}
 }
 
-impl Readable for BitmapBlockSerialization {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+impl NetworkReadable for BitmapBlockSerialization {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		Self::from_u8(reader.read_u8()?).ok_or(ser::Error::CorruptedData(format!(
 			"Failed to read the next byte"
 		)))
@@ -1126,7 +1124,10 @@ impl Readable for BitmapBlockSerialization {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use mwc_core::ser::{BinReader, BinWriter, ProtocolVersion, Readable, Writeable};
+	use mwc_core::ser::{
+		BinNetworkReader, BinNetworkWriter, NetworkReadable, NetworkWriteable, ProtocolVersion,
+		Reader, Writer,
+	};
 	use mwc_crates::byteorder::ReadBytesExt;
 	use mwc_crates::rand::rng;
 	use mwc_crates::rand::RngExt;
@@ -1153,8 +1154,8 @@ mod tests {
 
 		// Serialize
 		let mut cursor = Cursor::new(Vec::<u8>::new());
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Writeable::write(&block, &mut writer).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkWriteable::write_network(&block, &mut writer).unwrap();
 
 		// Check encoding type and length
 		cursor.set_position(1);
@@ -1165,15 +1166,15 @@ mod tests {
 
 		// Deserialize
 		cursor.set_position(0);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		let block2: BitmapBlock = Readable::read(&mut reader).unwrap();
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let block2: BitmapBlock = NetworkReadable::read_network(&mut reader).unwrap();
 		assert_eq!(block, block2);
 	}
 
 	fn serialized_bitmap_segment_prefix(identifier: SegmentIdentifier, n_blocks: u16) -> Vec<u8> {
 		let mut cursor = Cursor::new(Vec::<u8>::new());
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Writeable::write(&identifier, &mut writer).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkWriteable::write_network(&identifier, &mut writer).unwrap();
 		writer.write_u16(n_blocks).unwrap();
 		cursor.into_inner()
 	}
@@ -1181,9 +1182,9 @@ mod tests {
 	fn append_empty_bitmap_block(bytes: &mut Vec<u8>, n_chunks: u8) {
 		let mut cursor = Cursor::new(bytes);
 		cursor.set_position(cursor.get_ref().len() as u64);
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
 		writer.write_u8(n_chunks).unwrap();
-		Writeable::write(&BitmapBlockSerialization::Positive, &mut writer).unwrap();
+		NetworkWriteable::write_network(&BitmapBlockSerialization::Positive, &mut writer).unwrap();
 		writer.write_u16(0).unwrap();
 	}
 
@@ -1194,22 +1195,22 @@ mod tests {
 	fn append_empty_segment_proof(bytes: &mut Vec<u8>) {
 		let mut cursor = Cursor::new(bytes);
 		cursor.set_position(cursor.get_ref().len() as u64);
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
 		writer.write_u64(0).unwrap();
 	}
 
 	fn read_bitmap_segment(bytes: Vec<u8>) -> Result<BitmapSegment, ser::Error> {
 		let mut cursor = Cursor::new(bytes);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Readable::read(&mut reader)
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkReadable::read_network(&mut reader)
 	}
 
 	fn empty_segment_proof() -> SegmentProof {
 		let mut bytes = Vec::<u8>::new();
 		append_empty_segment_proof(&mut bytes);
 		let mut cursor = Cursor::new(bytes);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Readable::read(&mut reader).unwrap()
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkReadable::read_network(&mut reader).unwrap()
 	}
 
 	fn bitmap_segment_from_blocks(
@@ -1272,15 +1273,15 @@ mod tests {
 		chunk.set((BitmapChunk::LEN_BITS - 1) as u64, true).unwrap();
 
 		let mut cursor = Cursor::new(Vec::<u8>::new());
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Writeable::write(&chunk, &mut writer).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkWriteable::write_network(&chunk, &mut writer).unwrap();
 		writer.write_u8(7).unwrap();
 
 		assert_eq!(cursor.get_ref().len(), BitmapChunk::LEN_BYTES + 1);
 
 		cursor.set_position(0);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		let chunk2: BitmapChunk = Readable::read(&mut reader).unwrap();
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let chunk2: BitmapChunk = NetworkReadable::read_network(&mut reader).unwrap();
 		assert_eq!(chunk, chunk2);
 		assert_eq!(reader.read_u8().unwrap(), 7);
 	}
@@ -1297,9 +1298,9 @@ mod tests {
 	fn bitmap_chunk_read_rejects_truncated_input() {
 		let bytes = vec![0u8; BitmapChunk::LEN_BYTES - 1];
 		let mut cursor = Cursor::new(bytes);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
 
-		assert!(Readable::read(&mut reader)
+		assert!(NetworkReadable::read_network(&mut reader)
 			.map(|_: BitmapChunk| ())
 			.is_err());
 	}
@@ -1489,8 +1490,8 @@ mod tests {
 
 	fn write_block(block: &BitmapBlock) -> Result<(), ser::Error> {
 		let mut bytes = Vec::<u8>::new();
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion(1), 0, true);
-		Writeable::write(block, &mut writer)
+		let mut writer = BinNetworkWriter::new(&mut bytes, ProtocolVersion(1), 0, true);
+		NetworkWriteable::write_network(block, &mut writer)
 	}
 
 	#[test]
@@ -1594,9 +1595,9 @@ mod tests {
 	) -> Result<BitmapBlock, ser::Error> {
 		let mut bytes = Vec::<u8>::new();
 		let mut cursor = Cursor::new(&mut bytes);
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
 		writer.write_u8(n_chunks).unwrap();
-		Writeable::write(&mode, &mut writer).unwrap();
+		NetworkWriteable::write_network(&mode, &mut writer).unwrap();
 		writer.write_u16(indexes.len() as u16).unwrap();
 		for index in indexes {
 			writer.write_u16(*index).unwrap();
@@ -1605,8 +1606,8 @@ mod tests {
 		drop(cursor);
 
 		let mut cursor = Cursor::new(bytes);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Readable::read(&mut reader)
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkReadable::read_network(&mut reader)
 	}
 
 	fn read_sparse_bitmap_block_with_count(
@@ -1616,31 +1617,31 @@ mod tests {
 	) -> Result<BitmapBlock, ser::Error> {
 		let mut bytes = Vec::<u8>::new();
 		let mut cursor = Cursor::new(&mut bytes);
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
 		writer.write_u8(n_chunks).unwrap();
-		Writeable::write(&mode, &mut writer).unwrap();
+		NetworkWriteable::write_network(&mode, &mut writer).unwrap();
 		writer.write_u16(count).unwrap();
 		drop(writer);
 		drop(cursor);
 
 		let mut cursor = Cursor::new(bytes);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Readable::read(&mut reader)
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkReadable::read_network(&mut reader)
 	}
 
 	fn read_raw_bitmap_block(n_chunks: u8, bytes: &[u8]) -> Result<BitmapBlock, ser::Error> {
 		let mut encoded = Vec::<u8>::new();
 		let mut cursor = Cursor::new(&mut encoded);
-		let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+		let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
 		writer.write_u8(n_chunks).unwrap();
-		Writeable::write(&BitmapBlockSerialization::Raw, &mut writer).unwrap();
+		NetworkWriteable::write_network(&BitmapBlockSerialization::Raw, &mut writer).unwrap();
 		writer.write_fixed_bytes(bytes).unwrap();
 		drop(writer);
 		drop(cursor);
 
 		let mut cursor = Cursor::new(encoded);
-		let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-		Readable::read(&mut reader)
+		let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+		NetworkReadable::read_network(&mut reader)
 	}
 
 	#[test]

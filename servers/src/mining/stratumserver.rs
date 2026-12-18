@@ -139,7 +139,7 @@ fn warn_ip_pool_accounting(
 }
 
 fn cleanup_worker_registration(
-	handler: &Handler,
+	handler: &StratumHandler,
 	ip_pool: &connections::StratumIpPool,
 	worker_id: usize,
 	ip: &String,
@@ -153,7 +153,7 @@ fn cleanup_worker_registration(
 	release_worker_connection(handler);
 }
 
-fn reserve_worker_connection(handler: &Handler) -> bool {
+fn reserve_worker_connection(handler: &StratumHandler) -> bool {
 	handler
 		.worker_connections
 		.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -166,7 +166,7 @@ fn reserve_worker_connection(handler: &Handler) -> bool {
 		.is_ok()
 }
 
-fn release_worker_connection(handler: &Handler) {
+fn release_worker_connection(handler: &StratumHandler) {
 	let _ = handler
 		.worker_connections
 		.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -366,7 +366,7 @@ pub struct WorkerStatus {
 	stale: u64,
 }
 
-struct State {
+struct StratumState {
 	current_block_versions: Vec<Block>,
 	current_block_versions_first_job_id: u64,
 	next_job_id: u64,
@@ -378,9 +378,9 @@ struct State {
 	minimum_share_difficulty: u64, // unscaled
 }
 
-impl State {
+impl StratumState {
 	pub fn new(minimum_share_difficulty: u64) -> Self {
-		State {
+		StratumState {
 			current_block_versions: Vec::new(),
 			current_block_versions_first_job_id: 0,
 			next_job_id: 0,
@@ -510,29 +510,29 @@ fn ensure_rpc_method_authorized(
 	}
 }
 
-struct Handler {
+struct StratumHandler {
 	id: String,
 	workers: Arc<WorkersList>,
 	sync_state: Arc<NodeSyncStatus>,
 	stop_state: Arc<StopState>,
 	chain: Arc<mwc_chain::Chain>,
-	current_state: Arc<RecursiveRwLock<State>>,
+	current_state: Arc<RecursiveRwLock<StratumState>>,
 	ip_pool: Arc<connections::StratumIpPool>,
 	worker_connections: Arc<AtomicU32>,
 	config: StratumServerConfig,
 }
 
-impl Handler {
+impl StratumHandler {
 	pub fn from_stratum(stratum: &StratumServer) -> Result<Self, Error> {
 		validate_ip_pool_ban_history_s(stratum.config.ip_pool_ban_history_s)?;
 
-		Ok(Handler {
+		Ok(StratumHandler {
 			id: stratum.id.clone(),
 			workers: Arc::new(WorkersList::new(stratum.stratum_stats.clone())),
 			sync_state: stratum.sync_state.clone(),
 			stop_state: stratum.stop_state.clone(),
 			chain: stratum.chain.clone(),
-			current_state: Arc::new(RecursiveRwLock::new(State::new(
+			current_state: Arc::new(RecursiveRwLock::new(StratumState::new(
 				stratum.config.minimum_share_difficulty,
 			))),
 			ip_pool: stratum.ip_pool.clone(),
@@ -769,7 +769,7 @@ impl Handler {
 		let mut header_buf = vec![];
 		{
 			let mut writer =
-				ser::BinWriter::default(self.chain.get_context_id(), &mut header_buf, true);
+				ser::BinNetworkWriter::default(self.chain.get_context_id(), &mut header_buf, true);
 			bh.write_pre_pow(&mut writer).map_err(|e| {
 				RpcError::internal_error(&format!("Unable write into buffer, {}", e))
 			})?;
@@ -1394,7 +1394,7 @@ impl Handler {
 fn accept_connections(
 	stop_state: Arc<StopState>,
 	listen_addr: SocketAddr,
-	handler: Arc<Handler>,
+	handler: Arc<StratumHandler>,
 	startup_tx: std_mpsc::Sender<Result<(), String>>,
 ) {
 	info!("Start tokio stratum server");
@@ -1804,7 +1804,7 @@ impl StratumServer {
 			}
 		};
 
-		let handler = match Handler::from_stratum(&self) {
+		let handler = match StratumHandler::from_stratum(&self) {
 			Ok(handler) => Arc::new(handler),
 			Err(e) => {
 				error!("Invalid stratum config, exiting... {}", e);
@@ -1917,7 +1917,7 @@ mod tests {
 	use std::collections::HashSet;
 
 	struct SubmitFixture {
-		handler: Handler,
+		handler: StratumHandler,
 		params: Value,
 		_chain_dir: TempDir,
 	}
@@ -1993,12 +1993,12 @@ mod tests {
 				"height": 1, "job_id": 0, "nonce": block.header.pow.nonce,
 				"edge_bits": block.header.pow.proof.edge_bits, "pow": block.header.pow.proof.nonces,
 			});
-			let mut state = State::new(1);
+			let mut state = StratumState::new(1);
 			state.current_difficulty = u64::MAX;
 			state.push_block_version(block).unwrap();
 			let mut config = StratumServerConfig::default();
 			config.ip_tracking = true;
-			let handler = Handler {
+			let handler = StratumHandler {
 				id: "share-test".into(),
 				workers: Arc::new(WorkersList::new(Arc::new(StratumStats::default()))),
 				sync_state: Arc::new(NodeSyncStatus::new(false)),
@@ -2288,7 +2288,7 @@ mod tests {
 	#[test]
 	fn share_tracking_survives_job_rotation_and_resets_with_chain_tip() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let mut state = State::new(1);
+		let mut state = StratumState::new(1);
 		let hash = Hash::from_vec(&[42; 32]);
 		state.push_block_version(Block::default(0)).unwrap();
 		state.record_share(0, hash).unwrap();
@@ -2520,7 +2520,7 @@ mod tests {
 	#[test]
 	fn state_retains_only_latest_block_versions_with_stable_job_ids() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let mut state = State::new(1);
+		let mut state = StratumState::new(1);
 
 		for nonce in 0..(MAX_CURRENT_BLOCK_VERSIONS + 5) {
 			let mut block = Block::default(0);

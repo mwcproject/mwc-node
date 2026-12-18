@@ -159,7 +159,7 @@ where
 			// If we are a leaf then get hash from the backend.
 			self.backend.get_hash(pos0)
 		} else {
-			// If we are not a leaf get hash ignoring the remove log.
+			// Internal nodes are independent of leaf membership.
 			match self.backend.get_from_file(pos0)? {
 				Some(hash) => Ok(Some(hash)),
 				None if self.backend.is_compacted(pos0)? => Ok(None),

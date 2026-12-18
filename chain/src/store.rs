@@ -15,69 +15,46 @@
 
 //! Implements storage primitives required by the chain
 
-use crate::linked_list::MultiIndex;
 use crate::types::{CommitPos, KernelPos, SpentCommitmentRecord, SpentOutput, Tip};
 use mwc_core::consensus::{self, HeaderDifficultyInfo};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader, BlockSums, Inputs};
 use mwc_core::pow::Difficulty;
 use mwc_core::ser;
-use mwc_core::ser::{ProtocolVersion, Readable, Writeable};
-use mwc_crates::croaring;
+use mwc_core::ser::{DBReadable, DBWriteable};
 use mwc_crates::croaring::Bitmap;
 use mwc_crates::log::debug;
 use mwc_crates::secp::pedersen::Commitment;
-use mwc_store::{option_to_not_found, to_key, to_key_u64, Error};
+pub use mwc_store::Table;
+use mwc_store::{option_to_not_found, to_key, Error};
 use std::convert::{TryFrom, TryInto};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const STORE_SUBPATH: &str = "chain";
+const HEAD_KEY: &[u8] = b"H";
+const TAIL_KEY: &[u8] = b"T";
+const HEADER_HEAD_KEY: &[u8] = b"G";
 
-const BLOCK_HEADER_PREFIX: u8 = b'h';
-const BLOCK_PREFIX: u8 = b'b';
-const HEAD_PREFIX: u8 = b'H';
-const TAIL_PREFIX: u8 = b'T';
-const HEADER_HEAD_PREFIX: u8 = b'G';
-const OUTPUT_POS_PREFIX: u8 = b'p';
-const KERNEL_POS_PREFIX: u8 = b'X';
-
-/// Prefix for NRD kernel pos index lists.
-pub const NRD_KERNEL_LIST_PREFIX: u8 = b'K';
-/// Prefix for NRD kernel pos index entries.
-pub const NRD_KERNEL_ENTRY_PREFIX: u8 = b'k';
-
-const BLOCK_INPUT_BITMAP_PREFIX: u8 = b'B';
-const BLOCK_SUMS_PREFIX: u8 = b'M';
-const BLOCK_SPENT_PREFIX: u8 = b'S';
-/// Replay and spent-occurrence index keyed by output commitment. Values identify
-/// both the retained block that spent the commitment and the exact output PMMR
-/// occurrence it consumed. On normal nodes this is not an all-history set
-/// because compacted block bodies are pruned and their entries are deleted with
-/// them.
-const BLOCK_SPENT_COMMITMENT_PREFIX: u8 = b'C';
-
-/// Prefix for various boolean flags stored in the db.
+// Flags and named metadata may share the same name in the metadata table.
 const BOOL_FLAG_PREFIX: u8 = b'F';
-/// Prefix for named chain operation markers stored in the db.
-const CHAIN_MARKER_PREFIX: u8 = b'O';
-/// Boolean flag for v3 migration.
-const BLOCKS_V3_MIGRATED: &str = "blocks_v3_migrated";
-/// Boolean flag for full kernel excess index migration.
+const METADATA_PREFIX: u8 = b'm';
+/// Set from the initial PIBD body reset until validation and indexing complete.
+pub(crate) const PIBD_IN_PROGRESS: &str = "pibd_in_progress";
 const KERNEL_POS_INDEX_COMPLETE: &str = "kernel_pos_index_complete";
 /// Boolean flag for output_pos index completeness.
 const OUTPUT_POS_INDEX_COMPLETE: &str = "output_pos_index_complete";
-/// Boolean marker that the spent commitment index contains a complete baseline
+/// Boolean flag that the spent commitment index contains a complete baseline
 /// for canonical body blocks within one cut-through horizon of the head.
 /// Subsequent validation may add records for locally processed forks.
 const SPENT_COMMITMENT_RECORD_INDEX_COMPLETE: &str = "spent_commitment_record_index_complete";
-/// Boolean marker that legacy positions-only per-block spent indexes have been
-/// migrated to the exact `SpentOutput` occurrence format.
-const SPENT_INDEX_MIGRATED: &str = "spent_index_migrated";
 
-/// Compare a trusted stored block with a candidate using the canonical v3
-/// database representation. V3 intentionally normalizes legacy
-/// feature-bearing inputs to commitment-only inputs.
+/// Kernel positions and NRD entries share the same key layout in separate
+/// tables. Big-endian positions sort numerically within each commitment.
+fn commit_pos_key(commit: &Commitment, pos: u64) -> Vec<u8> {
+	[commit.as_ref(), &pos.to_be_bytes()].concat()
+}
+
+/// Compare a trusted stored block with a candidate after normalizing legacy
+/// inputs to the same commitment-only representation used by v3 peers.
 pub(crate) fn blocks_equal_as_v3(
 	context_id: u32,
 	stored: &Block,
@@ -87,39 +64,38 @@ pub(crate) fn blocks_equal_as_v3(
 		return Ok(false);
 	}
 
-	let version = ProtocolVersion(3);
-	Ok(ser::ser_vec(context_id, &stored.body, version, true)?
-		== ser::ser_vec(context_id, &candidate.body, version, true)?)
+	Ok(ser::serialize_db(context_id, &stored.body)?
+		== ser::serialize_db(context_id, &candidate.body)?)
 }
 
-/// All chain-related database operations
-pub struct ChainStore {
-	db: mwc_store::Store,
+/// Reads and updates block data, chain tips and indexes in the MDBX chain store.
+pub struct ChainStateStore {
+	pub(crate) db: mwc_store::ChainStore,
 }
 
-impl ChainStore {
+impl ChainStateStore {
 	/// Create new chain store
-	pub fn new(context_id: u32, db_root: &str) -> Result<ChainStore, Error> {
-		let db = mwc_store::Store::new(context_id, db_root, None, Some(STORE_SUBPATH), None)?;
+	pub fn new(context_id: u32, db_root: &str) -> Result<Self, Error> {
+		let db = mwc_store::ChainStore::new(context_id, db_root)?;
 		crate::validation::reset(context_id);
-		Ok(ChainStore { db })
+		Ok(Self { db })
 	}
 
 	/// The current chain head.
 	pub fn head(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[HEAD_PREFIX]), || "HEAD".to_owned())
+		option_to_not_found(self.db.get(Table::STATE, HEAD_KEY), || "HEAD".to_owned())
 	}
 
 	/// The current header head (may differ from chain head).
 	pub fn header_head(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[HEADER_HEAD_PREFIX]), || {
+		option_to_not_found(self.db.get(Table::META, HEADER_HEAD_KEY), || {
 			"HEADER_HEAD".to_owned()
 		})
 	}
 
 	/// The current chain "tail" (earliest block in the store).
 	pub fn tail(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[TAIL_PREFIX]), || "TAIL".to_owned())
+		option_to_not_found(self.db.get(Table::STATE, TAIL_KEY), || "TAIL".to_owned())
 	}
 
 	/// Header of the block at the head of the block chain (not the same thing as header_head).
@@ -129,100 +105,19 @@ impl ChainStore {
 
 	/// Get full block.
 	pub fn get_block(&self, h: &Hash) -> Result<Block, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::BLOCKS, h.as_bytes()), || {
 			format!("BLOCK: {}", h)
 		})
 	}
 
-	/// Schedule a full body reset instead of converting obsolete storage.
-	/// Databases without the v3 migration flag and activated blocks without S2C
-	/// openings must sync again. Commit format flags with the existing reset
-	/// marker; shared recovery clears bodies and rebuilds genesis while retaining
-	/// headers. An empty database only needs its format flags initialized.
-	pub(crate) fn reset_legacy_blocks(&self) -> Result<(), Error> {
-		const CHECKED: &str = "coinbase_s2c_blocks_checked";
-
-		let batch = self.batch_write()?;
-		let v3_migrated = batch.is_blocks_v3_migrated()?;
-		if v3_migrated && batch.get_bool_flag(CHECKED)? {
-			return Ok(());
-		}
-		let mut reset = false;
-		if !v3_migrated {
-			// Old bodies may not be readable by the current decoder. Raw presence
-			// also catches orphan records when no body head was ever committed.
-			reset = batch.db.exists(&[HEAD_PREFIX])?
-				|| batch.blocks_raw_iter()?.next().transpose()?.is_some();
-			if reset {
-				mwc_crates::log::warn!(
-					"Block database has no completed v3 migration; scheduling body chain reset to genesis for resynchronization",
-				);
-			}
-		} else {
-			let context_id = self.get_context_id();
-			for item in batch.blocks_raw_iter()? {
-				let (key, data) = item?;
-				let header: BlockHeader = ser::deserialize_permissive(
-					&mut data.as_slice(),
-					batch.protocol_version(),
-					context_id,
-					true,
-				)?;
-				if !consensus::is_coinbase_binding_enabled(context_id, header.height) {
-					continue;
-				}
-				if let Err(current_error) = ser::deserialize_strict::<Block, _>(
-					&mut data.as_slice(),
-					batch.protocol_version(),
-					context_id,
-					true,
-				) {
-					// Only an exactly complete legacy v3 record authorizes this reset.
-					// Truncated openings and unrelated corruption remain errors.
-					let mut bytes = data.as_slice();
-					let mut reader =
-						ser::BufReader::new(&mut bytes, ProtocolVersion(3), context_id, false);
-					let block = match reader.body_full::<Block>() {
-						Ok(block) => block,
-						Err(_) => return Err(current_error.into()),
-					};
-					let hash = block.hash(context_id)?;
-					if key != to_key(BLOCK_PREFIX, hash)
-						|| batch.get_block_header(&hash)? != block.header
-					{
-						return Err(Error::OtherErr(
-							"legacy Coinbase block/header mismatch".into(),
-						));
-					}
-					mwc_crates::log::warn!(
-						"Legacy block at height {} has no Coinbase S2C opening; scheduling body chain reset to genesis for resynchronization",
-						block.header.height,
-					);
-					reset = true;
-					break;
-				}
-			}
-		}
-		if reset {
-			batch.set_chain_marker(
-				ChainMarker::LastChainOperation,
-				&PendingChainOperation::ResetToGenesis,
-			)?;
-		}
-		batch.set_blocks_v3_migrated(true)?;
-		batch.set_bool_flag(CHECKED, true)?;
-		batch.commit()?;
-		Ok(())
-	}
-
 	/// Does this full block exist?
 	pub fn block_exists(&self, h: &Hash) -> Result<bool, Error> {
-		self.db.exists(&to_key(BLOCK_PREFIX, h))
+		self.db.exists(Table::BLOCKS, h.as_bytes())
 	}
 
 	/// Get block_sums for the block hash.
 	pub fn get_block_sums(&self, h: &Hash) -> Result<BlockSums, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_SUMS_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::SUMS, h.as_bytes()), || {
 			format!("Block sums for block: {}", h)
 		})
 	}
@@ -234,7 +129,7 @@ impl ChainStore {
 
 	/// Get block header.
 	pub fn get_block_header(&self, h: &Hash) -> Result<BlockHeader, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_HEADER_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::HEADERS, h.as_bytes()), || {
 			format!("BLOCK HEADER: {}", h)
 		})
 	}
@@ -255,7 +150,7 @@ impl ChainStore {
 
 	/// Get PMMR pos and block height for the given output commitment.
 	pub fn get_output_pos_height(&self, commit: &Commitment) -> Result<Option<CommitPos>, Error> {
-		self.db.get_ser(&to_key(OUTPUT_POS_PREFIX, commit))
+		self.db.get(Table::OUTPUT_POS, commit.as_ref())
 	}
 
 	/// Builds a new batch for read only access with this store.
@@ -276,56 +171,13 @@ impl ChainStore {
 	pub fn get_context_id(&self) -> u32 {
 		self.db.get_context_id()
 	}
-
-	/// Read the durable pending chain operation marker.
-	pub fn pending_chain_operation(&self) -> Result<Option<PendingChainOperation>, Error> {
-		self.batch_read()?
-			.get_chain_marker(ChainMarker::LastChainOperation)
-	}
-
-	/// Set the durable pending chain operation marker.
-	pub fn set_pending_chain_operation(&self, op: &PendingChainOperation) -> Result<(), Error> {
-		if self.set_pending_chain_operation_if_absent(op)? {
-			Ok(())
-		} else {
-			Err(Error::OtherErr(
-				"pending chain operation requires chain init recovery".into(),
-			))
-		}
-	}
-
-	/// Set the durable pending chain operation marker if no marker exists.
-	/// Returns true when this call wrote the marker.
-	pub fn set_pending_chain_operation_if_absent(
-		&self,
-		op: &PendingChainOperation,
-	) -> Result<bool, Error> {
-		let batch = self.batch_write()?;
-		if batch
-			.get_chain_marker::<PendingChainOperation>(ChainMarker::LastChainOperation)?
-			.is_some()
-		{
-			return Ok(false);
-		}
-		batch.set_chain_marker(ChainMarker::LastChainOperation, op)?;
-		batch.commit()?;
-		Ok(true)
-	}
-
-	/// Clear the durable pending chain operation marker.
-	pub fn clear_pending_chain_operation(&self) -> Result<(), Error> {
-		let batch = self.batch_write()?;
-		batch.delete_chain_marker(ChainMarker::LastChainOperation)?;
-		batch.commit()?;
-		Ok(())
-	}
 }
 
 /// An atomic batch in which all changes can be committed all at once or
 /// discarded on error.
 pub struct Batch<'a> {
 	/// The underlying db instance.
-	pub db: mwc_store::Batch<'a>,
+	pub db: mwc_store::ChainBatch<'a>,
 }
 
 impl<'a> Batch<'a> {
@@ -342,19 +194,29 @@ impl<'a> Batch<'a> {
 		self.db.get_context_id()
 	}
 
+	/// Normal body operations must not use a partially downloaded txhashset.
+	pub(crate) fn check_body_ready(&self) -> Result<(), crate::Error> {
+		if self.get_bool_flag(PIBD_IN_PROGRESS)? {
+			return Err(crate::Error::ChainInSyncing(
+				"PIBD import in progress".into(),
+			));
+		}
+		Ok(())
+	}
+
 	/// The head.
 	pub fn head(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[HEAD_PREFIX]), || "HEAD".to_owned())
+		option_to_not_found(self.db.get(Table::STATE, HEAD_KEY), || "HEAD".to_owned())
 	}
 
 	/// The tail.
 	pub fn tail(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[TAIL_PREFIX]), || "TAIL".to_owned())
+		option_to_not_found(self.db.get(Table::STATE, TAIL_KEY), || "TAIL".to_owned())
 	}
 
 	/// The current header head (may differ from chain head).
 	pub fn header_head(&self) -> Result<Tip, Error> {
-		option_to_not_found(self.db.get_ser(&[HEADER_HEAD_PREFIX]), || {
+		option_to_not_found(self.db.get(Table::META, HEADER_HEAD_KEY), || {
 			"HEADER_HEAD".to_owned()
 		})
 	}
@@ -366,89 +228,71 @@ impl<'a> Batch<'a> {
 
 	/// Save body head to db.
 	pub fn save_body_head(&self, t: &Tip) -> Result<(), Error> {
-		self.db.put_ser(&[HEAD_PREFIX], t)
+		self.db.set(Table::STATE, HEAD_KEY, t)
 	}
 
 	/// Save body "tail" to db.
 	pub fn save_body_tail(&self, t: &Tip) -> Result<(), Error> {
-		self.db.put_ser(&[TAIL_PREFIX], t)
+		self.db.set(Table::STATE, TAIL_KEY, t)
 	}
 
 	/// Delete body "tail" from db.
 	pub fn delete_body_tail(&self) -> Result<(), Error> {
-		Self::ignore_not_found(self.db.delete(&[TAIL_PREFIX]))
+		self.db.remove(Table::STATE, TAIL_KEY).map(|_| ())
 	}
 
 	/// Save header head to db.
 	pub fn save_header_head(&self, t: &Tip) -> Result<(), Error> {
-		self.db.put_ser(&[HEADER_HEAD_PREFIX], t)
+		self.db.set(Table::META, HEADER_HEAD_KEY, t)
 	}
 
 	/// get block
 	pub fn get_block(&self, h: &Hash) -> Result<Block, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::BLOCKS, h.as_bytes()), || {
 			format!("Block with hash: {}", h)
 		})
 	}
 
 	/// Does the block exist?
 	pub fn block_exists(&self, h: &Hash) -> Result<bool, Error> {
-		self.db.exists(&to_key(BLOCK_PREFIX, h))
+		self.db.exists(Table::BLOCKS, h.as_bytes())
 	}
 
 	/// Whether any persisted block-header records exist.
 	pub(crate) fn has_any_block_headers(&self) -> Result<bool, Error> {
-		self.has_any_prefixed_records(BLOCK_HEADER_PREFIX)
+		self.db.has_entries(Table::HEADERS)
 	}
 
 	/// Whether any persisted full-block records exist.
 	pub(crate) fn has_any_full_blocks(&self) -> Result<bool, Error> {
-		self.has_any_prefixed_records(BLOCK_PREFIX)
+		self.db.has_entries(Table::BLOCKS)
 	}
 
-	fn has_any_prefixed_records(&self, record_prefix: u8) -> Result<bool, Error> {
-		let prefix = to_key(record_prefix, "");
-		let mut entries = self.db.iter(&prefix, |_, _| Ok(()))?;
-		match entries.next() {
-			Some(entry) => {
-				entry?;
-				Ok(true)
-			}
-			None => Ok(false),
-		}
-	}
-
-	/// Whether any persisted chain records exist that cannot be created by the
-	/// pre-setup migration of an otherwise fresh database.
-	///
-	/// `BLOCKS_V3_MIGRATED` is deliberately excluded because startup writes it
-	/// before `setup_head()` even when the chain database has never held a block.
+	/// Check for existing indexes or block metadata before creating genesis.
 	pub(crate) fn has_any_auxiliary_chain_state(&self) -> Result<bool, Error> {
-		for prefix in [
-			OUTPUT_POS_PREFIX,
-			KERNEL_POS_PREFIX,
-			NRD_KERNEL_LIST_PREFIX,
-			NRD_KERNEL_ENTRY_PREFIX,
-			BLOCK_INPUT_BITMAP_PREFIX,
-			BLOCK_SUMS_PREFIX,
-			BLOCK_SPENT_PREFIX,
-			BLOCK_SPENT_COMMITMENT_PREFIX,
-			CHAIN_MARKER_PREFIX,
+		for table in [
+			Table::OUTPUT_POS,
+			Table::KERNEL_POS,
+			Table::NRD,
+			Table::SUMS,
+			Table::SPENT,
+			Table::SPENT_COMMITMENTS,
 		] {
-			if self.has_any_prefixed_records(prefix)? {
+			if self.db.has_entries(table)? {
 				return Ok(true);
 			}
 		}
 
-		// Existence, rather than the decoded boolean value, is the freshness
-		// signal. A persisted false completeness flag still proves that setup or
-		// recovery previously reached this database.
+		// Even an incomplete index indicates prior chain use.
 		for flag in [
 			KERNEL_POS_INDEX_COMPLETE,
 			OUTPUT_POS_INDEX_COMPLETE,
 			SPENT_COMMITMENT_RECORD_INDEX_COMPLETE,
 		] {
-			if self.db.exists(&to_key(BOOL_FLAG_PREFIX, flag))? {
+			if self
+				.db
+				.exists(Table::STATE, &to_key(BOOL_FLAG_PREFIX, flag))?
+			{
 				return Ok(true);
 			}
 		}
@@ -488,15 +332,8 @@ impl<'a> Batch<'a> {
 			Err(e) => return Err(e),
 		}
 
-		debug!(
-			"save_block: {} at {} ({} -> v{})",
-			block_hash,
-			b.header.height,
-			b.inputs().version_str(),
-			self.db.protocol_version(),
-		);
-		self.db.put_ser(&to_key(BLOCK_PREFIX, block_hash)[..], b)?;
-		Ok(())
+		debug!("save_block: {} at {}", block_hash, b.header.height);
+		self.db.set(Table::BLOCKS, block_hash.as_bytes(), b)
 	}
 
 	/// Maintain the exact outputs spent by each full block so `output_pos` can be
@@ -504,14 +341,12 @@ impl<'a> Batch<'a> {
 	/// commitment authenticated at that position during block validation; callers
 	/// must not reconstruct this association from block input order.
 	pub fn save_spent_index(&self, h: &Hash, spent: &[SpentOutput]) -> Result<(), Error> {
-		self.db
-			.put_ser(&to_key(BLOCK_SPENT_PREFIX, h)[..], &spent.to_vec())?;
-		Ok(())
+		self.db.set(Table::SPENT, h.as_bytes(), &spent.to_vec())
 	}
 
 	/// Record that `spent` was consumed by a retained full block.
 	///
-	/// This feeds the replay-protection index under BLOCK_SPENT_COMMITMENT_PREFIX.
+	/// This feeds the replay-protection index in `Table::SPENT_COMMITMENTS`.
 	/// The index contains commitments spent by retained block bodies only. Normal
 	/// nodes delete older full blocks during compaction, and delete these entries
 	/// at the same time, so callers must not treat this as all historical spends.
@@ -520,19 +355,14 @@ impl<'a> Batch<'a> {
 		spent: &Commitment,
 		record: SpentCommitmentRecord,
 	) -> Result<(), Error> {
-		let records = self
-			.db
-			.get_ser(&to_key(BLOCK_SPENT_COMMITMENT_PREFIX, spent))?;
+		let records = self.db.get(Table::SPENT_COMMITMENTS, spent.as_ref())?;
 		let mut spent_list = records.unwrap_or_default();
 
 		if !Self::append_spent_commitment(&mut spent_list, record)? {
 			return Ok(());
 		}
-		self.db.put_ser(
-			&to_key(BLOCK_SPENT_COMMITMENT_PREFIX, spent)[..],
-			&spent_list.to_vec(),
-		)?;
-		Ok(())
+		self.db
+			.set(Table::SPENT_COMMITMENTS, spent.as_ref(), &spent_list)
 	}
 
 	fn append_spent_commitment(
@@ -577,25 +407,7 @@ impl<'a> Batch<'a> {
 		&self,
 		spent: &Commitment,
 	) -> Result<Option<Vec<SpentCommitmentRecord>>, Error> {
-		self.db
-			.get_ser(&to_key(BLOCK_SPENT_COMMITMENT_PREFIX, spent))
-	}
-
-	// /// An iterator to all "spent" commit in db
-	// pub fn spent_commitment_iter(&self) -> Result<SerIterator<Vec<Commitment>>, Error> {
-	// 	let key = to_key(BLOCK_SPENT_COMMITMENT_PREFIX, "");
-	// 	self.db.iter(&key)
-	// }
-
-	/// DB flag representing full migration of blocks to v3 version.
-	/// Default to false if flag not present.
-	pub fn is_blocks_v3_migrated(&self) -> Result<bool, Error> {
-		self.get_bool_flag(BLOCKS_V3_MIGRATED)
-	}
-
-	/// Set DB flag representing full migration of blocks to v3 version.
-	pub fn set_blocks_v3_migrated(&self, migrated: bool) -> Result<(), Error> {
-		self.set_bool_flag(BLOCKS_V3_MIGRATED, migrated)
+		self.db.get(Table::SPENT_COMMITMENTS, spent.as_ref())
 	}
 
 	/// DB flag representing a complete kernel excess index.
@@ -615,52 +427,38 @@ impl<'a> Batch<'a> {
 		self.get_bool_flag(OUTPUT_POS_INDEX_COMPLETE)
 	}
 
-	/// Preserve the distinction between a legacy database without this marker
-	/// and an index explicitly invalidated by recovery or an interrupted rebuild.
-	pub(crate) fn output_pos_index_complete(&self) -> Result<Option<bool>, Error> {
-		let value: Option<BoolFlag> = self
-			.db
-			.get_ser(&to_key(BOOL_FLAG_PREFIX, OUTPUT_POS_INDEX_COMPLETE))?;
-		Ok(value.map(Into::into))
-	}
-
 	/// Set DB flag representing a complete output_pos index.
 	pub fn set_output_pos_index_complete(&self, complete: bool) -> Result<(), Error> {
 		self.set_bool_flag(OUTPUT_POS_INDEX_COMPLETE, complete)
 	}
 
-	/// Whether BLOCK_SPENT_COMMITMENT_PREFIX is complete and all values use
-	/// `SpentCommitmentRecord`. Production code establishes this at an empty trusted
-	/// boundary, maintains it through validated UTXO transitions, or rebuilds it
-	/// from the local per-block spent index. That per-block index is admissible for
-	/// rebuild because its exact positions were produced by UTXO validation (with
-	/// migrated commitments additionally resolved from the raw output PMMR), and
-	/// rebuild rechecks the corresponding canonical block bodies. This marker must
-	/// not be established from peer-supplied or otherwise unauthenticated positions.
+	/// The index contains validated spent positions for all retained bodies.
 	pub fn is_spent_commitment_record_index_complete(&self) -> Result<bool, Error> {
 		self.get_bool_flag(SPENT_COMMITMENT_RECORD_INDEX_COMPLETE)
 	}
 
-	/// Set the exact spent-occurrence index trust/completeness marker.
+	/// Set the exact spent-occurrence index completeness flag.
 	pub fn set_spent_commitment_record_index_complete(&self, complete: bool) -> Result<(), Error> {
 		self.set_bool_flag(SPENT_COMMITMENT_RECORD_INDEX_COMPLETE, complete)
 	}
 
-	/// Check whether legacy positions-only per-block spent indexes in the active
-	/// rewind window have been migrated to the exact `SpentOutput` format.
-	pub fn is_spent_index_migrated(&self) -> Result<bool, Error> {
-		self.get_bool_flag(SPENT_INDEX_MIGRATED)
-	}
-
-	/// Set the spent index migration marker.
-	pub fn set_spent_index_migrated(&self, migrated: bool) -> Result<(), Error> {
-		self.set_bool_flag(SPENT_INDEX_MIGRATED, migrated)
+	// Body flags are cleared with the PMMRs. Migration flags survive a body reset.
+	fn flag_table(flag: &str) -> Table {
+		match flag {
+			PIBD_IN_PROGRESS
+			| KERNEL_POS_INDEX_COMPLETE
+			| OUTPUT_POS_INDEX_COMPLETE
+			| SPENT_COMMITMENT_RECORD_INDEX_COMPLETE => Table::STATE,
+			_ => Table::META,
+		}
 	}
 
 	/// Read a named DB boolean flag.
 	/// Default to false if flag not present.
 	pub fn get_bool_flag(&self, flag: &str) -> Result<bool, Error> {
-		let value: Option<BoolFlag> = self.db.get_ser(&to_key(BOOL_FLAG_PREFIX, flag))?;
+		let value: Option<BoolFlag> = self
+			.db
+			.get(Self::flag_table(flag), &to_key(BOOL_FLAG_PREFIX, flag))?;
 		match value {
 			None => Ok(false),
 			Some(x) => Ok(x.into()),
@@ -669,83 +467,41 @@ impl<'a> Batch<'a> {
 
 	/// Set a named DB boolean flag.
 	pub fn set_bool_flag(&self, flag: &str, value: bool) -> Result<(), Error> {
-		self.db
-			.put_ser(&to_key(BOOL_FLAG_PREFIX, flag)[..], &BoolFlag(value))?;
+		self.db.set(
+			Self::flag_table(flag),
+			&to_key(BOOL_FLAG_PREFIX, flag),
+			&BoolFlag(value),
+		)?;
 		Ok(())
 	}
 
 	/// Delete a named DB boolean flag.
 	pub fn delete_bool_flag(&self, flag: &str) -> Result<(), Error> {
-		self.db.delete(&to_key(BOOL_FLAG_PREFIX, flag))
-	}
-
-	/// Read a named chain marker.
-	pub fn get_chain_marker<T: Readable>(&self, marker: ChainMarker) -> Result<Option<T>, Error> {
-		self.db.get_ser(&to_key(CHAIN_MARKER_PREFIX, marker.name()))
-	}
-
-	/// Set a named chain marker.
-	pub fn set_chain_marker<T: Writeable>(
-		&self,
-		marker: ChainMarker,
-		value: &T,
-	) -> Result<(), Error> {
-		self.db
-			.put_ser(&to_key(CHAIN_MARKER_PREFIX, marker.name())[..], value)
-	}
-
-	/// Delete a named chain marker.
-	pub fn delete_chain_marker(&self, marker: ChainMarker) -> Result<(), Error> {
-		self.db.delete(&to_key(CHAIN_MARKER_PREFIX, marker.name()))
-	}
-
-	/// Low level function to delete directly by raw key.
-	pub fn delete(&self, key: &[u8]) -> Result<(), Error> {
-		self.db.delete(key)
-	}
-
-	/// Clear all full blocks and their derived metadata for a full genesis reset.
-	/// Delete raw records so obsolete body encodings do not need to be decoded.
-	/// Headers, chain selectors, and the durable reset marker are preserved.
-	/// The caller rebuilds genesis in this batch and completes the spent index
-	/// before clearing the reset marker.
-	pub(crate) fn clear_block_data(&self) -> Result<(), Error> {
-		for prefix in [
-			BLOCK_PREFIX,
-			BLOCK_INPUT_BITMAP_PREFIX,
-			BLOCK_SUMS_PREFIX,
-			BLOCK_SPENT_PREFIX,
-			BLOCK_SPENT_COMMITMENT_PREFIX,
-		] {
-			let keys = self
-				.db
-				.iter(&to_key(prefix, ""), |key, _| Ok(key.to_vec()))?
-				.collect::<Result<Vec<_>, Error>>()?;
-			for key in keys {
-				self.db.delete(&key)?;
-			}
+		if self
+			.db
+			.remove(Self::flag_table(flag), &to_key(BOOL_FLAG_PREFIX, flag))?
+		{
+			Ok(())
+		} else {
+			Err(Error::NotFoundErr(flag.into()))
 		}
-		self.set_spent_index_migrated(true)?;
-		self.set_spent_commitment_record_index_complete(false)?;
-		Ok(())
+	}
+
+	/// Read a database record by metadata key.
+	pub fn get_metadata<T: DBReadable>(&self, key: &str) -> Result<Option<T>, Error> {
+		self.db.get(Table::META, &to_key(METADATA_PREFIX, key))
+	}
+	/// Save metadata atomically with the changes it describes.
+	pub fn set_metadata<T: DBWriteable>(&self, key: &str, value: &T) -> Result<(), Error> {
+		self.db
+			.set(Table::META, &to_key(METADATA_PREFIX, key), value)
 	}
 
 	/// Remove discarded headers, including stored forks.
-	/// Only a marked full reset may call this, after rebuilding the body at genesis.
 	pub(crate) fn clear_header_data_except_genesis(&self, genesis: &Hash) -> Result<(), Error> {
-		let genesis_key = to_key(BLOCK_HEADER_PREFIX, genesis);
-		for prefix in [BLOCK_HEADER_PREFIX] {
-			let keys = self
-				.db
-				.iter(&to_key(prefix, ""), |key, _| Ok(key.to_vec()))?
-				.collect::<Result<Vec<_>, Error>>()?;
-			for key in keys {
-				if key != genesis_key {
-					self.db.delete(&key)?;
-				}
-			}
-		}
-		Ok(())
+		let header = self.get_block_header(genesis)?;
+		self.db.clear(Table::HEADERS)?;
+		self.save_block_header(&header)
 	}
 
 	/// Delete a full block. Does not delete any record associated with a block
@@ -801,17 +557,17 @@ impl<'a> Batch<'a> {
 			}
 		}
 
-		self.db.delete(&to_key(BLOCK_PREFIX, bh)[..])?;
+		self.db.delete(Table::BLOCKS, bh.as_bytes())?;
 
-		Self::ignore_not_found(self.delete_block_sums(bh))?;
-		Self::ignore_not_found(self.delete_spent_index(bh))?;
+		self.db.remove(Table::SUMS, bh.as_bytes())?;
+		self.db.remove(Table::SPENT, bh.as_bytes())?;
 
 		Ok(())
 	}
 
 	/// Delete a block header.
 	pub fn delete_block_header(&self, h: &Hash) -> Result<(), Error> {
-		self.db.delete(&to_key(BLOCK_HEADER_PREFIX, h)[..])
+		self.db.delete(Table::HEADERS, h.as_bytes())
 	}
 
 	/// Save a header unless an identical header is already stored.
@@ -827,7 +583,7 @@ impl<'a> Batch<'a> {
 			))),
 			Ok(_) => Ok(()),
 			Err(e) if e.store_error_is_not_found() => {
-				self.db.put_ser(&to_key(BLOCK_HEADER_PREFIX, hash), header)
+				self.db.set(Table::HEADERS, hash.as_bytes(), header)
 			}
 			Err(e) => Err(e),
 		}
@@ -835,88 +591,107 @@ impl<'a> Batch<'a> {
 
 	/// Save output_pos and block height to index.
 	pub fn save_output_pos_height(&self, commit: &Commitment, pos: CommitPos) -> Result<(), Error> {
-		self.db
-			.put_ser(&to_key(OUTPUT_POS_PREFIX, commit)[..], &pos)
-	}
-
-	fn kernel_pos_key(excess: &Commitment, pos: u64) -> Result<Vec<u8>, Error> {
-		to_key_u64(KERNEL_POS_PREFIX, excess, pos)
-	}
-
-	fn kernel_pos_prefix(excess: &Commitment) -> Vec<u8> {
-		to_key(KERNEL_POS_PREFIX, excess)
+		self.db.set(Table::OUTPUT_POS, commit.as_ref(), &pos)
 	}
 
 	/// Save kernel_pos and block height to index.
 	pub fn save_kernel_pos(&self, excess: &Commitment, pos: KernelPos) -> Result<(), Error> {
 		self.db
-			.put_ser(&Self::kernel_pos_key(excess, pos.pos)?[..], &pos)
+			.set(Table::KERNEL_POS, &commit_pos_key(excess, pos.pos), &pos)
 	}
 
 	/// Delete a kernel_pos index entry.
 	pub fn delete_kernel_pos(&self, excess: &Commitment, pos: u64) -> Result<(), Error> {
-		self.db.delete(&Self::kernel_pos_key(excess, pos)?)
+		self.db
+			.delete(Table::KERNEL_POS, &commit_pos_key(excess, pos))
 	}
 
-	/// Iterator over kernel_pos entries for a specific kernel excess.
+	/// Read positions for one excess in ascending PMMR order. The cursor
+	/// starts at this commitment and stops when it reaches the next one.
 	pub fn kernel_pos_iter(
 		&self,
 		excess: &Commitment,
 	) -> Result<impl Iterator<Item = Result<KernelPos, Error>> + '_, Error> {
-		let key = Self::kernel_pos_prefix(excess);
-		let protocol_version = self.db.protocol_version();
-		let context_id = self.db.get_context_id();
-		self.db.iter(&key, move |_, mut v| {
-			ser::deserialize_strict(&mut v, protocol_version, context_id, true).map_err(From::from)
-		})
+		let context_id = self.get_context_id();
+		let excess = *excess;
+		Ok(self
+			.db
+			.rows(Table::KERNEL_POS, excess.as_ref())?
+			.take_while(move |row| {
+				row.as_ref()
+					.map_or(true, |(key, _)| key.starts_with(excess.as_ref()))
+			})
+			.map(move |row| {
+				let (_, bytes) = row?;
+				Ok(ser::deserialize_db(context_id, &bytes)?)
+			}))
 	}
 
 	/// Clear the full kernel_pos index.
 	pub fn clear_kernel_pos_index(&self) -> Result<(), Error> {
-		let prefix = to_key(KERNEL_POS_PREFIX, "");
-		let keys = self
-			.db
-			.iter(&prefix, |k, _| Ok(k.to_vec()))?
-			.collect::<Result<Vec<_>, Error>>()?;
-		for key in keys {
-			self.db.delete(&key)?;
-		}
-		Ok(())
+		self.db.clear(Table::KERNEL_POS)
 	}
 
 	/// Clear up to `limit` full kernel_pos index entries.
 	pub fn clear_kernel_pos_index_chunk(&self, limit: usize) -> Result<usize, Error> {
-		let prefix = to_key(KERNEL_POS_PREFIX, "");
-		let keys = self
-			.db
-			.iter(&prefix, |k, _| Ok(k.to_vec()))?
-			.take(limit)
-			.collect::<Result<Vec<_>, Error>>()?;
-		let deleted = keys.len();
-		for key in keys {
-			self.db.delete(&key)?;
+		self.db.clear_chunk(Table::KERNEL_POS, limit)
+	}
+
+	/// Seek to the last NRD occurrence for this excess. If there is no match,
+	/// the cursor can land on the preceding excess, so check the prefix.
+	pub fn get_latest_nrd_kernel(&self, excess: &Commitment) -> Result<Option<CommitPos>, Error> {
+		let upper = commit_pos_key(excess, u64::MAX);
+		let Some((key, value)) = self.db.row_at_or_before(Table::NRD, &upper)? else {
+			return Ok(None);
+		};
+		let Some(position) = key.strip_prefix(excess.as_ref()) else {
+			return Ok(None);
+		};
+		let position = position
+			.try_into()
+			.map_err(|_| ser::Error::CorruptedData("Invalid NRD kernel position key".into()))?;
+		let pos = u64::from_be_bytes(position);
+		let height = ser::deserialize_db(self.get_context_id(), &value)?;
+		Ok(Some(CommitPos { pos, height }))
+	}
+
+	/// Append an NRD occurrence in increasing PMMR order for this excess.
+	pub fn save_nrd_kernel(&self, excess: &Commitment, pos: CommitPos) -> Result<(), Error> {
+		if self
+			.get_latest_nrd_kernel(excess)?
+			.is_some_and(|prev| pos.pos <= prev.pos)
+		{
+			return Err(Error::OtherErr("pos must be increasing".into()));
 		}
-		Ok(deleted)
+		self.db
+			.set(Table::NRD, &commit_pos_key(excess, pos.pos), &pos.height)
+	}
+
+	/// Keep occurrences through the previous header's kernel PMMR size.
+	pub fn rewind_nrd_kernel(&self, excess: &Commitment, rewind_pos: u64) -> Result<(), Error> {
+		while let Some(latest) = self.get_latest_nrd_kernel(excess)? {
+			if latest.pos <= rewind_pos {
+				break;
+			}
+			self.db
+				.delete(Table::NRD, &commit_pos_key(excess, latest.pos))?;
+		}
+		Ok(())
+	}
+
+	/// Clear recent NRD history before rebuilding it from the kernel PMMR.
+	pub fn clear_nrd_kernel_index(&self) -> Result<(), Error> {
+		self.db.clear(Table::NRD)
 	}
 
 	/// Clear up to `limit` retained spent commitment replay index entries.
 	pub fn clear_spent_commitment_index_chunk(&self, limit: usize) -> Result<usize, Error> {
-		let prefix = to_key(BLOCK_SPENT_COMMITMENT_PREFIX, "");
-		let keys = self
-			.db
-			.iter(&prefix, |k, _| Ok(k.to_vec()))?
-			.take(limit)
-			.collect::<Result<Vec<_>, Error>>()?;
-		let deleted = keys.len();
-		for key in keys {
-			self.db.delete(&key)?;
-		}
-		Ok(deleted)
+		self.db.clear_chunk(Table::SPENT_COMMITMENTS, limit)
 	}
 
 	/// Delete the output_pos index entry for a spent output.
 	pub fn delete_output_pos_height(&self, commit: &Commitment) -> Result<(), Error> {
-		self.db.delete(&to_key(OUTPUT_POS_PREFIX, commit))
+		self.db.delete(Table::OUTPUT_POS, commit.as_ref())
 	}
 
 	/// Delete the retained-block spend record for `spent` in block `hash`.
@@ -931,38 +706,24 @@ impl<'a> Batch<'a> {
 			.collect();
 
 		if !filtered_list.is_empty() {
-			self.db.put_ser(
-				&to_key(BLOCK_SPENT_COMMITMENT_PREFIX, spent)[..],
-				&filtered_list,
-			)?;
-		} else {
 			self.db
-				.delete(&to_key(BLOCK_SPENT_COMMITMENT_PREFIX, spent))?;
+				.set(Table::SPENT_COMMITMENTS, spent.as_ref(), &filtered_list)?;
+		} else {
+			self.db.delete(Table::SPENT_COMMITMENTS, spent.as_ref())?;
 		}
 
 		Ok(())
 	}
 
-	/// When using the output_pos iterator we have access to the index keys but not the
-	/// original commitment that the key is constructed from. So we need a way of comparing
-	/// a key with another commitment without reconstructing the commitment from the key bytes.
-	pub fn is_match_output_pos_key(&self, key: &[u8], commit: &Commitment) -> bool {
-		let commit_key = to_key(OUTPUT_POS_PREFIX, commit);
-		commit_key == key
-	}
-
-	/// Iterator over the output_pos index.
+	/// Iterate over raw commitment keys and their output positions.
 	pub fn output_pos_iter(
 		&self,
 	) -> Result<impl Iterator<Item = Result<(Vec<u8>, CommitPos), Error>> + '_, Error> {
-		let key = to_key(OUTPUT_POS_PREFIX, "");
-		let protocol_version = self.db.protocol_version();
-		let context_id = self.db.get_context_id();
-		self.db.iter(&key, move |k, mut v| {
-			ser::deserialize_strict(&mut v, protocol_version, context_id, true)
-				.map(|pos| (k.to_vec(), pos))
-				.map_err(From::from)
-		})
+		let context_id = self.get_context_id();
+		Ok(self.db.rows(Table::OUTPUT_POS, &[])?.map(move |row| {
+			let (key, bytes) = row?;
+			Ok((key, ser::deserialize_db(context_id, &bytes)?))
+		}))
 	}
 
 	/// Get output_pos from index.
@@ -981,7 +742,7 @@ impl<'a> Batch<'a> {
 
 	/// Get output_pos and block height from index.
 	pub fn get_output_pos_height(&self, commit: &Commitment) -> Result<Option<CommitPos>, Error> {
-		self.db.get_ser(&to_key(OUTPUT_POS_PREFIX, commit))
+		self.db.get(Table::OUTPUT_POS, commit.as_ref())
 	}
 
 	/// Get the previous header.
@@ -991,121 +752,44 @@ impl<'a> Batch<'a> {
 
 	/// Get block header.
 	pub fn get_block_header(&self, h: &Hash) -> Result<BlockHeader, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_HEADER_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::HEADERS, h.as_bytes()), || {
 			format!("BLOCK HEADER: {}", h)
 		})
 	}
 
-	/// Delete the block spent index.
-	fn delete_spent_index(&self, bh: &Hash) -> Result<(), Error> {
-		// Clean up the legacy input bitmap as well.
-		Self::ignore_not_found(self.db.delete(&to_key(BLOCK_INPUT_BITMAP_PREFIX, bh)))?;
-
-		// Tolerate a missing record: the spent index migration deletes
-		// entries outside the supported rewind window before their blocks
-		// are cleaned up.
-		Self::ignore_not_found(self.db.delete(&to_key(BLOCK_SPENT_PREFIX, bh)))
-	}
-
 	/// Save block_sums for the block.
 	pub fn save_block_sums(&self, h: &Hash, sums: BlockSums) -> Result<(), Error> {
-		self.db.put_ser(&to_key(BLOCK_SUMS_PREFIX, h)[..], &sums)
+		self.db.set(Table::SUMS, h.as_bytes(), &sums)
 	}
 
 	/// Get block_sums for the block.
 	pub fn get_block_sums(&self, h: &Hash) -> Result<BlockSums, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_SUMS_PREFIX, h)), || {
+		option_to_not_found(self.db.get(Table::SUMS, h.as_bytes()), || {
 			format!("Block sums for block: {}", h)
 		})
 	}
 
-	/// Delete the block_sums for the block.
-	fn delete_block_sums(&self, bh: &Hash) -> Result<(), Error> {
-		self.db.delete(&to_key(BLOCK_SUMS_PREFIX, bh))
-	}
-
 	/// Get the block input bitmap based on our spent index.
-	/// Fallback to legacy block input bitmap from the db.
 	pub fn get_block_input_bitmap(&self, bh: &Hash) -> Result<Bitmap, Error> {
-		match self.get_spent_index(bh) {
-			Ok(spent) => {
-				let mut bitmap = Bitmap::new();
-				for spent_output in spent {
-					let pos = spent_output.position.pos.try_into().map_err(|e| {
-						Error::OtherErr(format!(
-							"Invalid commit pos, spent index value {:?}, {}",
-							spent_output, e
-						))
-					})?;
-					bitmap.add(pos);
-				}
-				Ok(bitmap)
-			}
-			Err(e) if e.store_error_is_not_found() => self.get_legacy_input_bitmap(bh),
-			Err(e) => Err(e),
+		let spent = self.get_spent_index(bh)?;
+		let mut bitmap = Bitmap::new();
+		for spent_output in spent {
+			let pos = spent_output.position.pos.try_into().map_err(|e| {
+				Error::OtherErr(format!(
+					"Invalid commit pos, spent index value {:?}, {}",
+					spent_output, e
+				))
+			})?;
+			bitmap.add(pos);
 		}
+		Ok(bitmap)
 	}
-
-	fn get_legacy_input_bitmap(&self, bh: &Hash) -> Result<Bitmap, Error> {
-		option_to_not_found(
-			self.db
-				.get_with(&to_key(BLOCK_INPUT_BITMAP_PREFIX, bh), move |_, data| {
-					let bitmap =
-						Bitmap::try_deserialize::<croaring::Portable>(data).ok_or_else(|| {
-							Error::OtherErr(format!(
-								"Invalid legacy block input bitmap for block {}",
-								bh
-							))
-						})?;
-					if bitmap.get_serialized_size_in_bytes::<croaring::Portable>() != data.len() {
-						return Err(Error::OtherErr(format!(
-							"Invalid legacy block input bitmap for block {}",
-							bh
-						)));
-					}
-					Ok(bitmap)
-				}),
-			|| "legacy block input bitmap".to_string(),
-		)
-	}
-
 	/// Get the exact commitment-to-occurrence index for the specified block.
 	/// If we rewind the block, the positions are used to unspend its inputs.
 	pub fn get_spent_index(&self, bh: &Hash) -> Result<Vec<SpentOutput>, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_SPENT_PREFIX, bh)), || {
+		option_to_not_found(self.db.get(Table::SPENT, bh.as_bytes()), || {
 			format!("spent index: {}", bh)
 		})
-	}
-
-	/// Read a spent index entry written before the exact-occurrence format:
-	/// positions only, paired positionally with the block's inputs.
-	pub fn get_spent_index_legacy(&self, bh: &Hash) -> Result<Vec<CommitPos>, Error> {
-		option_to_not_found(self.db.get_ser(&to_key(BLOCK_SPENT_PREFIX, bh)), || {
-			format!("legacy spent index: {}", bh)
-		})
-	}
-
-	/// Write a legacy-format (positions only) spent index entry. Exists so
-	/// tests can model databases written before the exact-occurrence format.
-	#[cfg(test)]
-	pub fn save_spent_index_legacy(&self, h: &Hash, spent: &[CommitPos]) -> Result<(), Error> {
-		self.db
-			.put_ser(&to_key(BLOCK_SPENT_PREFIX, h)[..], &spent.to_vec())?;
-		Ok(())
-	}
-
-	/// Iterator over raw per-block spent index keys starting at `start`.
-	///
-	/// Values are deliberately not loaded: the spent index migration reads
-	/// each entry through the typed accessors after inspecting the record key.
-	/// The first key is greater than or equal to `start`, allowing the migration
-	/// to release its read transaction between write chunks.
-	pub fn spent_index_key_iter_from(
-		&self,
-		start: &[u8],
-	) -> Result<impl Iterator<Item = Result<Vec<u8>, Error>> + '_, Error> {
-		let prefix = to_key(BLOCK_SPENT_PREFIX, "");
-		self.db.iter_from(&prefix, start, |key, _| Ok(key.to_vec()))
 	}
 
 	/// Commits this batch. If it's a child batch, it will be merged with the
@@ -1123,37 +807,20 @@ impl<'a> Batch<'a> {
 	}
 
 	/// Iterator over all full blocks in the db.
-	/// Uses default db serialization strategy via db protocol version.
 	pub fn blocks_iter(&self) -> Result<impl Iterator<Item = Result<Block, Error>> + '_, Error> {
-		let key = to_key(BLOCK_PREFIX, "");
-		let protocol_version = self.db.protocol_version();
-		let context_id = self.db.get_context_id();
-		self.db.iter(&key, move |raw_key, mut v| {
-			let block: Block = ser::deserialize_strict(&mut v, protocol_version, context_id, true)?;
+		let context_id = self.get_context_id();
+		Ok(self.db.rows(Table::BLOCKS, &[])?.map(move |row| {
+			let (raw_key, bytes) = row?;
+			let block: Block = ser::deserialize_db(context_id, &bytes)?;
 			let block_hash = block.hash(context_id)?;
-			let expected_key = to_key(BLOCK_PREFIX, block_hash);
-			if raw_key != expected_key.as_slice() {
+			if raw_key != block_hash.as_bytes() {
 				return Err(Error::OtherErr(format!(
 					"full block {} is stored under noncanonical key {:?}",
 					block_hash, raw_key
 				)));
 			}
 			Ok(block)
-		})
-	}
-
-	/// Iterator over raw data for full blocks in the db.
-	/// Used during block migration (we need flexibility around deserialization).
-	pub fn blocks_raw_iter(
-		&self,
-	) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), Error>> + '_, Error> {
-		let key = to_key(BLOCK_PREFIX, "");
-		self.db.iter(&key, |k, v| Ok((k.to_vec(), v.to_vec())))
-	}
-
-	/// Protocol version of our underlying db.
-	pub fn protocol_version(&self) -> ProtocolVersion {
-		self.db.protocol_version()
+		}))
 	}
 }
 
@@ -1163,7 +830,7 @@ impl<'a> Batch<'a> {
 /// calculation.
 pub struct DifficultyIter<'a> {
 	start: Hash,
-	store: Option<Arc<ChainStore>>,
+	store: Option<Arc<ChainStateStore>>,
 	batch: Option<&'a Batch<'a>>,
 
 	// maintain state for both the "next" header in this iteration
@@ -1178,7 +845,7 @@ pub struct DifficultyIter<'a> {
 impl<'a> DifficultyIter<'a> {
 	/// Build a new iterator using the provided chain store and starting from
 	/// the provided block hash.
-	pub fn from<'b>(start: Hash, store: Arc<ChainStore>) -> DifficultyIter<'b> {
+	pub fn new<'b>(start: Hash, store: Arc<ChainStateStore>) -> DifficultyIter<'b> {
 		DifficultyIter {
 			start,
 			store: Some(store),
@@ -1209,7 +876,7 @@ impl<'a> Iterator for DifficultyIter<'a> {
 	fn next(&mut self) -> Option<Self::Item> {
 		// Get both header and previous_header if this is the initial iteration.
 		// Otherwise move prev_header to header and get the next prev_header.
-		let mut read_error: Option<mwc_store::lmdb::Error> = None;
+		let mut read_error: Option<mwc_store::Error> = None;
 
 		let (cur_header, cur_header_hash) = if self.header.is_none() {
 			if let Some(ref batch) = self.batch {
@@ -1276,7 +943,7 @@ impl<'a> Iterator for DifficultyIter<'a> {
 							Some(err) => {
 								return Some(Err(mwc_core::consensus::Error::HeaderIO(
 									err.to_string(),
-								)))
+								)));
 							}
 							None => return Some(Err(mwc_core::consensus::Error::HistoryTooShort)),
 						}
@@ -1290,7 +957,7 @@ impl<'a> Iterator for DifficultyIter<'a> {
 					return Some(Err(consensus::Error::DataOverflow(format!(
 						"DifficultyIter::next, {}",
 						e.to_string()
-					))))
+					))));
 				}
 			};
 
@@ -1322,297 +989,6 @@ impl<'a> Iterator for DifficultyIter<'a> {
 	}
 }
 
-/// Init the NRD "recent history" kernel index backed by the underlying db.
-/// List index supports multiple entries per key, maintaining insertion order.
-/// Allows for fast lookup of the most recent entry per excess commitment.
-pub fn nrd_recent_kernel_index() -> MultiIndex<CommitPos> {
-	MultiIndex::init(NRD_KERNEL_LIST_PREFIX, NRD_KERNEL_ENTRY_PREFIX)
-}
-
-/// Named chain markers stored in the chain DB.
-#[derive(Debug, Clone, Copy)]
-pub enum ChainMarker {
-	/// The last chain operation that crossed the LMDB/PMMR boundary.
-	LastChainOperation,
-}
-
-impl ChainMarker {
-	fn name(self) -> &'static str {
-		match self {
-			ChainMarker::LastChainOperation => "last_chain_operation",
-		}
-	}
-}
-
-/// Chain operation kind recorded in a pending operation marker.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ChainOperationKind {
-	/// PIBD reset.
-	PibdReset,
-	/// Reset chain head owner API operation.
-	ResetChainHead,
-	/// Reset body/header state to genesis.
-	ResetToGenesis,
-	/// Rewind triggered by a known bad block.
-	RewindBadBlock,
-	/// Full block processing.
-	ProcessBlock,
-	/// Single header processing.
-	ProcessHeader,
-	/// Header sync processing.
-	SyncHeaders,
-	/// Chain compaction.
-	Compact,
-	/// Readonly PMMR extension discard failed.
-	ReadonlyPmmrDiscard,
-}
-
-impl ChainOperationKind {
-	fn from_u8(value: u8) -> Option<Self> {
-		match value {
-			0 => Some(ChainOperationKind::PibdReset),
-			1 => Some(ChainOperationKind::ResetChainHead),
-			2 => Some(ChainOperationKind::ResetToGenesis),
-			3 => Some(ChainOperationKind::RewindBadBlock),
-			4 => Some(ChainOperationKind::ProcessBlock),
-			5 => Some(ChainOperationKind::ProcessHeader),
-			6 => Some(ChainOperationKind::SyncHeaders),
-			7 => Some(ChainOperationKind::Compact),
-			8 => Some(ChainOperationKind::ReadonlyPmmrDiscard),
-			_ => None,
-		}
-	}
-}
-
-impl Writeable for ChainOperationKind {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		let value = match self {
-			ChainOperationKind::PibdReset => 0,
-			ChainOperationKind::ResetChainHead => 1,
-			ChainOperationKind::ResetToGenesis => 2,
-			ChainOperationKind::RewindBadBlock => 3,
-			ChainOperationKind::ProcessBlock => 4,
-			ChainOperationKind::ProcessHeader => 5,
-			ChainOperationKind::SyncHeaders => 6,
-			ChainOperationKind::Compact => 7,
-			ChainOperationKind::ReadonlyPmmrDiscard => 8,
-		};
-		writer.write_u8(value)
-	}
-}
-
-impl Readable for ChainOperationKind {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let value = reader.read_u8()?;
-		Self::from_u8(value).ok_or(ser::Error::CorruptedData(format!(
-			"Invalid chain operation kind {}",
-			value
-		)))
-	}
-}
-
-/// Durable payload for an interrupted chain operation.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PendingChainOperation {
-	/// PIBD reset was interrupted.
-	PibdReset,
-	/// Full PIBD body and header reset was interrupted.
-	PibdResetBoth,
-	/// Reset to genesis was interrupted.
-	ResetToGenesis,
-	/// Chain-head reset was interrupted.
-	ResetChainHead {
-		/// Body head before the operation started.
-		original_body_head: Tip,
-		/// Header head before the operation started.
-		original_header_head: Tip,
-		/// Intended body head after the reset.
-		target_body_head: Tip,
-		/// Intended header head after the reset.
-		target_header_head: Tip,
-		/// Whether the operation intended to rewind header PMMR state.
-		rewind_headers: bool,
-	},
-	/// Generic operation that should recover by reconciling PMMRs to durable DB heads.
-	ReconcileHeads {
-		/// Operation kind.
-		kind: ChainOperationKind,
-		/// Body head before the operation started.
-		original_body_head: Tip,
-		/// Header head before the operation started.
-		original_header_head: Tip,
-	},
-	/// Chain compaction was interrupted after selecting a durable rewind horizon.
-	Compact {
-		/// Body head from which the compact horizon was selected.
-		original_body_head: Tip,
-		/// Header head before the operation started.
-		original_header_head: Tip,
-		/// Oldest body-chain state that must remain rewindable after compaction.
-		target_body_tail: Tip,
-	},
-}
-
-/// Keeps the in-memory recovery signal consistent with an installed durable
-/// pending-operation marker when control leaves an operation unexpectedly.
-///
-/// The marker owner must disarm the guard only after either clearing the marker
-/// or explicitly setting the recovery signal on a handled failure. In
-/// particular, dropping an armed guard during panic unwinding leaves the
-/// durable marker intact and makes the next chain access initiate recovery.
-#[must_use = "an installed pending chain operation must remain guarded until it is finalized"]
-pub(crate) struct PendingChainOperationGuard {
-	requires_init_recovery: Arc<AtomicBool>,
-	armed: bool,
-}
-
-impl PendingChainOperationGuard {
-	pub(crate) fn new(requires_init_recovery: Arc<AtomicBool>) -> Self {
-		Self {
-			requires_init_recovery,
-			armed: true,
-		}
-	}
-
-	pub(crate) fn disarm(&mut self) {
-		self.armed = false;
-	}
-
-	pub(crate) fn require_recovery(&mut self) {
-		self.requires_init_recovery.store(true, Ordering::SeqCst);
-		self.disarm();
-	}
-}
-
-impl Drop for PendingChainOperationGuard {
-	fn drop(&mut self) {
-		if self.armed {
-			self.requires_init_recovery.store(true, Ordering::SeqCst);
-		}
-	}
-}
-
-impl PendingChainOperation {
-	/// Operation kind for logging and recovery decisions.
-	pub fn kind(&self) -> ChainOperationKind {
-		match self {
-			PendingChainOperation::PibdReset | PendingChainOperation::PibdResetBoth => {
-				ChainOperationKind::PibdReset
-			}
-			PendingChainOperation::ResetToGenesis => ChainOperationKind::ResetToGenesis,
-			PendingChainOperation::ResetChainHead { .. } => ChainOperationKind::ResetChainHead,
-			PendingChainOperation::ReconcileHeads { kind, .. } => *kind,
-			PendingChainOperation::Compact { .. } => ChainOperationKind::Compact,
-		}
-	}
-}
-
-impl Writeable for PendingChainOperation {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		writer.write_u8(1)?;
-		match self {
-			PendingChainOperation::PibdReset => writer.write_u8(0),
-			PendingChainOperation::ResetToGenesis => writer.write_u8(1),
-			PendingChainOperation::ResetChainHead {
-				original_body_head,
-				original_header_head,
-				target_body_head,
-				target_header_head,
-				rewind_headers,
-			} => {
-				writer.write_u8(2)?;
-				original_body_head.write(writer)?;
-				original_header_head.write(writer)?;
-				target_body_head.write(writer)?;
-				target_header_head.write(writer)?;
-				writer.write_u8((*rewind_headers).into())
-			}
-			PendingChainOperation::ReconcileHeads {
-				kind,
-				original_body_head,
-				original_header_head,
-			} => {
-				writer.write_u8(3)?;
-				kind.write(writer)?;
-				original_body_head.write(writer)?;
-				original_header_head.write(writer)
-			}
-			PendingChainOperation::Compact {
-				original_body_head,
-				original_header_head,
-				target_body_tail,
-			} => {
-				writer.write_u8(4)?;
-				original_body_head.write(writer)?;
-				original_header_head.write(writer)?;
-				target_body_tail.write(writer)
-			}
-			PendingChainOperation::PibdResetBoth => writer.write_u8(5),
-		}
-	}
-}
-
-impl Readable for PendingChainOperation {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let version = reader.read_u8()?;
-		if version != 1 {
-			return Err(ser::Error::CorruptedData(format!(
-				"Invalid pending chain operation version {}",
-				version
-			)));
-		}
-
-		let variant = reader.read_u8()?;
-		match variant {
-			0 => Ok(PendingChainOperation::PibdReset),
-			1 => Ok(PendingChainOperation::ResetToGenesis),
-			2 => {
-				let original_body_head = Tip::read(reader)?;
-				let original_header_head = Tip::read(reader)?;
-				let target_body_head = Tip::read(reader)?;
-				let target_header_head = Tip::read(reader)?;
-				let rewind_headers = match reader.read_u8()? {
-					0 => false,
-					1 => true,
-					x => {
-						return Err(ser::Error::CorruptedData(format!(
-							"Invalid pending chain operation rewind_headers value {}",
-							x
-						)))
-					}
-				};
-				Ok(PendingChainOperation::ResetChainHead {
-					original_body_head,
-					original_header_head,
-					target_body_head,
-					target_header_head,
-					rewind_headers,
-				})
-			}
-			3 => {
-				let kind = ChainOperationKind::read(reader)?;
-				let original_body_head = Tip::read(reader)?;
-				let original_header_head = Tip::read(reader)?;
-				Ok(PendingChainOperation::ReconcileHeads {
-					kind,
-					original_body_head,
-					original_header_head,
-				})
-			}
-			4 => Ok(PendingChainOperation::Compact {
-				original_body_head: Tip::read(reader)?,
-				original_header_head: Tip::read(reader)?,
-				target_body_tail: Tip::read(reader)?,
-			}),
-			5 => Ok(PendingChainOperation::PibdResetBoth),
-			x => Err(ser::Error::CorruptedData(format!(
-				"Invalid pending chain operation variant {}",
-				x
-			))),
-		}
-	}
-}
-
 #[derive(Debug)]
 struct BoolFlag(bool);
 
@@ -1622,8 +998,8 @@ impl From<BoolFlag> for bool {
 	}
 }
 
-impl Readable for BoolFlag {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+impl DBReadable for BoolFlag {
+	fn read_db<R: ser::DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		let x = reader.read_u8()?;
 		match x {
 			0 => Ok(BoolFlag(false)),
@@ -1636,8 +1012,8 @@ impl Readable for BoolFlag {
 	}
 }
 
-impl Writeable for BoolFlag {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl DBWriteable for BoolFlag {
+	fn write_db<W: ser::DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u8(self.0.into())?;
 		Ok(())
 	}
@@ -1648,7 +1024,7 @@ mod tests {
 	use super::*;
 	use mwc_core::core::{CommitWrapper, Input, OutputFeatures};
 	use mwc_core::global;
-	use mwc_core::ser::{BinReader, ProtocolVersion};
+	use mwc_core::ser::ProtocolVersion;
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 	use std::fs;
 
@@ -1662,22 +1038,95 @@ mod tests {
 		header
 	}
 
+	// The same header has the same storage layout on its own and inside
+	// a block. Database versions must stay out of the wire representation.
 	#[test]
-	fn pibd_reset_markers_preserve_body_only_encoding() {
-		for (operation, bytes) in [
-			(PendingChainOperation::PibdReset, vec![1, 0]),
-			(PendingChainOperation::PibdResetBoth, vec![1, 5]),
-		] {
-			assert_eq!(
-				ser::ser_vec(0, &operation, ProtocolVersion::local(), true).unwrap(),
-				bytes
-			);
-			let decoded: PendingChainOperation =
-				ser::deserialize_strict(&mut bytes.as_slice(), ProtocolVersion::local(), 0, true)
-					.unwrap();
-			assert_eq!(decoded, operation);
-			assert_eq!(decoded.kind(), ChainOperationKind::PibdReset);
+	fn block_record_version_is_checked_by_lookups_and_iteration() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let store = ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap();
+		let batch = store.batch_write().unwrap();
+		let mut block = Block::default(0);
+		block.header = test_header(1, Hash::default());
+		let hash = block.hash(0).unwrap();
+		batch.save_block_header(&block.header).unwrap();
+		batch.save_block(&block).unwrap();
+		let mut bytes = batch
+			.db
+			.get_bytes(Table::BLOCKS, hash.as_bytes())
+			.unwrap()
+			.unwrap();
+		let header = batch
+			.db
+			.get_bytes(Table::HEADERS, hash.as_bytes())
+			.unwrap()
+			.unwrap();
+		let body = ser::serialize_db(0, &block.body).unwrap();
+		assert_eq!(bytes[0], 1);
+		assert_eq!(header[0], 1);
+		assert_eq!(body[0], 1);
+		assert_eq!(&bytes[1..], [header.as_slice(), body.as_slice()].concat());
+		assert_eq!(
+			ser::serialize_network_vec(0, &block, ProtocolVersion(3), true).unwrap(),
+			[&header[1..], &body[1..]].concat()
+		);
+		assert_eq!(batch.get_block(&hash).unwrap().header, block.header);
+
+		// Corrupt each version in turn. Both lookups and scans must reach
+		// the corresponding reader and reject the unsupported layout.
+		for offset in [0, 1, 1 + header.len()] {
+			bytes[offset] = 2;
+			batch
+				.db
+				.put_bytes(Table::BLOCKS, hash.as_bytes(), &bytes)
+				.unwrap();
+			for result in [
+				batch.get_block(&hash),
+				batch.blocks_iter().unwrap().next().unwrap(),
+			] {
+				assert!(matches!(result,
+					Err(Error::SerErr(ser::Error::UnexpectedData { expected, received }))
+						if expected == [1] && received == [2]
+				));
+			}
+			bytes[offset] = 1;
 		}
+	}
+
+	// The list stores its count once. Each position checks its own version.
+	// An empty list stores only a zero count.
+	#[test]
+	fn list_elements_validate_their_own_versions() {
+		let positions = vec![
+			CommitPos { pos: 11, height: 5 },
+			CommitPos { pos: 15, height: 6 },
+		];
+		let mut bytes = ser::serialize_db(0, &positions).unwrap();
+		let first = ser::serialize_db(0, &positions[0]).unwrap();
+		assert_eq!(first.len(), 1 + 2 * 8);
+		assert_eq!(&bytes[..8], &2u64.to_be_bytes());
+		let second = 8 + first.len();
+		assert_eq!(&bytes[8..second], first.as_slice());
+		assert_eq!(bytes[second], 1);
+		assert_eq!(
+			ser::deserialize_db::<Vec<CommitPos>>(0, &bytes).unwrap(),
+			positions
+		);
+		// A whole missing position must be detected just like a partial one.
+		assert!(ser::deserialize_db::<Vec<CommitPos>>(0, &bytes[..second]).is_err());
+		bytes[second] = 2;
+		assert!(matches!(
+			ser::deserialize_db::<Vec<CommitPos>>(0, &bytes),
+			Err(ser::Error::UnexpectedData { .. })
+		));
+		let empty = ser::serialize_db(0, &Vec::<SpentOutput>::new()).unwrap();
+		assert_eq!(empty, 0u64.to_be_bytes());
+		assert!(ser::deserialize_db::<Vec<SpentOutput>>(0, &empty)
+			.unwrap()
+			.is_empty());
+		assert!(ser::deserialize_db::<Vec<SpentOutput>>(0, &[]).is_err());
+		assert_eq!(ser::serialize_db(0, &BoolFlag(true)).unwrap(), [1]);
+		assert_eq!(ser::serialize_db(0, &42u64).unwrap(), 42u64.to_be_bytes());
 	}
 
 	#[test]
@@ -1689,7 +1138,7 @@ mod tests {
 		let child = test_header(2, header.hash(0).unwrap());
 		let hash = header.hash(0).unwrap();
 		let child_hash = child.hash(0).unwrap();
-		let store = ChainStore::new(0, dir.path().to_str().unwrap()).unwrap();
+		let store = ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap();
 		{
 			let batch = store.batch_write().unwrap();
 			batch.save_block_header(&parent).unwrap();
@@ -1699,7 +1148,7 @@ mod tests {
 			batch.commit().unwrap();
 		}
 		drop(store);
-		let store = ChainStore::new(0, dir.path().to_str().unwrap()).unwrap();
+		let store = ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap();
 		{
 			let batch = store.batch_write().unwrap();
 			batch.save_block_header(&header).unwrap();
@@ -1714,8 +1163,8 @@ mod tests {
 			ProtocolVersion::local(),
 		] {
 			assert_eq!(
-				ser::ser_vec(0, &stored, version, true).unwrap(),
-				ser::ser_vec(0, &header, version, true).unwrap()
+				ser::serialize_network_vec(0, &stored, version, true).unwrap(),
+				ser::serialize_network_vec(0, &header, version, true).unwrap()
 			);
 		}
 		let json = mwc_crates::serde_json::to_value(&stored).unwrap();
@@ -1739,130 +1188,50 @@ mod tests {
 			.store_error_is_not_found());
 	}
 
-	fn read_bool_flag(bytes: &[u8]) -> Result<BoolFlag, ser::Error> {
-		let mut source = bytes;
-		let mut reader = BinReader::new(&mut source, ProtocolVersion::local(), 0, true);
-		BoolFlag::read(&mut reader)
-	}
-
+	// Save a header and a flag under the same name in a child batch. The
+	// outer commit must expose both values. Deleting the flag restores its
+	// default value of false.
 	#[test]
-	fn legacy_storage_upgrade_initializes_empty_database_without_reset() {
+	fn named_metadata_and_flags_commit_with_the_outer_batch() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
-		let store = ChainStore::new(0, dir.path().to_str().unwrap()).unwrap();
-		store.reset_legacy_blocks().unwrap();
-		assert!(store.pending_chain_operation().unwrap().is_none());
-		assert!(!store.db.exists(&[HEAD_PREFIX]).unwrap());
-		let batch = store.batch_read().unwrap();
-		assert!(batch.is_blocks_v3_migrated().unwrap());
-		assert!(batch.get_bool_flag("coinbase_s2c_blocks_checked").unwrap());
-	}
-
-	#[test]
-	fn legacy_storage_upgrade_schedules_reset_without_decoding_bodies() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		for (has_head, has_body) in [(true, false), (false, true), (true, true)] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let store = ChainStore::new(0, dir.path().to_str().unwrap()).unwrap();
-			let block = Block::default(0);
-			let hash = block.hash(0).unwrap();
-			let tip = Tip::try_from_header(&block.header).unwrap();
-			let body_key = to_key(BLOCK_PREFIX, hash);
-			let metadata_keys = [
-				BLOCK_INPUT_BITMAP_PREFIX,
-				BLOCK_SUMS_PREFIX,
-				BLOCK_SPENT_PREFIX,
-				BLOCK_SPENT_COMMITMENT_PREFIX,
-			]
-			.map(|prefix| to_key(prefix, hash));
-			{
-				let batch = store.batch_write().unwrap();
-				batch.save_block_header(&block.header).unwrap();
-				batch.save_header_head(&tip).unwrap();
-				if has_head {
-					batch.save_body_head(&tip).unwrap();
-				}
-				if has_body {
-					// An obsolete format must never reach the current block reader.
-					batch.db.put(&body_key, b"obsolete block bytes").unwrap();
-				}
-				for key in &metadata_keys {
-					batch.db.put(key, b"obsolete index bytes").unwrap();
-				}
-				// The S2C check alone must not skip the old database format reset.
-				batch
-					.set_bool_flag("coinbase_s2c_blocks_checked", true)
-					.unwrap();
-				batch
-					.set_spent_commitment_record_index_complete(true)
-					.unwrap();
-				batch.commit().unwrap();
-			}
-
-			store.reset_legacy_blocks().unwrap();
-			assert_eq!(store.block_exists(&hash).unwrap(), has_body);
-			for key in &metadata_keys {
-				assert!(store.db.exists(key).unwrap());
-			}
-			assert_eq!(store.get_block_header(&hash).unwrap(), block.header);
-			assert_eq!(store.header_head().unwrap(), tip);
-			assert_eq!(
-				store.pending_chain_operation().unwrap(),
-				Some(PendingChainOperation::ResetToGenesis)
-			);
-			{
-				let batch = store.batch_read().unwrap();
-				assert!(batch.is_blocks_v3_migrated().unwrap());
-				assert!(batch.get_bool_flag("coinbase_s2c_blocks_checked").unwrap());
-				assert!(!batch.is_spent_index_migrated().unwrap());
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-			}
-			// Restarting between this transaction and PMMR recovery retains the
-			// same durable reset request, even with both format flags complete.
-			store.reset_legacy_blocks().unwrap();
-			assert_eq!(
-				store.pending_chain_operation().unwrap(),
-				Some(PendingChainOperation::ResetToGenesis)
-			);
-
-			// Cleanup is part of the caller's genesis transaction. Aborting it
-			// must retain both body data and the original index flags for retry.
-			{
-				let batch = store.batch_write().unwrap();
-				batch.clear_block_data().unwrap();
-				assert!(!batch.block_exists(&hash).unwrap());
-			}
-			assert_eq!(store.block_exists(&hash).unwrap(), has_body);
-			for key in &metadata_keys {
-				assert!(store.db.exists(key).unwrap());
-			}
-			{
-				let batch = store.batch_read().unwrap();
-				assert!(!batch.is_spent_index_migrated().unwrap());
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-			}
-			// Raw cleanup also handles unreadable legacy bodies. Repeating the
-			// committed cleanup leaves retained headers and the reset marker intact.
-			for _ in 0..2 {
-				let batch = store.batch_write().unwrap();
-				batch.clear_block_data().unwrap();
-				batch.commit().unwrap();
-			}
-			assert!(!store.block_exists(&hash).unwrap());
-			for key in &metadata_keys {
-				assert!(!store.db.exists(key).unwrap());
-			}
-			assert_eq!(store.get_block_header(&hash).unwrap(), block.header);
-			assert_eq!(store.header_head().unwrap(), tip);
-			assert_eq!(store.db.exists(&[HEAD_PREFIX]).unwrap(), has_head);
-			assert_eq!(
-				store.pending_chain_operation().unwrap(),
-				Some(PendingChainOperation::ResetToGenesis)
-			);
-			let batch = store.batch_read().unwrap();
-			assert!(batch.is_spent_index_migrated().unwrap());
-			assert!(!batch.is_spent_commitment_record_index_complete().unwrap());
+		let store = ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap();
+		let header = test_header(1, Hash::default());
+		let mut tx = store.batch_write().unwrap();
+		assert!(!tx.get_bool_flag("upgrade").unwrap());
+		assert_eq!(tx.get_metadata::<BlockHeader>("upgrade").unwrap(), None);
+		{
+			let child = tx.child().unwrap();
+			child.set_metadata("upgrade", &header).unwrap();
+			child.set_bool_flag("upgrade", true).unwrap();
+			child.commit().unwrap();
 		}
+		assert_eq!(
+			tx.get_metadata::<BlockHeader>("upgrade").unwrap(),
+			Some(header.clone())
+		);
+		assert!(!store
+			.batch_read()
+			.unwrap()
+			.get_bool_flag("upgrade")
+			.unwrap());
+		tx.commit().unwrap();
+		let tx = store.batch_write().unwrap();
+		assert!(tx.get_bool_flag("upgrade").unwrap());
+		assert_eq!(
+			tx.get_metadata::<BlockHeader>("upgrade").unwrap(),
+			Some(header)
+		);
+		tx.delete_bool_flag("upgrade").unwrap();
+		tx.commit().unwrap();
+		assert!(!store
+			.batch_read()
+			.unwrap()
+			.get_bool_flag("upgrade")
+			.unwrap());
+	}
+	fn read_bool_flag(bytes: &[u8]) -> Result<BoolFlag, ser::Error> {
+		ser::deserialize_db(0, bytes)
 	}
 
 	#[test]
@@ -1870,7 +1239,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/block_writes_require_exact_separately_stored_header";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let mut expected_block = Block::default(0);
 		expected_block.header.height = 1;
@@ -1904,7 +1273,7 @@ mod tests {
 		// model raw corruption and require the same complete-header invariant.
 		batch
 			.db
-			.put_ser(&to_key(BLOCK_PREFIX, expected_hash), &altered_block)
+			.set(Table::BLOCKS, expected_hash.as_bytes(), &altered_block)
 			.unwrap();
 		match batch.delete_block(&expected_hash).unwrap_err() {
 			Error::OtherErr(msg) => assert!(msg.contains("separately stored header"), "{}", msg),
@@ -1924,7 +1293,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 
 		let stored_commit = secp.commit_value(1).unwrap();
@@ -1973,7 +1342,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 
 		let mut block = Block::default(0);
 		block.header.height = 1;
@@ -2016,7 +1385,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commitment = secp.commit_value(11).unwrap();
 		let mut block = Block::default(0);
@@ -2091,22 +1460,22 @@ mod tests {
 				std::process::id()
 			);
 			let _ = fs::remove_dir_all(&chain_dir);
-			let store = ChainStore::new(0, &chain_dir).unwrap();
+			let store = ChainStateStore::new(0, &chain_dir).unwrap();
 
 			let mut block = Block::default(0);
 			block.header.height = 1;
 			block.header.pow.proof.nonces[0] = 1;
 			let block_hash = block.hash(0).unwrap();
-			let mut malformed_key = to_key(BLOCK_PREFIX, block_hash);
+			let mut malformed_key = block_hash.to_vec();
 			match malformed_key_kind {
-				"wrong_hash" => malformed_key[2] ^= 1,
+				"wrong_hash" => malformed_key[0] ^= 1,
 				"extra_suffix" => malformed_key.push(0),
 				_ => unreachable!(),
 			}
 
 			{
 				let batch = store.batch_write().unwrap();
-				batch.db.put_ser(&malformed_key, &block).unwrap();
+				batch.db.set(Table::BLOCKS, &malformed_key, &block).unwrap();
 				batch.commit().unwrap();
 			}
 
@@ -2124,7 +1493,7 @@ mod tests {
 					}
 					other => panic!("expected noncanonical-key error, got {:?}", other),
 				}
-				assert!(batch.db.exists(&malformed_key).unwrap());
+				assert!(batch.db.exists(Table::BLOCKS, &malformed_key).unwrap());
 			}
 
 			drop(store);
@@ -2155,7 +1524,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/kernel_pos_iter_filters_excess_and_orders_by_pos";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 		let excess = Commitment::from_vec(vec![1; 33]).unwrap();
 		let other_excess = Commitment::from_vec(vec![2; 33]).unwrap();
 
@@ -2214,7 +1583,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/clear_kernel_pos_index_chunk_deletes_bounded_batches";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 		let excess = Commitment::from_vec(vec![3; 33]).unwrap();
 		let other_excess = Commitment::from_vec(vec![4; 33]).unwrap();
 
@@ -2275,7 +1644,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/spent_commitment_record_index_complete_flag_roundtrips";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		{
 			let batch = store.batch_read().unwrap();
@@ -2317,7 +1686,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/clear_spent_commitment_index_chunk_deletes_bounded_batches";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 		let first_commit = Commitment::from_vec(vec![5; 33]).unwrap();
 		let second_commit = Commitment::from_vec(vec![6; 33]).unwrap();
 
@@ -2361,56 +1730,20 @@ mod tests {
 	}
 
 	#[test]
-	fn block_input_bitmap_falls_back_to_legacy_only_when_spent_index_missing() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir =
-			"target/block_input_bitmap_falls_back_to_legacy_only_when_spent_index_missing";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
-		let block_hash = Hash::from_vec(&[42; Hash::LEN]);
-		let legacy_bitmap = Bitmap::of(&[7]);
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.db
-				.put(
-					&to_key(BLOCK_INPUT_BITMAP_PREFIX, &block_hash),
-					&legacy_bitmap.serialize::<croaring::Portable>(),
-				)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let batch = store.batch_read().unwrap();
-		let bitmap = batch.get_block_input_bitmap(&block_hash).unwrap();
-		assert!(bitmap.contains(7));
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
 	fn block_input_bitmap_propagates_corrupt_spent_index() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/block_input_bitmap_propagates_corrupt_spent_index";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 		let block_hash = Hash::from_vec(&[43; Hash::LEN]);
-		let legacy_bitmap = Bitmap::of(&[8]);
 
 		{
+			// Leave only the version and one byte of the first commitment.
+			// The reader must reject this truncated spent output.
 			let batch = store.batch_write().unwrap();
 			batch
 				.db
-				.put(&to_key(BLOCK_SPENT_PREFIX, &block_hash), &[1])
-				.unwrap();
-			batch
-				.db
-				.put(
-					&to_key(BLOCK_INPUT_BITMAP_PREFIX, &block_hash),
-					&legacy_bitmap.serialize::<croaring::Portable>(),
-				)
+				.put_bytes(Table::SPENT, block_hash.as_bytes(), &[1, 0])
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -2418,67 +1751,6 @@ mod tests {
 		let batch = store.batch_read().unwrap();
 		let err = batch.get_block_input_bitmap(&block_hash).unwrap_err();
 		assert!(!err.store_error_is_not_found(), "{:?}", err);
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
-	fn block_input_bitmap_rejects_corrupt_legacy_bitmap() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = "target/block_input_bitmap_rejects_corrupt_legacy_bitmap";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
-		let block_hash = Hash::from_vec(&[44; Hash::LEN]);
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.db
-				.put(&to_key(BLOCK_INPUT_BITMAP_PREFIX, &block_hash), &[3])
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let batch = store.batch_read().unwrap();
-		match batch.get_block_input_bitmap(&block_hash).unwrap_err() {
-			Error::OtherErr(msg) => {
-				assert!(msg.contains("Invalid legacy block input bitmap"), "{}", msg)
-			}
-			other => panic!("expected corrupt legacy bitmap error, got {:?}", other),
-		}
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
-	fn block_input_bitmap_rejects_legacy_bitmap_trailing_data() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = "target/block_input_bitmap_rejects_legacy_bitmap_trailing_data";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
-		let block_hash = Hash::from_vec(&[45; Hash::LEN]);
-		let legacy_bitmap = Bitmap::of(&[9]);
-		let mut serialized = legacy_bitmap.serialize::<croaring::Portable>();
-		serialized.push(0xff);
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.db
-				.put(&to_key(BLOCK_INPUT_BITMAP_PREFIX, &block_hash), &serialized)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let batch = store.batch_read().unwrap();
-		match batch.get_block_input_bitmap(&block_hash).unwrap_err() {
-			Error::OtherErr(msg) => {
-				assert!(msg.contains("Invalid legacy block input bitmap"), "{}", msg)
-			}
-			other => panic!("expected corrupt legacy bitmap error, got {:?}", other),
-		}
 		drop(batch);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
@@ -2537,91 +1809,5 @@ mod tests {
 			Error::OtherErr(msg) if msg.contains("conflicting spent commitment records")
 		));
 		assert_eq!(records, vec![original]);
-	}
-}
-
-#[cfg(test)]
-mod s2c_storage_tests {
-	use super::*;
-	use mwc_core::global;
-	use mwc_crates::secp::s2c::Opening;
-	use mwc_crates::secp::{self, Secp256k1};
-
-	#[test]
-	fn s2c_storage_upgrade_schedules_reset_only_for_exact_legacy_records() {
-		for (case, context_id) in [(0, 943_120), (1, 943_121), (2, 943_122)] {
-			global::init_global_chain_type(context_id, global::ChainTypes::AutomatedTesting)
-				.unwrap();
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let store = ChainStore::new(context_id, dir.path().to_str().unwrap()).unwrap();
-			let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
-			let secret = secp::key::SecretKey::from_slice(&secp, &[1; 32]).unwrap();
-			let point = secp::key::PublicKey::from_secret_key(&secp, &secret).unwrap();
-			let mut block = Block::default(context_id);
-			block.header.height = 4;
-			block.coinbase_opening = Some(
-				Opening::from_slice(&secp, &point.serialize_vec(&secp, true).unwrap()).unwrap(),
-			);
-			let hash = block.hash(context_id).unwrap();
-			let version = ProtocolVersion(3);
-			let mut bytes = Vec::new();
-			block
-				.write_legacy(&mut ser::BinWriter::new(
-					&mut bytes, version, context_id, true,
-				))
-				.unwrap();
-			if case != 0 {
-				bytes.extend_from_slice(&block.coinbase_opening.unwrap().serialize());
-			}
-			if case == 2 {
-				bytes.pop();
-			}
-			{
-				let batch = store.batch_write().unwrap();
-				batch.set_blocks_v3_migrated(true).unwrap();
-				batch.save_block_header(&block.header).unwrap();
-				batch.db.put(&to_key(BLOCK_PREFIX, hash), &bytes).unwrap();
-				batch
-					.save_body_head(&Tip::try_from_header(&block.header).unwrap())
-					.unwrap();
-				batch
-					.save_header_head(&Tip::try_from_header(&block.header).unwrap())
-					.unwrap();
-				batch.commit().unwrap();
-			}
-			let result = store.reset_legacy_blocks();
-			if case == 0 {
-				result.unwrap();
-				assert!(store.block_exists(&hash).unwrap());
-				assert_eq!(
-					store.pending_chain_operation().unwrap(),
-					Some(PendingChainOperation::ResetToGenesis)
-				);
-				assert_eq!(store.get_block_header(&hash).unwrap(), block.header);
-				// A crash before PMMR recovery must retain the same reset request.
-				store.reset_legacy_blocks().unwrap();
-				assert_eq!(
-					store.pending_chain_operation().unwrap(),
-					Some(PendingChainOperation::ResetToGenesis)
-				);
-			} else if case == 1 {
-				result.unwrap();
-				let restored = store.get_block(&hash).unwrap();
-				assert_eq!(restored.coinbase_opening, block.coinbase_opening);
-				assert!(store.pending_chain_operation().unwrap().is_none());
-				let mut conflicting = block.clone();
-				conflicting.coinbase_opening = None;
-				assert!(!blocks_equal_as_v3(context_id, &restored, &conflicting).unwrap());
-				assert!(store
-					.batch_write()
-					.unwrap()
-					.save_block(&conflicting)
-					.is_err());
-			} else {
-				assert!(result.is_err());
-				assert!(store.block_exists(&hash).unwrap());
-				assert!(store.pending_chain_operation().unwrap().is_none());
-			}
-		}
 	}
 }

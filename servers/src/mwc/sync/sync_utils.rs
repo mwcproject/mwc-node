@@ -313,7 +313,7 @@ impl TestPeerStatus for Peers {
 		assert_eq!(summary.persistence_failures, 0);
 	}
 	fn get_banned_peers(&self) -> std::collections::HashSet<mwc_p2p::PeerAddr> {
-		self.find_peers(mwc_p2p::State::Banned, Capabilities::UNKNOWN)
+		self.find_peers(mwc_p2p::PeerState::Banned, Capabilities::UNKNOWN)
 			.unwrap()
 			.into_iter()
 			.map(|p| p.addr)

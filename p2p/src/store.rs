@@ -23,27 +23,23 @@ use std::cmp::{max, Reverse};
 
 use crate::msg::validate_user_agent;
 use crate::types::{Capabilities, PeerAddr, ReasonForBan};
-use mwc_core::ser::{self, ProtocolVersion, Readable, Reader, Writeable, Writer};
-use mwc_core::ser_multiread;
-use mwc_core::ser_multiwrite;
+use mwc_core::ser::{self, DBReadable, DBReader, DBWriteable, DBWriter, ProtocolVersion};
 use mwc_crates::enum_primitive::{
 	enum_from_primitive, enum_from_primitive_impl, enum_from_primitive_impl_ty,
 };
 use mwc_crates::log::{debug, info};
 use mwc_store::{self, option_to_not_found, to_key, Error};
 
-const DB_NAME: &str = "peerV2";
-const STORE_SUBPATH: &str = "peers";
-
+const TABLE_PEERS: &str = "peers";
 const PEER_PREFIX: u8 = b'P';
 const MAX_STORED_NON_BANNED_PEERS: usize = 3_000;
 const MAX_STORED_BANNED_PEERS: usize = 10_000;
 
-// Types of messages
 enum_from_primitive! {
+	/// Peer status persisted in the peer database.
 	#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 	#[serde(crate = "serde")]
-	pub enum State {
+	pub enum PeerState {
 		Healthy = 0,
 		Banned = 1,
 		Defunct = 2,
@@ -62,7 +58,7 @@ pub struct PeerData {
 	/// The peer user agent.
 	pub user_agent: String,
 	/// State the peer has been detected with.
-	pub flags: State,
+	pub flags: PeerState,
 	/// The time the peer was last banned
 	pub last_banned: i64,
 	/// The reason for the ban
@@ -73,8 +69,13 @@ pub struct PeerData {
 	pub version: ProtocolVersion,
 }
 
-impl Writeable for PeerData {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl PeerData {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBWriteable for PeerData {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		if self.user_agent.len() > 10_000 {
 			return Err(ser::Error::TooLargeWriteErr(format!(
 				"Unreasonable long User Agent. UA length is {}",
@@ -82,54 +83,29 @@ impl Writeable for PeerData {
 			)));
 		}
 		validate_user_agent(&self.user_agent, "PeerData.user_agent")?;
-		self.addr.write(writer)?;
-		ser_multiwrite!(
-			writer,
-			[write_u32, self.capabilities.bits()],
-			[write_bytes, &self.user_agent],
-			[write_u8, self.flags as u8],
-			[write_i64, self.last_banned],
-			[write_i32, self.ban_reason as i32],
-			[write_i64, self.last_connected],
-			[write_u32, self.version.value()]
-		);
-		Ok(())
+		self.addr.write_db(writer)?;
+		writer.write_u32(self.capabilities.bits())?;
+		writer.write_bytes(&self.user_agent)?;
+		writer.write_u8(self.flags as u8)?;
+		writer.write_i64(self.last_banned)?;
+		writer.write_i32(self.ban_reason as i32)?;
+		writer.write_i64(self.last_connected)?;
+		writer.write_u32(self.version.value())
 	}
 }
 
-impl Readable for PeerData {
-	fn read<R: Reader>(reader: &mut R) -> Result<PeerData, ser::Error> {
-		let addr = PeerAddr::read(reader)?;
+impl DBReadable for PeerData {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<PeerData, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		let addr = PeerAddr::read_db(reader)?;
 		let capab = reader.read_u32()?;
 		let ua = reader.read_bytes_len_prefix()?;
-		let (fl, lb, br) = ser_multiread!(reader, read_u8, read_i64, read_i32);
+		let fl = reader.read_u8()?;
+		let lb = reader.read_i64()?;
+		let br = reader.read_i32()?;
 
-		let bytes_before_lc = reader.bytes_read();
-		let lc = reader.read_i64();
-		let last_connected = match lc {
-			Ok(lc) => lc,
-			Err(ser::Error::IOErr(err))
-				if err.kind() == std::io::ErrorKind::UnexpectedEof
-					&& reader.bytes_read() == bytes_before_lc
-					&& !reader.has_pending_data() =>
-			{
-				0
-			}
-			Err(e) => return Err(e),
-		};
-
-		let bytes_before_version = reader.bytes_read();
-		let version = match ProtocolVersion::read(reader) {
-			Ok(version) => version,
-			Err(ser::Error::IOErr(err))
-				if err.kind() == std::io::ErrorKind::UnexpectedEof
-					&& reader.bytes_read() == bytes_before_version
-					&& !reader.has_pending_data() =>
-			{
-				ProtocolVersion(1)
-			}
-			Err(e) => return Err(e),
-		};
+		let last_connected = reader.read_i64()?;
+		let version = ProtocolVersion(reader.read_u32()?);
 
 		let user_agent = String::from_utf8(ua)
 			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read user agent, {}", e)))?;
@@ -145,7 +121,7 @@ impl Readable for PeerData {
 			"Unable to read PeerData ban reason".to_string(),
 		))?;
 
-		match State::from_u8(fl) {
+		match PeerState::from_u8(fl) {
 			Some(flags) => Ok(PeerData {
 				addr,
 				capabilities,
@@ -163,22 +139,16 @@ impl Readable for PeerData {
 	}
 }
 
-/// Storage facility for peer data.
-pub struct PeerStore {
-	db: mwc_store::Store,
+/// Reads and updates peer records in the MDBX peer store.
+pub struct PeerDataStore {
+	db: mwc_store::PeerStore,
 }
 
-impl PeerStore {
+impl PeerDataStore {
 	/// Instantiates a new peer store under the provided root path.
-	pub fn new(context_id: u32, db_root: &str) -> Result<PeerStore, Error> {
-		let db = mwc_store::Store::new(
-			context_id,
-			db_root,
-			Some(DB_NAME),
-			Some(STORE_SUBPATH),
-			None,
-		)?;
-		Ok(PeerStore { db: db })
+	pub fn new(context_id: u32, db_root: &str) -> Result<Self, Error> {
+		let db = mwc_store::PeerStore::new(context_id, db_root, &[TABLE_PEERS])?;
+		Ok(Self { db })
 	}
 
 	pub fn save_peer(&self, p: &PeerData) -> Result<bool, Error> {
@@ -187,7 +157,7 @@ impl PeerStore {
 		let key = peer_key(&p.addr);
 		let batch = self.db.batch_write()?;
 		let mut peer = p.clone();
-		if let Some(existing_peer) = batch.get_ser::<PeerData>(&key[..])? {
+		if let Some(existing_peer) = batch.get_ser::<PeerData>(TABLE_PEERS, &key)? {
 			if !merge_existing_peer_for_save(&existing_peer, &mut peer) {
 				debug!(
 					"Preserving banned peer {:?}; ignoring save marked {:?}.",
@@ -196,7 +166,7 @@ impl PeerStore {
 				return Ok(false);
 			}
 		}
-		batch.put_ser(&key[..], &peer)?;
+		batch.put_ser(TABLE_PEERS, &key, &peer)?;
 		batch.commit()?;
 
 		self.prune_peers_for_state(peer.flags)?;
@@ -208,7 +178,7 @@ impl PeerStore {
 		for mut pd in p {
 			debug!("save_peers: {:?} marked {:?}", pd.addr, pd.flags);
 			let key = peer_key(&pd.addr);
-			if let Some(existing_peer) = batch.get_ser::<PeerData>(&key[..])? {
+			if let Some(existing_peer) = batch.get_ser::<PeerData>(TABLE_PEERS, &key)? {
 				if !merge_existing_peer_for_save(&existing_peer, &mut pd) {
 					debug!(
 						"Preserving banned peer {:?}; ignoring batch save marked {:?}.",
@@ -217,7 +187,7 @@ impl PeerStore {
 					continue;
 				}
 			}
-			batch.put_ser(&key[..], &pd)?;
+			batch.put_ser(TABLE_PEERS, &key, &pd)?;
 		}
 		batch.commit()?;
 
@@ -227,41 +197,28 @@ impl PeerStore {
 	}
 
 	pub fn get_peer(&self, peer_addr: &PeerAddr) -> Result<PeerData, Error> {
-		option_to_not_found(self.db.get_ser(&peer_key(peer_addr)[..]), || {
+		option_to_not_found(self.db.get_ser(TABLE_PEERS, &peer_key(peer_addr)), || {
 			format!("Peer at address: {}", peer_addr)
 		})
 	}
 
 	pub fn exists_peer(&self, peer_addr: &PeerAddr) -> Result<bool, Error> {
-		self.db.exists(&peer_key(peer_addr)[..])
+		self.db.exists(TABLE_PEERS, &peer_key(peer_addr))
 	}
 
 	/// TODO - allow below added to avoid github issue reports
 	pub fn delete_peer(&self, peer_addr: &PeerAddr) -> Result<(), Error> {
 		let batch = self.db.batch_write()?;
-		batch.delete(&peer_key(peer_addr)[..])?;
+		if !batch.delete(TABLE_PEERS, &peer_key(peer_addr))? {
+			return Err(Error::NotFoundErr(TABLE_PEERS.into()));
+		}
 		batch.commit()
 	}
 
 	pub fn delete_peer_if_exists(&self, peer_addr: &PeerAddr) -> Result<(), Error> {
-		let key = peer_key(peer_addr);
 		let batch = self.db.batch_write()?;
-		if batch.exists(&key[..])? {
-			batch.delete(&key[..])?;
-			batch.commit()?;
-		}
-		Ok(())
-	}
-
-	fn delete_peer_key_allow_missing(
-		batch: &mwc_store::Batch<'_>,
-		key: &[u8],
-	) -> Result<(), Error> {
-		match batch.delete(key) {
-			Ok(()) => Ok(()),
-			Err(e) if e.store_error_is_not_found() => Ok(()),
-			Err(e) => Err(e),
-		}
+		batch.delete(TABLE_PEERS, &peer_key(peer_addr))?;
+		batch.commit()
 	}
 
 	fn delete_corrupt_peer_rows(&self, corrupt_keys: Vec<Vec<u8>>) -> Result<(), Error> {
@@ -271,7 +228,7 @@ impl PeerStore {
 
 		let batch = self.db.batch_write()?;
 		for key in corrupt_keys {
-			let should_delete = match batch.get_ser::<PeerData>(&key) {
+			let should_delete = match batch.get_ser::<PeerData>(TABLE_PEERS, &key) {
 				Ok(Some(_)) => false,
 				Ok(None) => true,
 				Err(Error::SerErr(_)) => true,
@@ -279,14 +236,14 @@ impl PeerStore {
 			};
 
 			if should_delete {
-				Self::delete_peer_key_allow_missing(&batch, &key)?;
+				batch.delete(TABLE_PEERS, &key)?;
 			}
 		}
 		batch.commit()
 	}
 
 	/// Find some peers in our local db.
-	pub fn find_peers(&self, state: State, cap: Capabilities) -> Result<Vec<PeerData>, Error> {
+	pub fn find_peers(&self, state: PeerState, cap: Capabilities) -> Result<Vec<PeerData>, Error> {
 		// All new peers has flags Capabilities::UNKNOWN, that is why we better to return themn as well.
 		// Node will try to connect to them and find the capability.
 		let mut peers = self
@@ -321,33 +278,19 @@ impl PeerStore {
 
 	/// Iterator over all known peers.
 	pub fn peers_iter(&self) -> Result<impl Iterator<Item = Result<PeerData, Error>> + '_, Error> {
-		let key = to_key(PEER_PREFIX, "");
-		let protocol_version = self.db.protocol_version();
-		let context_id = self.db.get_context_id();
-
 		let mut peers = Vec::new();
 		let mut corrupt_keys = Vec::new();
-		{
-			let iter = self.db.iter(&key, move |k, mut v| {
-				Ok(ser::deserialize_strict::<PeerData, _>(
-					&mut v,
-					protocol_version,
-					context_id,
-					true,
-				)
-				.map_err(|_| k.to_vec()))
-			})?;
-
-			for row in iter {
-				match row? {
+		self.db
+			.for_each::<PeerData>(
+				TABLE_PEERS,
+				&to_key(PEER_PREFIX, ""),
+				|key, value| match value {
 					Ok(peer) => peers.push(Ok(peer)),
-					Err(key) => corrupt_keys.push(key),
-				}
-			}
-		}
+					Err(_) => corrupt_keys.push(key),
+				},
+			)?;
 
-		// Peer rows are cache entries. If a row can no longer be deserialized,
-		// re-check it after the prefix iterator has dropped its read snapshot.
+		// Recheck corrupt rows after dropping the read snapshot.
 		self.delete_corrupt_peer_rows(corrupt_keys)?;
 
 		Ok(peers.into_iter())
@@ -361,15 +304,15 @@ impl PeerStore {
 
 	/// Convenience method to load a peer data, update its status and save it
 	/// back. If new state is Banned its last banned time will be updated too.
-	pub fn update_state(&self, peer_addr: &PeerAddr, new_state: State) -> Result<(), Error> {
+	pub fn update_state(&self, peer_addr: &PeerAddr, new_state: PeerState) -> Result<(), Error> {
 		let batch = self.db.batch_write()?;
 
-		let mut peer =
-			option_to_not_found(batch.get_ser::<PeerData>(&peer_key(peer_addr)[..]), || {
-				format!("Peer at address: {}", peer_addr)
-			})?;
+		let key = peer_key(peer_addr);
+		let mut peer = option_to_not_found(batch.get_ser::<PeerData>(TABLE_PEERS, &key), || {
+			format!("Peer at address: {}", peer_addr)
+		})?;
 
-		if peer.flags == State::Banned && new_state == State::Defunct {
+		if peer.flags == PeerState::Banned && new_state == PeerState::Defunct {
 			debug!("Preserving banned state for peer {:?}", peer_addr);
 			return Ok(());
 		}
@@ -382,11 +325,11 @@ impl PeerStore {
 		}
 
 		peer.flags = new_state;
-		if new_state == State::Banned {
+		if new_state == PeerState::Banned {
 			peer.last_banned = Utc::now().timestamp();
 		}
 
-		batch.put_ser(&peer_key(peer_addr)[..], &peer)?;
+		batch.put_ser(TABLE_PEERS, &key, &peer)?;
 		batch.commit()?;
 
 		self.prune_peers_for_state(new_state)?;
@@ -396,20 +339,20 @@ impl PeerStore {
 	pub fn update_stopping_healty_state(&self, peer_addr: &PeerAddr) -> Result<(), Error> {
 		let batch = self.db.batch_write()?;
 
-		let mut peer =
-			option_to_not_found(batch.get_ser::<PeerData>(&peer_key(peer_addr)[..]), || {
-				format!("Peer at address: {}", peer_addr)
-			})?;
+		let key = peer_key(peer_addr);
+		let mut peer = option_to_not_found(batch.get_ser::<PeerData>(TABLE_PEERS, &key), || {
+			format!("Peer at address: {}", peer_addr)
+		})?;
 
-		if peer.flags == State::Banned {
+		if peer.flags == PeerState::Banned {
 			debug!("Preserving banned state for stopped peer {:?}", peer_addr);
 			return Ok(());
 		}
 
-		peer.flags = State::Healthy;
+		peer.flags = PeerState::Healthy;
 		peer.last_connected = Utc::now().timestamp();
 
-		batch.put_ser(&peer_key(peer_addr)[..], &peer)?;
+		batch.put_ser(TABLE_PEERS, &key, &peer)?;
 		batch.commit()?;
 		self.prune_non_banned_peers()
 	}
@@ -442,7 +385,7 @@ impl PeerStore {
 		if !to_remove.is_empty() {
 			let batch = self.db.batch_write()?;
 			for x in to_remove {
-				Self::delete_peer_key_allow_missing(&batch, &peer_key(&x.addr)[..])?;
+				batch.delete(TABLE_PEERS, &peer_key(&x.addr))?;
 			}
 			batch.commit()?;
 		}
@@ -451,7 +394,7 @@ impl PeerStore {
 
 	fn prune_non_banned_peers(&self) -> Result<(), Error> {
 		self.prune_peers(
-			|peer| peer.flags != State::Banned,
+			|peer| peer.flags != PeerState::Banned,
 			MAX_STORED_NON_BANNED_PEERS,
 			"non-banned",
 			Self::non_banned_peer_eviction_key,
@@ -460,15 +403,15 @@ impl PeerStore {
 
 	fn prune_banned_peers(&self) -> Result<(), Error> {
 		self.prune_peers(
-			|peer| peer.flags == State::Banned,
+			|peer| peer.flags == PeerState::Banned,
 			MAX_STORED_BANNED_PEERS,
 			"banned",
 			Self::banned_peer_eviction_key,
 		)
 	}
 
-	fn prune_peers_for_state(&self, state: State) -> Result<(), Error> {
-		if state == State::Banned {
+	fn prune_peers_for_state(&self, state: PeerState) -> Result<(), Error> {
+		if state == PeerState::Banned {
 			self.prune_banned_peers()
 		} else {
 			self.prune_non_banned_peers()
@@ -517,18 +460,18 @@ impl PeerStore {
 		// narrow race here to keep cache pruning simple.
 		let batch = self.db.batch_write()?;
 		for peer in to_remove {
-			Self::delete_peer_key_allow_missing(&batch, &peer_key(&peer.addr)[..])?;
+			batch.delete(TABLE_PEERS, &peer_key(&peer.addr))?;
 		}
 		batch.commit()
 	}
 
 	fn non_banned_peer_eviction_key(peer: &PeerData) -> (u8, i64, String) {
-		let class = if peer.flags == State::Healthy
+		let class = if peer.flags == PeerState::Healthy
 			&& peer.capabilities == Capabilities::UNKNOWN
 			&& peer.last_connected == 0
 		{
 			0
-		} else if peer.flags == State::Defunct {
+		} else if peer.flags == PeerState::Defunct {
 			1
 		} else if peer.last_connected == 0 {
 			2
@@ -555,7 +498,7 @@ fn peer_key(peer_addr: &PeerAddr) -> Vec<u8> {
 }
 
 fn merge_existing_peer_for_save(existing_peer: &PeerData, new_peer: &mut PeerData) -> bool {
-	if existing_peer.flags == State::Banned && new_peer.flags != State::Banned {
+	if existing_peer.flags == PeerState::Banned && new_peer.flags != PeerState::Banned {
 		return false;
 	}
 	new_peer.version = std::cmp::max(new_peer.version, existing_peer.version);
@@ -569,14 +512,14 @@ mod tests {
 	use mwc_core::ser::ProtocolVersion;
 	use mwc_crates::tempfile::TempDir;
 
-	fn test_store() -> (TempDir, PeerStore) {
+	fn test_store() -> (TempDir, PeerDataStore) {
 		set_local_chain_type(ChainTypes::AutomatedTesting);
 		let dir = TempDir::new().unwrap();
-		let store = PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		(dir, store)
 	}
 
-	fn peer(port: u16, flags: State, last_banned: i64, last_connected: i64) -> PeerData {
+	fn peer(port: u16, flags: PeerState, last_banned: i64, last_connected: i64) -> PeerData {
 		PeerData {
 			addr: PeerAddr::from_str(&format!("127.0.0.1:{}", port)).unwrap(),
 			capabilities: Capabilities::UNKNOWN,
@@ -589,19 +532,23 @@ mod tests {
 		}
 	}
 
+	// Check the two retention limits independently. The store should allow
+	// 3,000 non-banned peers and keep up to 10,000 bans.
 	#[test]
 	fn peer_store_prune_limits_are_configured() {
 		assert_eq!(MAX_STORED_NON_BANNED_PEERS, 3_000);
 		assert_eq!(MAX_STORED_BANNED_PEERS, 10_000);
 	}
 
+	// Save three bans and one healthy peer, then limit bans to two.
+	// Only the oldest ban should disappear.
 	#[test]
 	fn prune_banned_peers_removes_oldest_bans_only() {
 		let (_dir, store) = test_store();
-		let oldest_ban = peer(3414, State::Banned, 10, 0);
-		let newer_ban = peer(3415, State::Banned, 20, 0);
-		let newest_ban = peer(3416, State::Banned, 30, 0);
-		let healthy = peer(3417, State::Healthy, 0, 10);
+		let oldest_ban = peer(3414, PeerState::Banned, 10, 0);
+		let newer_ban = peer(3415, PeerState::Banned, 20, 0);
+		let newest_ban = peer(3416, PeerState::Banned, 30, 0);
+		let healthy = peer(3417, PeerState::Healthy, 0, 10);
 
 		store
 			.save_peers(vec![
@@ -613,32 +560,37 @@ mod tests {
 			.unwrap();
 		store
 			.prune_peers(
-				|peer| peer.flags == State::Banned,
+				|peer| peer.flags == PeerState::Banned,
 				2,
 				"banned-test",
-				PeerStore::banned_peer_eviction_key,
+				PeerDataStore::banned_peer_eviction_key,
 			)
 			.unwrap();
 
 		assert!(store.get_peer(&oldest_ban.addr).is_err());
 		assert_eq!(
 			store.get_peer(&newer_ban.addr).unwrap().flags,
-			State::Banned
+			PeerState::Banned
 		);
 		assert_eq!(
 			store.get_peer(&newest_ban.addr).unwrap().flags,
-			State::Banned
+			PeerState::Banned
 		);
-		assert_eq!(store.get_peer(&healthy.addr).unwrap().flags, State::Healthy);
+		assert_eq!(
+			store.get_peer(&healthy.addr).unwrap().flags,
+			PeerState::Healthy
+		);
 	}
 
+	// Limit three defunct peers to two. The least recently connected peer
+	// should be evicted and the banned peer should remain in the store.
 	#[test]
 	fn prune_non_banned_peers_leaves_banned_peers_uncapped() {
 		let (_dir, store) = test_store();
-		let oldest_defunct = peer(3418, State::Defunct, 0, 10);
-		let newer_defunct = peer(3419, State::Defunct, 0, 20);
-		let newest_defunct = peer(3420, State::Defunct, 0, 30);
-		let banned = peer(3421, State::Banned, 10, 0);
+		let oldest_defunct = peer(3418, PeerState::Defunct, 0, 10);
+		let newer_defunct = peer(3419, PeerState::Defunct, 0, 20);
+		let newest_defunct = peer(3420, PeerState::Defunct, 0, 30);
+		let banned = peer(3421, PeerState::Banned, 10, 0);
 
 		store
 			.save_peers(vec![
@@ -650,63 +602,76 @@ mod tests {
 			.unwrap();
 		store
 			.prune_peers(
-				|peer| peer.flags != State::Banned,
+				|peer| peer.flags != PeerState::Banned,
 				2,
 				"non-banned-test",
-				PeerStore::non_banned_peer_eviction_key,
+				PeerDataStore::non_banned_peer_eviction_key,
 			)
 			.unwrap();
 
 		assert!(store.get_peer(&oldest_defunct.addr).is_err());
 		assert_eq!(
 			store.get_peer(&newer_defunct.addr).unwrap().flags,
-			State::Defunct
+			PeerState::Defunct
 		);
 		assert_eq!(
 			store.get_peer(&newest_defunct.addr).unwrap().flags,
-			State::Defunct
+			PeerState::Defunct
 		);
-		assert_eq!(store.get_peer(&banned.addr).unwrap().flags, State::Banned);
+		assert_eq!(
+			store.get_peer(&banned.addr).unwrap().flags,
+			PeerState::Banned
+		);
 	}
 
+	// Run the normal shutdown update on a banned peer. Its ban and both
+	// timestamps must survive even though shutdown usually marks peers healthy.
 	#[test]
 	fn update_stopping_healthy_state_preserves_banned_peer() {
 		let (_dir, store) = test_store();
-		let banned = peer(3422, State::Banned, 42, 10);
+		let banned = peer(3422, PeerState::Banned, 42, 10);
 
 		store.save_peer(&banned).unwrap();
 		store.update_stopping_healty_state(&banned.addr).unwrap();
 
 		let stored = store.get_peer(&banned.addr).unwrap();
-		assert_eq!(stored.flags, State::Banned);
+		assert_eq!(stored.flags, PeerState::Banned);
 		assert_eq!(stored.last_banned, 42);
 		assert_eq!(stored.last_connected, 10);
 	}
 
+	// Attempt to mark a banned peer defunct. Reloading it must show the
+	// original ban, ban time and last connection time.
 	#[test]
 	fn update_state_defunct_preserves_banned_peer() {
 		let (_dir, store) = test_store();
-		let banned = peer(3423, State::Banned, 42, 10);
+		let banned = peer(3423, PeerState::Banned, 42, 10);
 
 		store.save_peer(&banned).unwrap();
-		store.update_state(&banned.addr, State::Defunct).unwrap();
+		store
+			.update_state(&banned.addr, PeerState::Defunct)
+			.unwrap();
 
 		let stored = store.get_peer(&banned.addr).unwrap();
-		assert_eq!(stored.flags, State::Banned);
+		assert_eq!(stored.flags, PeerState::Banned);
 		assert_eq!(stored.last_banned, 42);
 		assert_eq!(stored.last_connected, 10);
 	}
 
+	// Scan one valid peer and one malformed row. The caller should receive
+	// only the valid peer, and cleanup should remove the malformed row.
 	#[test]
 	fn peers_iter_skips_and_deletes_corrupt_peer_rows_after_iteration() {
 		let (_dir, store) = test_store();
-		let valid = peer(3422, State::Healthy, 0, 10);
+		let valid = peer(3422, PeerState::Healthy, 0, 10);
 		let corrupt_addr = PeerAddr::from_str("127.0.0.1:3423").unwrap();
 
 		store.save_peer(&valid).unwrap();
 		let corrupt_key = peer_key(&corrupt_addr);
 		let batch = store.db.batch_write().unwrap();
-		batch.put(&corrupt_key, b"bad-peer-data").unwrap();
+		batch
+			.put(TABLE_PEERS, &corrupt_key, b"bad-peer-data")
+			.unwrap();
 		batch.commit().unwrap();
 
 		let peers = store
@@ -717,36 +682,42 @@ mod tests {
 
 		assert_eq!(peers.len(), 1);
 		assert_eq!(peers[0].addr, valid.addr);
-		assert!(!store.db.exists(&corrupt_key).unwrap());
+		assert!(!store.db.exists(TABLE_PEERS, &corrupt_key).unwrap());
 	}
 
+	// Replace a malformed row with a valid ban between the scan and cleanup.
+	// Cleanup must recheck the key and preserve the new record and timestamps.
 	#[test]
 	fn corrupt_peer_cleanup_preserves_rewritten_valid_peer_row() {
 		let (_dir, store) = test_store();
-		let banned = peer(3424, State::Banned, 77, 10);
+		let banned = peer(3424, PeerState::Banned, 77, 10);
 		let corrupt_key = peer_key(&banned.addr);
 
 		let batch = store.db.batch_write().unwrap();
-		batch.put(&corrupt_key, b"bad-peer-data").unwrap();
+		batch
+			.put(TABLE_PEERS, &corrupt_key, b"bad-peer-data")
+			.unwrap();
 		batch.commit().unwrap();
 
 		let stale_corrupt_keys = vec![corrupt_key.clone()];
 		let batch = store.db.batch_write().unwrap();
-		batch.put_ser(&corrupt_key, &banned).unwrap();
+		batch.put_ser(TABLE_PEERS, &corrupt_key, &banned).unwrap();
 		batch.commit().unwrap();
 
 		store.delete_corrupt_peer_rows(stale_corrupt_keys).unwrap();
 
 		let stored = store.get_peer(&banned.addr).unwrap();
-		assert_eq!(stored.flags, State::Banned);
+		assert_eq!(stored.flags, PeerState::Banned);
 		assert_eq!(stored.last_banned, 77);
 		assert_eq!(stored.last_connected, 10);
 	}
 
+	// Delete the peer while selecting it for bulk removal. The later batch
+	// should accept the missing key and leave the peer absent.
 	#[test]
 	fn delete_peers_ignores_selected_peers_already_deleted() {
 		let (_dir, store) = test_store();
-		let doomed = peer(3425, State::Healthy, 0, 10);
+		let doomed = peer(3425, PeerState::Healthy, 0, 10);
 
 		store.save_peer(&doomed).unwrap();
 		store

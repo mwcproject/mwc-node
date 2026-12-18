@@ -13,14 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "../../../tests/common/genesis.rs"]
+mod genesis;
+
 use mwc_chain::types::NoopAdapter;
 use mwc_chain::types::Options;
-use mwc_chain::Chain;
+use mwc_chain::{Chain, Error};
 use mwc_core::core::hash::Hashed;
-use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
 use mwc_core::core::Block;
 use mwc_core::global::ChainTypes;
-use mwc_core::libtx::{self, reward};
+use mwc_core::libtx;
 use mwc_core::{consensus, global, pow};
 use mwc_crates::chrono::Duration;
 use mwc_crates::rand::rngs::SysRng;
@@ -29,7 +31,50 @@ use mwc_keychain::{ExtKeychainPath, Keychain};
 use std::collections::HashSet;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const TEST_CHAIN_CONFIG_CONTEXT_ID: u32 = 0;
+static GLOBAL_CHAIN_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct GlobalChainConfigGuard {
+	context_id: u32,
+	_lock: MutexGuard<'static, ()>,
+}
+
+impl GlobalChainConfigGuard {
+	#[allow(dead_code)]
+	pub(crate) fn automated_testing_with_nrd_enabled() -> Self {
+		let lock = GLOBAL_CHAIN_CONFIG_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		global::release_context_data(TEST_CHAIN_CONFIG_CONTEXT_ID);
+		global::init_global_chain_type(
+			TEST_CHAIN_CONFIG_CONTEXT_ID,
+			global::ChainTypes::AutomatedTesting,
+		)
+		.unwrap();
+		global::init_global_nrd_enabled(TEST_CHAIN_CONFIG_CONTEXT_ID, true).unwrap();
+		GlobalChainConfigGuard {
+			context_id: TEST_CHAIN_CONFIG_CONTEXT_ID,
+			_lock: lock,
+		}
+	}
+}
+
+impl Drop for GlobalChainConfigGuard {
+	fn drop(&mut self) {
+		global::release_context_data(self.context_id);
+	}
+}
+
+#[allow(dead_code)]
+pub(crate) fn assert_data_overflow<T>(result: Result<T, Error>) {
+	match result {
+		Err(Error::DataOverflow(_)) => {}
+		Err(other) => panic!("expected data overflow error, got {:?}", other),
+		Ok(_) => panic!("expected data overflow error, got Ok"),
+	}
+}
 
 static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -84,63 +129,7 @@ where
 	K: Keychain,
 {
 	let key_id = mwc_keychain::ExtKeychain::derive_key_id(1, 1, 0, 0, 0).unwrap();
-	// Genesis has no parent UTXO state to bind; only its ordinary kernel signature is checked.
-	let (output, kernel, _) = reward::output_s2c(
-		0,
-		keychain,
-		&libtx::ProofBuilder::new(secp, keychain).unwrap(),
-		&key_id,
-		0,
-		0,
-		secp,
-		mwc_core::core::hash::Hash::default(),
-	)
-	.unwrap();
-	let reward = (output, kernel);
-
-	let mut genesis = global::get_genesis_block(secp, 0)
-		.expect("testing genesis must be available")
-		.with_reward(reward.0, reward.1)
-		.expect("genesis block body must be empty before reward");
-	set_genesis_mmr_roots(&mut genesis);
-	let context_id = genesis.header.pow.proof.context_id;
-	let difficulty = genesis.header.pow.total_difficulty;
-	pow::pow_size(
-		context_id,
-		&mut genesis.header,
-		difficulty,
-		global::proofsize(context_id),
-		global::min_edge_bits(context_id),
-	)
-	.expect("testing genesis PoW must be mineable");
-	genesis
-}
-
-fn set_genesis_mmr_roots(genesis: &mut Block) {
-	let context_id = genesis.header.pow.proof.context_id;
-
-	let mut output_backend = VecBackend::new(context_id);
-	let mut output_pmmr = PMMR::new(&mut output_backend);
-	for output in genesis.outputs() {
-		output_pmmr.push(&output.identifier()).unwrap();
-	}
-	genesis.header.output_mmr_size = output_pmmr.size();
-	genesis.header.output_root = output_pmmr.root().unwrap();
-
-	let mut rproof_backend = VecBackend::new(context_id);
-	let mut rproof_pmmr = PMMR::new(&mut rproof_backend);
-	for output in genesis.outputs() {
-		rproof_pmmr.push(&output.proof()).unwrap();
-	}
-	genesis.header.range_proof_root = rproof_pmmr.root().unwrap();
-
-	let mut kernel_backend = VecBackend::new(context_id);
-	let mut kernel_pmmr = PMMR::new(&mut kernel_backend);
-	for kernel in genesis.kernels() {
-		kernel_pmmr.push(kernel).unwrap();
-	}
-	genesis.header.kernel_mmr_size = kernel_pmmr.size();
-	genesis.header.kernel_root = kernel_pmmr.root().unwrap();
+	genesis::genesis_with_reward(secp, keychain, &key_id)
 }
 
 /// Mine a chain of specified length to assist with automated tests.

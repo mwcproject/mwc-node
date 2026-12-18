@@ -17,3 +17,4 @@ mwc_crates = { path = "../mwc_crates", version = "7.2.0" }
 mwc_core = { path = "../core", version = "7.2.0" }
 mwc_util = { path = "../util", version = "7.2.0" }
 thiserror.workspace = true
+libmdbx = "0.9"

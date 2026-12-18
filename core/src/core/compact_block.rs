@@ -16,12 +16,15 @@
 //! Compact Blocks.
 
 use crate::core::block::{
-	read_coinbase_opening, write_coinbase_opening, Block, BlockHeader, Error, UntrustedBlockHeader,
+	read_network_coinbase_opening, write_network_coinbase_opening, Block, BlockHeader, Error,
+	UntrustedBlockHeader,
 };
 use crate::core::hash::{DefaultHashable, Hashed};
 use crate::core::id::ShortIdentifiable;
 use crate::core::{Output, ShortId, TransactionBody, TxKernel};
-use crate::ser::{self, read_multi, Readable, Reader, Writeable, Writer};
+use crate::ser::{
+	self, read_multi_network, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter,
+};
 use mwc_crates::rand::rngs::SysRng;
 use mwc_crates::rand::TryRng;
 use mwc_crates::secp::s2c::Opening;
@@ -117,10 +120,11 @@ impl CompactBlockBody {
 	}
 }
 
-impl Readable for CompactBlockBody {
-	fn read<R: Reader>(reader: &mut R) -> Result<CompactBlockBody, ser::Error> {
-		let (out_full_len, kern_full_len, kern_id_len) =
-			ser_multiread!(reader, read_u64, read_u64, read_u64);
+impl NetworkReadable for CompactBlockBody {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<CompactBlockBody, ser::Error> {
+		let out_full_len = reader.read_u64()?;
+		let kern_full_len = reader.read_u64()?;
+		let kern_id_len = reader.read_u64()?;
 
 		TransactionBody::verify_compact_block_read_weight_for_size(
 			reader.get_context_id(),
@@ -129,9 +133,9 @@ impl Readable for CompactBlockBody {
 			kern_id_len,
 		)?;
 
-		let out_full = read_multi(reader, out_full_len)?;
-		let kern_full = read_multi(reader, kern_full_len)?;
-		let kern_ids = read_multi(reader, kern_id_len)?;
+		let out_full = read_multi_network(reader, out_full_len)?;
+		let kern_full = read_multi_network(reader, kern_full_len)?;
+		let kern_ids = read_multi_network(reader, kern_id_len)?;
 
 		// Initialize compact block body, verifying sort order.
 		let body =
@@ -147,8 +151,8 @@ impl Readable for CompactBlockBody {
 	}
 }
 
-impl Writeable for CompactBlockBody {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for CompactBlockBody {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		TransactionBody::verify_compact_block_write_weight_for_size(
 			writer.get_context_id(),
 			self.out_full.len() as u64,
@@ -156,16 +160,13 @@ impl Writeable for CompactBlockBody {
 			self.kern_ids.len() as u64,
 		)?;
 
-		ser_multiwrite!(
-			writer,
-			[write_u64, self.out_full.len() as u64],
-			[write_u64, self.kern_full.len() as u64],
-			[write_u64, self.kern_ids.len() as u64]
-		);
+		writer.write_u64(self.out_full.len() as u64)?;
+		writer.write_u64(self.kern_full.len() as u64)?;
+		writer.write_u64(self.kern_ids.len() as u64)?;
 
-		self.out_full.write(writer)?;
-		self.kern_full.write(writer)?;
-		self.kern_ids.write(writer)?;
+		self.out_full.write_network(writer)?;
+		self.kern_full.write_network(writer)?;
+		self.kern_ids.write_network(writer)?;
 
 		Ok(())
 	}
@@ -257,44 +258,42 @@ impl CompactBlock {
 	}
 }
 
-/// Implementation of Writeable for a compact block, defines how to write the
-/// block to a binary writer. Differentiates between writing the block for the
-/// purpose of full serialization and the one of just extracting a hash.
-impl Writeable for CompactBlock {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.write_no_opening(writer)?;
-		if !writer.serialization_mode().is_hash_mode() {
-			write_coinbase_opening(&self.header, self.coinbase_opening.as_ref(), writer)?;
-		}
-		Ok(())
+/// Only the header contributes to the compact block hash.
+impl NetworkWriteable for CompactBlock {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_network_no_opening(writer)?;
+		write_network_coinbase_opening(&self.header, self.coinbase_opening.as_ref(), writer)
 	}
 }
 
-impl Readable for CompactBlock {
-	fn read<R: Reader>(reader: &mut R) -> Result<CompactBlock, ser::Error> {
-		let mut block = Self::read_no_opening(reader)?;
-		block.coinbase_opening = read_coinbase_opening(&block.header, reader)?;
+impl NetworkReadable for CompactBlock {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<CompactBlock, ser::Error> {
+		let mut block = Self::read_network_no_opening(reader)?;
+		block.coinbase_opening = read_network_coinbase_opening(&block.header, reader)?;
 		Ok(block)
 	}
 }
 
 impl CompactBlock {
 	/// Encode the original compact-block wire format for legacy peers.
-	pub fn write_no_opening<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.header.write(writer)?;
+	pub fn write_network_no_opening<W: NetworkWriter>(
+		&self,
+		writer: &mut W,
+	) -> Result<(), ser::Error> {
+		self.header.write_network(writer)?;
 		if !writer.serialization_mode().is_hash_mode() {
 			writer.write_u64(self.nonce)?;
-			self.body.write(writer)?;
+			self.body.write_network(writer)?;
 		}
 		Ok(())
 	}
 
 	/// Decode a legacy compact block without a Coinbase opening.
-	pub fn read_no_opening<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+	pub fn read_network_no_opening<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		Ok(Self {
-			header: BlockHeader::read(reader)?,
+			header: BlockHeader::read_network(reader)?,
 			nonce: reader.read_u64()?,
-			body: CompactBlockBody::read(reader)?,
+			body: CompactBlockBody::read_network(reader)?,
 			coinbase_opening: None,
 		})
 	}
@@ -318,22 +317,21 @@ impl UntrustedCompactBlock {
 	}
 }
 
-/// Implementation of Readable for an untrusted compact block, defines how to read a
-/// compact block from a binary stream.
-impl Readable for UntrustedCompactBlock {
-	fn read<R: Reader>(reader: &mut R) -> Result<UntrustedCompactBlock, ser::Error> {
-		let mut block = Self::read_no_opening(reader)?;
-		block.0.coinbase_opening = read_coinbase_opening(&block.0.header, reader)?;
+/// Decode a compact block received from a peer.
+impl NetworkReadable for UntrustedCompactBlock {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<UntrustedCompactBlock, ser::Error> {
+		let mut block = Self::read_network_no_opening(reader)?;
+		block.0.coinbase_opening = read_network_coinbase_opening(&block.0.header, reader)?;
 		Ok(block)
 	}
 }
 
 impl UntrustedCompactBlock {
 	/// Decode and perform lightweight validation of the legacy wire format.
-	pub fn read_no_opening<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let header = UntrustedBlockHeader::read(reader)?;
+	pub fn read_network_no_opening<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let header = UntrustedBlockHeader::read_network(reader)?;
 		let nonce = reader.read_u64()?;
-		let body = CompactBlockBody::read(reader)?;
+		let body = CompactBlockBody::read_network(reader)?;
 
 		let cb = CompactBlock {
 			header: header.into(),

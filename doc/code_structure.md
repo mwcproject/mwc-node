@@ -18,7 +18,7 @@ no `mwc wallet` subcommands or wallet seed/database backend.
 | `p2p` | Peers, protocol messages and embedded Arti transport |
 | `pool` | Transaction/stem pools and admission/reconciliation |
 | `servers` | Server orchestration, adapters, synchronization and Stratum service |
-| `store` | LMDB and persistent MMR storage |
+| `store` | MDBX transactions, PMMR tables and bitmap storage |
 | `util` | Logging, common helpers and cryptographic dependencies |
 | `vendor` | Patched dependency sources selected by the manifest |
 | `doc` | Operational guides, protocol explanations and historical material |
@@ -31,8 +31,18 @@ miners do not describe this node workspace.
 
 By default configuration and data are under `~/.mwc/main` or `~/.mwc/floo`.
 `mwc server config` generates a configuration using the current directory;
-`db_root` controls the chain-data location. Under that root, chain/peer stores
-and txhashset files are managed by the node, not by a wallet seed provider.
+`db_root` controls the chain-data location. The node stores the chain and its four PMMRs
+under `chain_mdbx` and keeps peer records under `peers_mdbx`. Each PMMR has
+separate hash and leaf tables keyed by the zero-based PMMR position as a
+big-endian `u64`. Outputs and rangeproofs share a UTXO bitmap indexed by leaf
+number. Each prunable tree also has its own bitmap of retained subtree roots.
+Bitmap rows store 1 KiB each.
+
+On startup, if `chain_mdbx` is absent, the node takes the database lock and
+removes the legacy directories `lmdb`, `header`, `txhashset`, `peers` and
+`peerV2` directly under `db_root`. It then creates the chain database and
+resynchronizes from genesis. Wallet storage continues to use LMDB.
+
 Build artifacts go in Cargo's target directory.
 
 For applications embedding the node, `mwc_node_lib` dispatches requests into

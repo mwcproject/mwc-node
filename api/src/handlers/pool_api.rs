@@ -20,7 +20,7 @@ use mwc_core::core::Transaction;
 use mwc_crates::log::{error, info};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::Secp256k1;
-use mwc_pool::{self, BlockChain, PoolAdapter};
+use mwc_pool::{self, BlockChain, PoolAdapter, PoolError};
 use std::sync::Weak;
 
 pub const MAX_UNCONFIRMED_TRANSACTIONS: usize = 1_000;
@@ -94,24 +94,29 @@ where
 		Ok(())
 	}
 }
-fn pool_error_to_api_error(e: mwc_pool::PoolError) -> Error {
-	use mwc_pool::PoolError::*;
-
+fn pool_error_to_api_error(e: PoolError) -> Error {
 	match e {
-		InvalidTx(_)
-		| ImmatureTransaction
-		| ImmatureCoinbase
-		| OverCapacity
-		| LowFeeTransaction(_)
-		| DuplicateCommitment
-		| DuplicateKernelOrDuplicateSpent(_)
-		| DuplicateTx
-		| TransactionAlreadyConfirmed
-		| NRDKernelPreHF3
-		| NRDKernelNotEnabled
-		| NRDKernelRelativeHeight => Error::RequestError(format!("Transaction rejected: {}", e)),
-		internal_error @ (InvalidBlock(_) | Keychain(_) | Committed(_) | Serialization(_)
-		| IO(_) | DandelionError | Other(_)) => {
+		PoolError::InvalidTx(_)
+		| PoolError::ImmatureTransaction
+		| PoolError::ImmatureCoinbase
+		| PoolError::OverCapacity
+		| PoolError::LowFeeTransaction(_)
+		| PoolError::DuplicateCommitment
+		| PoolError::DuplicateKernelOrDuplicateSpent(_)
+		| PoolError::DuplicateTx
+		| PoolError::TransactionAlreadyConfirmed
+		| PoolError::NRDKernelPreHF3
+		| PoolError::NRDKernelNotEnabled
+		| PoolError::NRDKernelRelativeHeight => {
+			Error::RequestError(format!("Transaction rejected: {}", e))
+		}
+		internal_error @ (PoolError::InvalidBlock(_)
+		| PoolError::Keychain(_)
+		| PoolError::Committed(_)
+		| PoolError::Serialization(_)
+		| PoolError::IO(_)
+		| PoolError::DandelionError
+		| PoolError::Other(_)) => {
 			error!("Failed to update pool: {}", internal_error);
 			Error::Internal("Failed to update pool".to_string())
 		}
@@ -124,7 +129,7 @@ mod tests {
 
 	#[test]
 	fn mined_transaction_returns_confirmed_request_error() {
-		let err = pool_error_to_api_error(mwc_pool::PoolError::TransactionAlreadyConfirmed);
+		let err = pool_error_to_api_error(PoolError::TransactionAlreadyConfirmed);
 		match err {
 			Error::RequestError(message) => {
 				assert_eq!(
@@ -138,7 +143,7 @@ mod tests {
 
 	#[test]
 	fn pool_internal_errors_return_generic_api_message() {
-		let err = pool_error_to_api_error(mwc_pool::PoolError::Other(
+		let err = pool_error_to_api_error(PoolError::Other(
 			"backend detail should stay server-side".into(),
 		));
 

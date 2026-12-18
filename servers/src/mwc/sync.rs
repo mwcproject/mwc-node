@@ -31,3 +31,9 @@ pub use self::syncer::run_sync;
 
 #[cfg(test)]
 pub(crate) use sync_utils::TestPeerStatus;
+
+#[cfg(test)]
+fn test_hash(value: u8) -> mwc_core::core::hash::Hash {
+	use mwc_core::core::hash::Hash;
+	Hash::from_vec(&[value; Hash::LEN])
+}

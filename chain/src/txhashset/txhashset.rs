@@ -17,8 +17,7 @@
 //! kernel) along the overall header MMR conveniently and transactionally.
 
 use crate::error::Error;
-use crate::linked_list::{ListIndex, PruneableListIndex, RewindableListIndex};
-use crate::store::{self, Batch, ChainStore};
+use crate::store::{Batch, ChainStateStore};
 use crate::txhashset::{BitmapAccumulator, RewindableKernelView, UTXOView};
 use crate::types::{
 	CommitPos, HashHeight, KernelPos, SpentCommitmentRecord, SpentOutput, SyncStatusUpdateThrottle,
@@ -41,42 +40,33 @@ use mwc_core::global;
 use mwc_core::libtx::coinbase_binding::{
 	canonical_input_hash, verify_coinbase_binding, CoinbaseBindingContext, UnspentBitmap,
 };
-use mwc_core::ser::{self, PMMRIndexHashable, PMMRable, ProtocolVersion};
+use mwc_core::ser::{self, PMMRIndexHashable, PMMRable};
 use mwc_crates::croaring::Bitmap;
 use mwc_crates::crossbeam;
 use mwc_crates::crossbeam::thread::ScopedJoinHandle;
-use mwc_crates::log::{debug, error, info, trace, warn};
+use mwc_crates::log::{debug, error, info, warn};
 use mwc_crates::num_cpus;
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::{Commitment, RangeProof};
 use mwc_crates::secp::Secp256k1;
-use mwc_store::pmmr::PMMRBackend;
-use mwc_store::types::VariableSizeMetadataValidation;
-use mwc_store::Error::NotFoundErr;
+use mwc_store::pmmr::{PMMRBackend, Tree};
 use mwc_util::{secp_static, StopState};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+
 use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(test)]
 use mwc_core::libtx::coinbase_binding::unspent_bitmap_hash;
 
-const TXHASHSET_SUBDIR: &str = "txhashset";
 const KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE: usize = 10_000;
 const COMMIT_SUM_BATCH_SIZE: usize = 10_000;
 const INDEX_REBUILD_LOG_INTERVAL_SECS: u64 = 1;
 const PERSISTED_ANCESTRY_LOG_INTERVAL_SECS: u64 = 5;
 const KERNEL_SUM_PROGRESS_LOG_INTERVAL_SECS: u64 = 5;
 const OUTPUT_POS_VALIDATION_PROGRESS_LOG_INTERVAL_SECS: u64 = 5;
-
-const OUTPUT_SUBDIR: &str = "output";
-const RANGE_PROOF_SUBDIR: &str = "rangeproof";
-const KERNEL_SUBDIR: &str = "kernel";
 
 /// Authenticate cached spent-output positions against the persisted block body
 /// and the raw output/rangeproof PMMR data. The output and rangeproof roots do
@@ -402,60 +392,34 @@ impl PartialOrd for OrderedHashLeafNode {
 	}
 }
 
-/// Convenience wrapper around a single prunable MMR backend.
-pub struct PMMRHandle<T: PMMRable> {
-	/// The backend storage for the MMR.
-	pub backend: PMMRBackend<T>,
-	/// The MMR size accessible via this handle (backend may continue out beyond this).
-	pub size: u64,
+/// The header PMMR and its chain-specific height and ancestry checks.
+pub struct HeaderPMMR<'tx> {
+	/// The committed or transaction-scoped header backend.
+	pub backend: PMMRBackend<'tx, BlockHeader>,
 }
 
-impl<T: PMMRable> PMMRHandle<T> {
-	/// Constructor to create a PMMR handle from an existing directory structure on disk.
-	/// Creates the backend files as necessary if they do not already exist.
-	pub fn new<P: AsRef<Path>>(
-		path: P,
-		prunable: bool,
-		version: ProtocolVersion,
-		context_id: u32,
-		header: Option<&BlockHeader>,
-		metadata_validation: VariableSizeMetadataValidation,
-	) -> Result<PMMRHandle<T>, Error> {
-		let path = path.as_ref();
-		mwc_util::file::ensure_owner_only_dir_all(path)?;
-		let backend = PMMRBackend::new(
-			path,
-			prunable,
-			version,
-			context_id,
-			header,
-			metadata_validation,
-		)?;
-		let size = backend.unpruned_size()?;
-		Ok(PMMRHandle { backend, size })
+impl HeaderPMMR<'static> {
+	pub(crate) fn new(store: &ChainStateStore) -> Self {
+		Self {
+			backend: PMMRBackend::new(store.db.clone(), Tree::Header),
+		}
 	}
 }
 
-fn is_kernel_pmmr_version_probe_error(err: &Error) -> bool {
-	let io_err = match err {
-		Error::PMMRErr(pmmr::Error::IOErr(io_err)) => io_err,
-		_ => return false,
-	};
-
-	match io_err.kind() {
-		io::ErrorKind::Other | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {}
-		_ => return false,
+impl<'tx> HeaderPMMR<'tx> {
+	pub(crate) fn from_batch(batch: &'tx Batch<'_>) -> Result<Self, Error> {
+		Ok(Self {
+			backend: PMMRBackend::from_batch(&batch.db, Tree::Header)?,
+		})
 	}
 
-	let msg = io_err.to_string();
-	msg.starts_with("Fail to read while validating variable-size file")
-		|| msg.starts_with("Fail to read at rebuild_size_file")
-		|| msg.starts_with("Fail to deserialize data")
-}
+	/// Logical size of the header PMMR.
+	pub fn size(&self) -> Result<u64, Error> {
+		Ok(self.backend.unpruned_size()?)
+	}
 
-impl PMMRHandle<BlockHeader> {
 	/// Used during chain init to ensure the header PMMR is consistent with header_head in the db.
-	pub fn init_head(&mut self, head: &Tip) -> Result<(), Error> {
+	pub fn init_head_in_batch(&self, head: &Tip) -> Result<(), Error> {
 		let head_hash = self.head_hash()?;
 		let expected_hash = self.get_header_hash_by_height(head.height)?;
 		let context_id = self.backend.get_context_id();
@@ -470,30 +434,36 @@ impl PMMRHandle<BlockHeader> {
 
 		// use next header pos to find our size.
 		let next_height = head.height.checked_add(1).ok_or_else(|| {
-			Error::DataOverflow(format!("PMMRHandle::init_head, height={}", head.height))
+			Error::DataOverflow(format!("HeaderPMMR::init_head, height={}", head.height))
 		})?;
-		let size = pmmr::insertion_to_pmmr_index(next_height)?;
+		let expected_size = pmmr::insertion_to_pmmr_index(next_height)?;
+		let size = self.size()?;
 
 		debug!(
 			"init_head: header PMMR: current head {} at pos {}",
-			head_hash, self.size
+			head_hash, size
 		);
 		debug!(
-			"init_head: header PMMR: resetting to {} at pos {} (height {})",
-			head_tip_hash, size, head.height
+			"init_head: header PMMR: expecting {} at pos {} (height {})",
+			head_tip_hash, expected_size, head.height
 		);
 
-		self.size = size;
+		if size != expected_size {
+			return Err(Error::InvalidPersistedChainState(
+				"header PMMR size disagrees with header head".into(),
+			));
+		}
 		Ok(())
 	}
 
 	/// Get the header hash at the specified height based on the current header MMR state.
 	pub fn get_header_hash_by_height(&self, height: u64) -> Result<Hash, Error> {
-		if height >= pmmr::n_leaves(self.size)? {
+		let size = self.size()?;
+		if height >= pmmr::n_leaves(size)? {
 			return Err(Error::InvalidHeaderHeight(height));
 		}
 		let pos = pmmr::insertion_to_pmmr_index(height)?;
-		let header_pmmr = ReadonlyPMMR::at(&self.backend, self.size);
+		let header_pmmr = ReadonlyPMMR::at(&self.backend, size);
 		if let Some(entry) = header_pmmr.get_data(pos)? {
 			Ok(entry.hash(self.backend.get_context_id())?)
 		} else {
@@ -507,7 +477,7 @@ impl PMMRHandle<BlockHeader> {
 	/// Authenticate a loaded header against both projections retained by the
 	/// header PMMR at `height`.
 	///
-	/// `HeaderEntry` and the indexed PMMR leaf hash are stored in separate files.
+	/// `HeaderEntry` and the indexed PMMR leaf hash are stored in separate tables.
 	/// Checking both prevents a stale or corrupted data entry from redirecting a
 	/// height lookup to another header that happens to exist in the block-header
 	/// database.
@@ -515,7 +485,7 @@ impl PMMRHandle<BlockHeader> {
 	/// This authenticates the two PMMR projections; it deliberately does not
 	/// reverify the complete header's PoW. Callers used by API reads rely on PoW
 	/// validation at admission plus persisted-ancestry validation at
-	/// startup/recovery. Adding Cuckoo verification here would turn inexpensive,
+	/// startup. Adding Cuckoo verification here would turn inexpensive,
 	/// attacker-selectable lookups into a CPU-amplification DoS primitive.
 	pub(crate) fn authenticate_header_at_height(
 		&self,
@@ -530,14 +500,15 @@ impl PMMRHandle<BlockHeader> {
 		}
 
 		let pos0 = pmmr::insertion_to_pmmr_index(height)?;
-		if pos0 >= self.size {
+		let size = self.size()?;
+		if pos0 >= size {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"header PMMR is missing leaf position {} for height {}",
 				pos0, height
 			)));
 		}
 
-		let header_pmmr = ReadonlyPMMR::at(&self.backend, self.size);
+		let header_pmmr = ReadonlyPMMR::at(&self.backend, size);
 		let stored_entry = header_pmmr.get_data(pos0)?.ok_or_else(|| {
 			Error::InvalidPersistedChainState(format!(
 				"header PMMR is missing data at leaf position {} for height {}",
@@ -573,13 +544,9 @@ impl PMMRHandle<BlockHeader> {
 	/// Get the header hash for the head of the header chain based on current MMR state.
 	/// Find the last leaf pos based on MMR size and return its header hash.
 	pub fn head_hash(&self) -> Result<Hash, Error> {
-		if self.size == 0 {
-			return Err(Error::EmptyMMR);
-		}
-		let header_pmmr = ReadonlyPMMR::at(&self.backend, self.size);
-		let leaf_pos = pmmr::bintree_rightmost(self.size.checked_sub(1).ok_or_else(|| {
-			Error::DataOverflow(format!("PMMRHandle::head_hash, size={}", self.size))
-		})?)?;
+		let size = self.size()?;
+		let leaf_pos = pmmr::bintree_rightmost(size.checked_sub(1).ok_or(Error::EmptyMMR)?)?;
+		let header_pmmr = ReadonlyPMMR::at(&self.backend, size);
 		if let Some(entry) = header_pmmr.get_data(leaf_pos)? {
 			Ok(entry.hash(self.backend.get_context_id())?)
 		} else {
@@ -597,152 +564,33 @@ impl PMMRHandle<BlockHeader> {
 /// guaranteed to indicate whether an output is spent or not. The index
 /// may have commitments that have already been spent, even with
 /// pruning enabled.
-pub struct TxHashSet {
-	output_pmmr_h: PMMRHandle<OutputIdentifier>,
-	rproof_pmmr_h: PMMRHandle<RangeProof>,
-	kernel_pmmr_h: PMMRHandle<TxKernel>,
-
-	// chain store used as index of commitments to MMR positions
-	commit_index: Arc<ChainStore>,
+pub type TxHashSet = TxHashSetTrees<'static>;
+/// Output, rangeproof and kernel backends for committed or transaction-scoped access.
+pub struct TxHashSetTrees<'tx> {
+	output_backend: PMMRBackend<'tx, OutputIdentifier>,
+	rproof_backend: PMMRBackend<'tx, RangeProof>,
+	kernel_backend: PMMRBackend<'tx, TxKernel>,
+	commit_index: Arc<ChainStateStore>,
 }
-
-impl TxHashSet {
-	/// Open an existing or new set of backends for the TxHashSet
-	pub fn open(
-		root_dir: String,
-		commit_index: Arc<ChainStore>,
-		header: Option<&BlockHeader>,
-		secp: &Secp256k1,
-	) -> Result<TxHashSet, Error> {
-		let context_id = commit_index.get_context_id();
-		let output_pmmr_h = PMMRHandle::new(
-			Path::new(&root_dir)
-				.join(TXHASHSET_SUBDIR)
-				.join(OUTPUT_SUBDIR),
-			true,
-			ProtocolVersion(1),
-			context_id,
-			header,
-			VariableSizeMetadataValidation::Full,
-		)?;
-
-		let rproof_pmmr_h = PMMRHandle::new(
-			Path::new(&root_dir)
-				.join(TXHASHSET_SUBDIR)
-				.join(RANGE_PROOF_SUBDIR),
-			true,
-			ProtocolVersion(1),
-			context_id,
-			header,
-			VariableSizeMetadataValidation::Full,
-		)?;
-
-		let mut maybe_kernel_handle: Option<PMMRHandle<TxKernel>> = None;
-		let mut kernel_probe_errors: Vec<String> = vec![];
-		let versions = vec![ProtocolVersion(2), ProtocolVersion(1)];
-		for version in versions {
-			// Open the kernel PMMR with Fast validation for performance reasons.
-			// Kernels are not prunable, so the data volume is high and keeps
-			// growing. Full validation would deserialize the entire data file on
-			// every node start, which takes too much time and is not worth it;
-			// the Fast structural check (size file covers the data file) is
-			// sufficient here because these locally maintained, append-only
-			// files are never compacted.
-			let handle = match PMMRHandle::new(
-				Path::new(&root_dir)
-					.join(TXHASHSET_SUBDIR)
-					.join(KERNEL_SUBDIR),
-				false, // not prunable
-				version,
-				context_id,
-				None,
-				VariableSizeMetadataValidation::Fast,
-			) {
-				Ok(handle) => handle,
-				Err(err) if is_kernel_pmmr_version_probe_error(&err) => {
-					debug!(
-						"attempting to open kernel PMMR using {:?} - FAIL ({})",
-						version, err
-					);
-					kernel_probe_errors.push(format!("{}: {}", version, err));
-					continue;
-				}
-				Err(err) => return Err(err),
-			};
-			if handle.size == 0 {
-				debug!(
-					"attempting to open (empty) kernel PMMR using {:?} - SUCCESS",
-					version
-				);
-				maybe_kernel_handle = Some(handle);
-				break;
-			}
-			let kernel: Option<TxKernel> = match ReadonlyPMMR::at(&handle.backend, 1).get_data(0) {
-				Ok(kernel) => kernel,
-				Err(err) => {
-					let err = Error::from(err);
-					if is_kernel_pmmr_version_probe_error(&err) {
-						debug!(
-							"attempting to open kernel PMMR using {:?} - FAIL ({})",
-							version, err
-						);
-						kernel_probe_errors.push(format!("{}: {}", version, err));
-						continue;
-					}
-					return Err(err);
-				}
-			};
-			if let Some(kernel) = kernel {
-				match kernel.verify(context_id, secp) {
-					Ok(()) => {
-						debug!(
-							"attempting to open kernel PMMR using {:?} - SUCCESS",
-							version
-						);
-						maybe_kernel_handle = Some(handle);
-						break;
-					}
-					Err(err) => {
-						debug!(
-							"attempting to open kernel PMMR using {:?} - FAIL (kernel verification failed: {})",
-							version, err
-						);
-						kernel_probe_errors
-							.push(format!("{}: kernel verification failed: {}", version, err));
-					}
-				}
-			} else {
-				debug!(
-					"attempting to open kernel PMMR using {:?} - FAIL (read failed)",
-					version
-				);
-			}
-		}
-		if let Some(kernel_pmmr_h) = maybe_kernel_handle {
-			Ok(TxHashSet {
-				output_pmmr_h,
-				rproof_pmmr_h,
-				kernel_pmmr_h,
-				commit_index,
-			})
-		} else {
-			let details = if kernel_probe_errors.is_empty() {
-				String::new()
-			} else {
-				format!("; candidate errors: {}", kernel_probe_errors.join("; "))
-			};
-			Err(Error::TxHashSetErr(format!(
-				"failed to open kernel PMMR{}",
-				details
-			)))
-		}
+impl TxHashSetTrees<'static> {
+	// Use one read transaction across the PMMR lookups for a segment or output.
+	pub(super) fn read_batch(&self) -> Result<Batch<'_>, Error> {
+		Ok(self.commit_index.batch_read()?)
 	}
 
-	/// Close all backend file handles
-	pub fn release_backend_files(&mut self) {
-		self.output_pmmr_h.backend.release_files();
-		self.rproof_pmmr_h.backend.release_files();
-		self.kernel_pmmr_h.backend.release_files();
+	/// Bind the three body PMMRs to the caller's index and chain snapshot.
+	pub(crate) fn snapshot<'a>(&self, batch: &'a Batch<'_>) -> Result<TxHashSetTrees<'a>, Error> {
+		TxHashSetTrees::from_batch(batch, self.commit_index.clone())
+	}
+
+	/// Open the body tables of this chain.
+	pub fn open(store: Arc<ChainStateStore>) -> Self {
+		Self {
+			output_backend: PMMRBackend::new(store.db.clone(), Tree::Output),
+			rproof_backend: PMMRBackend::new(store.db.clone(), Tree::RangeProof),
+			kernel_backend: PMMRBackend::new(store.db.clone(), Tree::Kernel),
+			commit_index: store,
+		}
 	}
 
 	/// Check if an output is unspent.
@@ -752,25 +600,56 @@ impl TxHashSet {
 		&self,
 		commit: Commitment,
 	) -> Result<Option<(OutputIdentifier, CommitPos)>, Error> {
-		let pos = self
-			.commit_index
-			.get_output_pos_height(&commit)
-			.map_err(|e| Error::StoreErr(e, "txhashset unspent check".to_string()))?;
-		self.get_unspent_with_position(commit, pos)
+		let batch = self.read_batch()?;
+		self.snapshot(&batch)?.lookup_unspent(commit, &batch)
 	}
 
-	/// Check an output-position entry supplied by a caller that owns the
-	/// corresponding database snapshot.
-	pub(crate) fn get_unspent_with_position(
+	/// Return the zero-based PMMR position of an unspent commitment.
+	pub fn get_output_pos(&self, commit: &Commitment) -> Result<u64, Error> {
+		let batch = self.read_batch()?;
+		self.snapshot(&batch)?.lookup_output_pos(commit, &batch)
+	}
+
+	/// Build a Merkle proof for an unspent output against the current output
+	/// PMMR state.
+	///
+	/// Compaction preserves the current peaks and maximal pruned-subtree roots.
+	/// It can remove earlier peaks, so verify the proof against the output root
+	/// for the returned `mmr_size`.
+	pub fn merkle_proof(&self, commit: Commitment) -> Result<MerkleProof, Error> {
+		let batch = self.read_batch()?;
+		let trees = self.snapshot(&batch)?;
+		let pos0 = trees.lookup_output_pos(&commit, &batch)?;
+		trees.merkle_proof_in_batch(commit, pos0)
+	}
+}
+impl<'tx> TxHashSetTrees<'tx> {
+	pub(crate) fn from_batch(
+		batch: &'tx Batch<'_>,
+		store: Arc<ChainStateStore>,
+	) -> Result<Self, Error> {
+		Ok(Self {
+			output_backend: PMMRBackend::from_batch(&batch.db, Tree::Output)?,
+			rproof_backend: PMMRBackend::from_batch(&batch.db, Tree::RangeProof)?,
+			kernel_backend: PMMRBackend::from_batch(&batch.db, Tree::Kernel)?,
+			commit_index: store,
+		})
+	}
+
+	/// Read the index and its corresponding output from the same snapshot.
+	pub(crate) fn lookup_unspent(
 		&self,
 		commit: Commitment,
-		pos: Option<CommitPos>,
+		batch: &Batch<'_>,
 	) -> Result<Option<(OutputIdentifier, CommitPos)>, Error> {
+		let pos = batch
+			.get_output_pos_height(&commit)
+			.map_err(|e| Error::StoreErr(e, "txhashset unspent check".to_string()))?;
 		let Some(pos1) = pos else {
 			return Ok(None);
 		};
 		let output_pmmr: ReadonlyPMMR<'_, OutputIdentifier, _> =
-			ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
+			ReadonlyPMMR::at(&self.output_backend, self.output_mmr_size()?);
 		let pos0 = pos1.pos.checked_sub(1).ok_or_else(|| {
 			mwc_store::Error::DataOverflow(format!("TxHashSet::get_unspent pos1.pos={}", pos1.pos))
 		})?;
@@ -793,18 +672,16 @@ impl TxHashSet {
 	/// the bottom of the tree.
 	/// Pruned/compacted leaves do not count toward distance, so results may
 	/// include entries older than the most recent distance insertion positions.
-	/// TODO: These need to return the actual data from the flat-files instead
-	/// of hashes now
 	pub fn last_n_output(&self, distance: u64) -> Result<Vec<(Hash, OutputIdentifier)>, Error> {
 		Ok(
-			ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size)
+			ReadonlyPMMR::at(&self.output_backend, self.output_mmr_size()?)
 				.get_last_n_insertions(distance)?,
 		)
 	}
 
 	/// as above, for range proofs
 	pub fn last_n_rangeproof(&self, distance: u64) -> Result<Vec<(Hash, RangeProof)>, Error> {
-		let proofs = ReadonlyPMMR::at(&self.rproof_pmmr_h.backend, self.rproof_pmmr_h.size)
+		let proofs = ReadonlyPMMR::at(&self.rproof_backend, self.rangeproof_mmr_size()?)
 			.get_last_n_insertions(distance)?;
 		Ok(proofs
 			.into_iter()
@@ -815,7 +692,7 @@ impl TxHashSet {
 	/// as above, for kernels
 	pub fn last_n_kernel(&self, distance: u64) -> Result<Vec<(Hash, TxKernel)>, Error> {
 		Ok(
-			ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size)
+			ReadonlyPMMR::at(&self.kernel_backend, self.kernel_mmr_size()?)
 				.get_last_n_insertions(distance)?,
 		)
 	}
@@ -827,40 +704,38 @@ impl TxHashSet {
 				"TxHashSet::get_kernel_by_mmr_index, pos=0".to_string(),
 			));
 		}
-		if pos > self.kernel_pmmr_h.size {
+		let size = self.kernel_mmr_size()?;
+		if pos > size {
 			return Ok(None);
 		}
 		let pos0 = pos.checked_sub(1).ok_or_else(|| {
 			Error::DataOverflow(format!("TxHashSet::get_kernel_by_mmr_index, pos={}", pos))
 		})?;
-		Ok(
-			ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size)
-				.get_data(pos0)?,
-		)
+		Ok(ReadonlyPMMR::at(&self.kernel_backend, size).get_data(pos0)?)
 	}
 
 	/// Efficient view into the kernel PMMR based on size in header.
 	pub fn kernel_pmmr_at(
 		&'_ self,
 		header: &BlockHeader,
-	) -> ReadonlyPMMR<'_, TxKernel, PMMRBackend<TxKernel>> {
-		ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, header.kernel_mmr_size)
+	) -> ReadonlyPMMR<'_, TxKernel, PMMRBackend<'_, TxKernel>> {
+		ReadonlyPMMR::at(&self.kernel_backend, header.kernel_mmr_size)
 	}
 
 	/// Efficient view into the output PMMR based on size in header.
 	pub fn output_pmmr_at(
 		&'_ self,
 		header: &BlockHeader,
-	) -> ReadonlyPMMR<'_, OutputIdentifier, PMMRBackend<OutputIdentifier>> {
-		ReadonlyPMMR::at(&self.output_pmmr_h.backend, header.output_mmr_size)
+	) -> ReadonlyPMMR<'_, OutputIdentifier, PMMRBackend<'_, OutputIdentifier>> {
+		ReadonlyPMMR::at(&self.output_backend, header.output_mmr_size)
 	}
 
 	/// Efficient view into the rangeproof PMMR based on size in header.
 	pub fn rangeproof_pmmr_at(
 		&'_ self,
 		header: &BlockHeader,
-	) -> ReadonlyPMMR<'_, RangeProof, PMMRBackend<RangeProof>> {
-		ReadonlyPMMR::at(&self.rproof_pmmr_h.backend, header.output_mmr_size)
+	) -> ReadonlyPMMR<'_, RangeProof, PMMRBackend<'_, RangeProof>> {
+		ReadonlyPMMR::at(&self.rproof_backend, header.output_mmr_size)
 	}
 
 	/// Convenience function to query the db for a header by its hash.
@@ -879,7 +754,7 @@ impl TxHashSet {
 		max_index: Option<u64>,
 	) -> Result<(u64, Vec<(u64, OutputIdentifier)>), Error> {
 		Ok(
-			ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size)
+			ReadonlyPMMR::at(&self.output_backend, self.output_mmr_size()?)
 				.elements_from_pmmr_index(start_index, max_count, max_index)?,
 		)
 	}
@@ -892,9 +767,8 @@ impl TxHashSet {
 		max_count: u64,
 		max_index: Option<u64>,
 	) -> Result<(u64, Vec<(u64, RangeProof)>), Error> {
-		let (index, proofs) =
-			ReadonlyPMMR::at(&self.rproof_pmmr_h.backend, self.rproof_pmmr_h.size)
-				.elements_from_pmmr_index(start_index, max_count, max_index)?;
+		let (index, proofs) = ReadonlyPMMR::at(&self.rproof_backend, self.rangeproof_mmr_size()?)
+			.elements_from_pmmr_index(start_index, max_count, max_index)?;
 		Ok((
 			index,
 			proofs
@@ -905,79 +779,16 @@ impl TxHashSet {
 	}
 
 	/// size of output mmr
-	pub fn output_mmr_size(&self) -> u64 {
-		self.output_pmmr_h.size
+	pub fn output_mmr_size(&self) -> Result<u64, Error> {
+		Ok(self.output_backend.unpruned_size()?)
 	}
-
-	/// size of kernel mmr
-	pub fn kernel_mmr_size(&self) -> u64 {
-		self.kernel_pmmr_h.size
+	/// Kernel tree size.
+	pub fn kernel_mmr_size(&self) -> Result<u64, Error> {
+		Ok(self.kernel_backend.unpruned_size()?)
 	}
-
-	/// size of rangeproof mmr (can differ from output mmr size during PIBD sync)
-	pub fn rangeproof_mmr_size(&self) -> u64 {
-		self.rproof_pmmr_h.size
-	}
-
-	/// Validate that every body PMMR can reach the durable recovery target.
-	///
-	/// Each backend performs its own prune-aware check because compacted file
-	/// lengths cannot be compared directly with the logical sizes in a header.
-	/// The first missing component is enough to make reconciliation impossible;
-	/// no PMMR has been mutated when this method returns an error.
-	pub(crate) fn validate_recovery_rewind_targets(
-		&self,
-		head: &Tip,
-		header: &BlockHeader,
-	) -> Result<(), Error> {
-		self.validate_recovery_rewind_targets_for("durable HEAD", head, header)
-	}
-
-	/// Validate every body PMMR against a named durable selector.
-	///
-	/// Compaction recovery uses this for BODY_TAIL in addition to the normal
-	/// HEAD reconciliation preflight above.
-	pub(crate) fn validate_recovery_rewind_targets_for(
-		&self,
-		selector: &str,
-		tip: &Tip,
-		header: &BlockHeader,
-	) -> Result<(), Error> {
-		for (component, position, result) in [
-			(
-				"output",
-				header.output_mmr_size,
-				self.output_pmmr_h
-					.backend
-					.validate_rewind_target(header.output_mmr_size),
-			),
-			(
-				"rangeproof",
-				header.output_mmr_size,
-				self.rproof_pmmr_h
-					.backend
-					.validate_rewind_target(header.output_mmr_size),
-			),
-			(
-				"kernel",
-				header.kernel_mmr_size,
-				self.kernel_pmmr_h
-					.backend
-					.validate_rewind_target(header.kernel_mmr_size),
-			),
-		] {
-			match result {
-				Ok(()) => {}
-				Err(pmmr::Error::InvalidState(reason)) => {
-					return Err(Error::PmmrRecoveryRequired(format!(
-						"{} {} at height {} requires {} PMMR position {}, but the current backend cannot represent that rewind target: {}",
-						selector, tip.last_block_h, tip.height, component, position, reason
-					)));
-				}
-				Err(err) => return Err(err.into()),
-			}
-		}
-		Ok(())
+	/// Rangeproof tree size.
+	pub fn rangeproof_mmr_size(&self) -> Result<u64, Error> {
+		Ok(self.rproof_backend.unpruned_size()?)
 	}
 
 	/// Find a kernel with a given excess. Work backwards from `max_index` to `min_index`
@@ -995,14 +806,13 @@ impl TxHashSet {
 				"TxHashSet::find_kernel, min_index=0".to_string(),
 			));
 		}
-		let max_index = max_index
-			.unwrap_or(self.kernel_pmmr_h.size)
-			.min(self.kernel_pmmr_h.size);
+		let size = self.kernel_mmr_size()?;
+		let max_index = max_index.unwrap_or(size).min(size);
 		if min_index > max_index {
 			return Ok(None);
 		}
 
-		let pmmr = ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size);
+		let pmmr = ReadonlyPMMR::at(&self.kernel_backend, size);
 		let mut index = max_index.checked_add(1).ok_or_else(|| {
 			Error::DataOverflow(format!("TxHashSet::find_kernel, max_index={}", max_index))
 		})?;
@@ -1021,28 +831,27 @@ impl TxHashSet {
 
 	/// Get MMR roots.
 	pub fn roots(&self) -> Result<TxHashSetRoots, Error> {
+		let output_mmr_size = self.output_mmr_size()?;
+		let rproof_mmr_size = self.rangeproof_mmr_size()?;
+		let kernel_mmr_size = self.kernel_mmr_size()?;
 		debug!(
 			"Generating MMR roots at sizes: Outputs: {}  Rangeproofs: {}  Kernels: {}",
-			self.output_pmmr_h.size, self.rproof_pmmr_h.size, self.kernel_pmmr_h.size
+			output_mmr_size, rproof_mmr_size, kernel_mmr_size
 		);
-		let output_pmmr = ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
-		let rproof_pmmr = ReadonlyPMMR::at(&self.rproof_pmmr_h.backend, self.rproof_pmmr_h.size);
-		let kernel_pmmr = ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size);
 
 		Ok(TxHashSetRoots {
-			output_root: output_pmmr.root()?,
-			output_mmr_size: self.output_pmmr_h.size,
-			rproof_root: rproof_pmmr.root()?,
-			rproof_mmr_size: self.rproof_pmmr_h.size,
-			kernel_root: kernel_pmmr.root()?,
-			kernel_mmr_size: self.kernel_pmmr_h.size,
+			output_root: ReadonlyPMMR::at(&self.output_backend, output_mmr_size).root()?,
+			output_mmr_size,
+			rproof_root: ReadonlyPMMR::at(&self.rproof_backend, rproof_mmr_size).root()?,
+			rproof_mmr_size,
+			kernel_root: ReadonlyPMMR::at(&self.kernel_backend, kernel_mmr_size).root()?,
+			kernel_mmr_size,
 		})
 	}
 
-	/// Return Commit's MMR position
-	pub fn get_output_pos(&self, commit: &Commitment) -> Result<u64, Error> {
-		let pos0 = self.commit_index.get_output_pos(commit)?;
-		let output_pmmr = ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
+	fn lookup_output_pos(&self, commit: &Commitment, batch: &Batch<'_>) -> Result<u64, Error> {
+		let pos0 = batch.get_output_pos(commit)?;
+		let output_pmmr = ReadonlyPMMR::at(&self.output_backend, self.output_mmr_size()?);
 		match output_pmmr.get_data(pos0)? {
 			Some(out) if out.commitment() == *commit => Ok(pos0),
 			Some(out) => Err(Error::TxHashSetErr(format!(
@@ -1059,38 +868,19 @@ impl TxHashSet {
 		}
 	}
 
-	/// Build a Merkle proof for an unspent output against the current output
-	/// PMMR state.
-	///
-	/// This deliberately uses `self.output_pmmr_h.size`. Do not overlay an older
-	/// header size here: compaction guarantees the current peaks and maximal
-	/// pruned-subtree roots, but it does not preserve every node that happened to
-	/// be a peak at an earlier size. The returned `mmr_size` tells callers which
-	/// output-root state must be used for verification.
-	pub fn merkle_proof(&self, commit: Commitment) -> Result<MerkleProof, Error> {
-		let pos0 = self.commit_index.get_output_pos(&commit)?;
-		let output_pmmr = ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
-		match output_pmmr.get_data(pos0)? {
-			Some(out) if out.commitment() == commit => {
-				output_pmmr.merkle_proof(pos0).map_err(|e| {
-					Error::MerkleProof(format!("Commit {:?}, pos {}, {}", commit, pos0, e))
-				})
-			}
-			Some(out) => Err(Error::TxHashSetErr(format!(
-				"output_pos index mismatch for commitment {:?}: index points to {:?} at pos {}",
-				commit,
-				out.commitment(),
-				pos0 + 1 // pos0+1 os acceptable because it is a error message
-			))),
-			None => Err(Error::TxHashSetErr(format!(
-				"output_pos index points to missing output at pos {} for commitment {:?}",
-				pos0 + 1, // pos0+1 os acceptable because it is a error message
-				commit
-			))),
-		}
+	/// Build a proof at a position already checked against the commitment in this batch.
+	pub(crate) fn merkle_proof_in_batch(
+		&self,
+		commit: Commitment,
+		pos0: u64,
+	) -> Result<MerkleProof, Error> {
+		let output_pmmr = ReadonlyPMMR::at(&self.output_backend, self.output_mmr_size()?);
+		output_pmmr
+			.merkle_proof(pos0)
+			.map_err(|e| Error::MerkleProof(format!("Commit {:?}, pos {}, {}", commit, pos0, e)))
 	}
 
-	/// Compact the MMR data files and flush the rm logs
+	/// Compact output and rangeproof subtrees in the caller’s transaction.
 	pub fn compact(
 		&mut self,
 		horizon_header: &BlockHeader,
@@ -1100,27 +890,22 @@ impl TxHashSet {
 
 		let head_header = batch.head_header()?;
 
-		let rewind_rm_pos = input_pos_to_rewind(self, &horizon_header, &head_header, batch)?;
-
-		debug!("txhashset: check_compact output mmr backend...");
-		self.output_pmmr_h
-			.backend
-			.check_compact(horizon_header.output_mmr_size, &rewind_rm_pos)?;
-
-		debug!("txhashset: check_compact rangeproof mmr backend...");
-		self.rproof_pmmr_h
-			.backend
-			.check_compact(horizon_header.output_mmr_size, &rewind_rm_pos)?;
-
-		debug!("txhashset: ... compaction finished");
+		let mut trees = TxHashSetTrees::from_batch(batch, self.commit_index.clone())?;
+		let rewind_rm_pos = input_pos_to_rewind(&trees, horizon_header, &head_header, batch)?;
+		trees
+			.output_backend
+			.check_compact_in_batch(horizon_header.output_mmr_size, &rewind_rm_pos)?;
+		trees
+			.rproof_backend
+			.check_compact_in_batch(horizon_header.output_mmr_size, &rewind_rm_pos)?;
 
 		Ok(())
 	}
 
 	/// Authenticate one block's cached spent positions before compaction relies on
 	/// them to preserve rewind data. A well-formed but incomplete cache would
-	/// otherwise make check_compact permanently remove an output and rangeproof
-	/// that a supported rewind needs to restore.
+	/// otherwise let compaction remove an output and rangeproof that a supported
+	/// rewind needs to restore.
 	fn validate_compact_block_input_bitmap(
 		&self,
 		block: &Block,
@@ -1140,16 +925,10 @@ impl TxHashSet {
 			block,
 			previous_header,
 			&positions,
-			self.output_pmmr_h.size,
-			self.rproof_pmmr_h.size,
-			|pos0| Ok(self.output_pmmr_h.backend.get_data_from_file(pos0)?),
-			|pos0| {
-				Ok(self
-					.rproof_pmmr_h
-					.backend
-					.get_data_from_file(pos0)?
-					.is_some())
-			},
+			self.output_mmr_size()?,
+			self.rangeproof_mmr_size()?,
+			|pos0| Ok(self.output_backend.get_data_from_file(pos0)?),
+			|pos0| Ok(self.rproof_backend.get_data_from_file(pos0)?.is_some()),
 			|commitment| {
 				spent_commitment_record_for_block(
 					"compact input bitmap",
@@ -1163,13 +942,13 @@ impl TxHashSet {
 	}
 
 	/// Commitment of the output leaf data retained at the 1-based MMR position
-	/// `pos1`, read directly from the data file regardless of prune state.
+	/// `pos1`, read directly from the data table regardless of prune state.
 	/// Returns None when no data is retained at the position.
 	pub fn output_commitment_at_pos(&self, pos1: u64) -> Result<Option<Commitment>, Error> {
 		let pos0 = pos1
 			.checked_sub(1)
 			.ok_or_else(|| Error::Other("output commitment lookup at zero MMR position".into()))?;
-		let data = self.output_pmmr_h.backend.get_data_from_file(pos0)?;
+		let data = self.output_backend.get_data_from_file(pos0)?;
 		Ok(data.map(|output| output.commitment()))
 	}
 
@@ -1194,10 +973,12 @@ impl TxHashSet {
 				head.last_block_h, head.height, head_header_hash, head_header.height
 			)));
 		}
-		if head_header.kernel_mmr_size != self.kernel_pmmr_h.size {
+		let kernel_size =
+			PMMRBackend::<TxKernel>::from_batch(&batch.db, Tree::Kernel)?.unpruned_size()?;
+		if head_header.kernel_mmr_size != kernel_size {
 			return Err(Error::TxHashSetErr(format!(
 				"init_recent_kernel_pos_index body HEAD kernel MMR size {} does not match txhashset size {}",
-				head_header.kernel_mmr_size, self.kernel_pmmr_h.size
+				head_header.kernel_mmr_size, kernel_size
 			)));
 		}
 
@@ -1386,25 +1167,46 @@ impl TxHashSet {
 	/// (Re)build the full kernel excess index in committed chunks.
 	pub fn init_kernel_pos_index_chunked(
 		&self,
-		store: &ChainStore,
+		store: &ChainStateStore,
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
+		let snapshot = store.batch_read()?;
+		self.build_kernel_pos_index(
+			store,
+			&snapshot,
+			snapshot.head_header()?,
+			status,
+			stop_state,
+		)
+	}
+
+	// PIBD indexes the validated archive before moving the body head off genesis.
+	pub(super) fn build_kernel_pos_index(
+		&self,
+		store: &ChainStateStore,
+		snapshot: &Batch<'_>,
+		mut current: BlockHeader,
+		status: Option<Arc<NodeSyncStatus>>,
+		stop_state: Option<Arc<StopState>>,
+	) -> Result<(), Error> {
+		let tree = PMMRBackend::<TxKernel>::from_batch(&snapshot.db, Tree::Kernel)?;
+		let kernel_size = tree.unpruned_size()?;
 		let now = Instant::now();
 		let context_id = self.commit_index.get_context_id();
-		let mut current = store.head_header()?;
-		if current.kernel_mmr_size != self.kernel_pmmr_h.size {
+		if current.kernel_mmr_size != kernel_size {
 			return Err(Error::TxHashSetErr(format!(
 				"init_kernel_pos_index_chunked body HEAD kernel MMR size {} does not match txhashset size {}",
-				current.kernel_mmr_size, self.kernel_pmmr_h.size
+				current.kernel_mmr_size,
+				kernel_size
 			)));
 		}
-		let total_kernels = pmmr::n_leaves(self.kernel_pmmr_h.size)?;
+		let total_kernels = pmmr::n_leaves(kernel_size)?;
 		let status_throttle = SyncStatusUpdateThrottle::new();
 		let mut last_progress_log = Instant::now();
 		let cleared = Self::clear_kernel_pos_index_chunked(store, &stop_state)?;
 
-		let kernel_pmmr = ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size);
+		let kernel_pmmr = ReadonlyPMMR::at(&tree, kernel_size);
 		let mut batch = store.batch_write()?;
 		let mut pending = 0usize;
 		let mut total = 0u64;
@@ -1412,7 +1214,10 @@ impl TxHashSet {
 
 		info!(
 			"init_kernel_pos_index_chunked: starting full kernel_pos index rebuild, cleared {} entries, kernel_mmr_size {}, kernels {}, chunk size {}",
-			cleared, self.kernel_pmmr_h.size, total_kernels, KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE,
+			cleared,
+			kernel_size,
+			total_kernels,
+			KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE,
 		);
 		Self::update_kernel_pos_index_build_status(
 			&status,
@@ -1432,7 +1237,7 @@ impl TxHashSet {
 					&current,
 					&mut visited,
 					"init_kernel_pos_index_chunked",
-					|hash| store.get_block_header(hash),
+					|hash| snapshot.get_block_header(hash),
 				)?)
 			};
 			let prev_kernel_mmr_size = prev_header
@@ -1538,7 +1343,7 @@ impl TxHashSet {
 	}
 
 	fn clear_kernel_pos_index_chunked(
-		store: &ChainStore,
+		store: &ChainStateStore,
 		stop_state: &Option<Arc<StopState>>,
 	) -> Result<usize, Error> {
 		let mut total = 0usize;
@@ -1566,7 +1371,7 @@ impl TxHashSet {
 		&self,
 		from_header: &BlockHeader,
 		to_header: &BlockHeader,
-		header_pmmr: &PMMRHandle<BlockHeader>,
+		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
@@ -1637,10 +1442,8 @@ impl TxHashSet {
 
 		// The PMMR fixes a header hash at each height, but it does not by itself
 		// prove that the persisted headers selected by adjacent leaves link to one
-		// another. Validate the complete range before
-		// verify_kernel_pos_index_with_status clears or updates the NRD index. This
-		// intentionally runs even across kernel-free spans that the boundary
-		// callback below would never visit.
+		// another. Validate the complete range before clearing or updating the
+		// NRD index, including kernel-free spans the boundary callback skips.
 		let mut ancestry_hash = pmmr_from_hash;
 		let mut ancestry_header = persisted_from.clone();
 		while ancestry_header.height < persisted_to.height {
@@ -1714,6 +1517,8 @@ impl TxHashSet {
 	{
 		let context_id = self.commit_index.get_context_id();
 
+		let tree = PMMRBackend::<TxKernel>::from_batch(&batch.db, Tree::Kernel)?;
+		let kernel_size = tree.unpruned_size()?;
 		let now = Instant::now();
 		let from_boundary = KernelHeaderBoundary::from(from_header);
 		let to_boundary = KernelHeaderBoundary::from(to_header);
@@ -1723,10 +1528,11 @@ impl TxHashSet {
 				from_boundary.height, to_boundary.height
 			)));
 		}
-		if to_boundary.kernel_mmr_size != self.kernel_pmmr_h.size {
+		if to_boundary.kernel_mmr_size != kernel_size {
 			return Err(Error::TxHashSetErr(format!(
 				"verify_kernel_pos_index terminal header kernel MMR size {} does not match txhashset size {}",
-				to_boundary.kernel_mmr_size, self.kernel_pmmr_h.size
+				to_boundary.kernel_mmr_size,
+				kernel_size
 			)));
 		}
 		if prev_size > from_boundary.kernel_mmr_size
@@ -1738,19 +1544,18 @@ impl TxHashSet {
 			)));
 		}
 
-		let total = pmmr::n_leaves(self.kernel_pmmr_h.size)?
+		let total = pmmr::n_leaves(kernel_size)?
 			.checked_sub(pmmr::n_leaves(prev_size)?)
 			.ok_or_else(|| {
 				Error::DataOverflow(format!(
 					"TxHashSet::verify_kernel_pos_index, prev_size={}, kernel_pmmr_size={}",
-					prev_size, self.kernel_pmmr_h.size
+					prev_size, kernel_size
 				))
 			})?;
 
 		// Do not clear the authoritative recent index until the header source and
 		// terminal kernel PMMR state have passed all preflight consistency checks.
-		let kernel_index = store::nrd_recent_kernel_index();
-		kernel_index.clear(batch)?;
+		batch.clear_nrd_kernel_index()?;
 
 		debug!(
 			"verify_kernel_pos_index: header: {} at {}, prev kernel_mmr_size: {}",
@@ -1759,7 +1564,7 @@ impl TxHashSet {
 			prev_size,
 		);
 
-		let kernel_pmmr = ReadonlyPMMR::at(&self.kernel_pmmr_h.backend, self.kernel_pmmr_h.size);
+		let kernel_pmmr = ReadonlyPMMR::at(&tree, kernel_size);
 
 		let mut current_pos = prev_size.checked_add(1).ok_or_else(|| {
 			Error::DataOverflow(format!(
@@ -1785,7 +1590,7 @@ impl TxHashSet {
 				})?;
 			}
 		}
-		while current_pos <= self.kernel_pmmr_h.size {
+		while current_pos <= kernel_size {
 			let current_pos0 = current_pos.checked_sub(1).ok_or_else(|| {
 				Error::DataOverflow(format!(
 					"TxHashSet::verify_kernel_pos_index, current_pos={}",
@@ -1927,16 +1732,19 @@ impl TxHashSet {
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
+		let tree = PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output)?;
+		let output_size = tree.unpruned_size()?;
 		let now = Instant::now();
 
-		let output_pmmr = ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
+		let output_pmmr = ReadonlyPMMR::at(&tree, output_size);
 		let total_utxos = output_pmmr.n_unpruned_leaves()?;
 		let status_throttle = SyncStatusUpdateThrottle::new();
 		let mut last_progress_log = Instant::now();
 
 		info!(
 			"init_output_pos_index: starting output_pos index rebuild, output_mmr_size {}, utxos {}",
-			self.output_pmmr_h.size, total_utxos
+			output_size,
+			total_utxos
 		);
 		Self::update_output_pos_index_build_status(
 			&status,
@@ -1963,10 +1771,9 @@ impl TxHashSet {
 					Ok(pos0_via_mmr) => {
 						// If the pos matches and the index key matches the commitment
 						// then keep the entry, otherwise we want to clean it up.
-						!(pos0 == pos0_via_mmr
-							&& batch.is_match_output_pos_key(&key, &out.commitment()))
+						!(pos0 == pos0_via_mmr && key.as_slice() == out.commitment().as_ref())
 					}
-					Err(NotFoundErr(_)) => true,
+					Err(mwc_store::Error::NotFoundErr(_)) => true,
 					Err(e) => {
 						return Err(Error::StoreErr(
 							e,
@@ -1984,7 +1791,7 @@ impl TxHashSet {
 		let removed_count = stale_keys.len();
 		for key in stale_keys {
 			Self::check_stop_state(&stop_state)?;
-			batch.delete(&key)?;
+			batch.db.delete(mwc_store::Table::OUTPUT_POS, &key)?;
 		}
 		Self::check_stop_state(&stop_state)?;
 		info!(
@@ -2018,7 +1825,7 @@ impl TxHashSet {
 					current.height, prev_output_mmr_size, current.output_mmr_size
 				)));
 			}
-			if current.output_mmr_size > self.output_pmmr_h.size {
+			if current.output_mmr_size > output_size {
 				return Err(Error::InvalidHeaderHeight(current.height));
 			}
 			if current.output_mmr_size > prev_output_mmr_size {
@@ -2120,158 +1927,86 @@ impl TxHashSet {
 	}
 }
 
-fn record_discard_result<E>(first_err: &mut Option<Error>, result: Result<(), E>)
-where
-	E: Into<Error>,
-{
-	if let Err(e) = result {
-		if first_err.is_none() {
-			*first_err = Some(e.into());
-		}
-	}
-}
-
-fn discard_result(discard_err: Option<Error>) -> Result<(), Error> {
-	discard_err.map_or(Ok(()), Err)
-}
-
-fn result_with_discard<T, E>(
-	primary: Result<T, Error>,
-	discard: Result<(), E>,
-	context: &str,
-) -> Result<T, Error>
-where
-	E: Into<Error>,
-{
-	let discard = discard.map_err(|e| e.into());
-	match (primary, discard) {
-		(Ok(r), Ok(())) => Ok(r),
-		(Ok(_), Err(discard)) => Err(Error::TxHashSetDiscard {
-			context: context.to_owned(),
-			discard: Box::new(discard),
-		}),
-		(Err(e), Ok(())) => Err(e),
-		(Err(primary), Err(discard)) => Err(Error::TxHashSetDiscardAfterError {
-			context: context.to_owned(),
-			primary: Box::new(primary),
-			discard: Box::new(discard),
-		}),
-	}
-}
-
-fn discard_txhashset_backends(trees: &mut TxHashSet) -> Result<(), Error> {
-	let mut first_err = None;
-	record_discard_result(&mut first_err, trees.output_pmmr_h.backend.discard());
-	record_discard_result(&mut first_err, trees.rproof_pmmr_h.backend.discard());
-	record_discard_result(&mut first_err, trees.kernel_pmmr_h.backend.discard());
-	discard_result(first_err)
-}
-
-/// Starts a new unit of work to extend (or rewind) the chain with additional
-/// blocks. Accepts a closure that will operate within that unit of work.
-/// The closure has access to an Extension object that allows the addition
-/// of blocks to the txhashset and the checking of the current tree roots.
-///
-/// The unit of work is always discarded (always rollback) as this is read-only.
+/// Run a temporary body extension. Dropping the batch rolls back all tables.
 pub fn extending_readonly<F, T>(
-	context_id: u32,
-	handle: &mut PMMRHandle<BlockHeader>,
+	_context_id: u32,
+	_handle: &mut HeaderPMMR<'static>,
 	trees: &mut TxHashSet,
 	inner: F,
 ) -> Result<T, Error>
 where
 	F: FnOnce(&mut ExtensionPair<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	let commit_index = trees.commit_index.clone();
-	let batch = commit_index.batch_write()?;
-
-	trace!("Starting new txhashset (readonly) extension.");
-
-	let head = batch.head()?;
-	let header_head = batch.header_head()?;
-
-	let res = {
-		let header_pmmr = PMMR::at(&mut handle.backend, handle.size);
-		let mut header_extension = HeaderExtension::new(header_pmmr, header_head);
-		let mut extension = Extension::new(context_id, trees, head);
-		let mut extension_pair = ExtensionPair {
-			header_extension: &mut header_extension,
-			extension: &mut extension,
-		};
-		inner(&mut extension_pair, &batch)
-	};
-
-	trace!("Rollbacking txhashset (readonly) extension.");
-
-	let mut discard_err = None;
-	record_discard_result(&mut discard_err, handle.backend.discard());
-	record_discard_result(&mut discard_err, discard_txhashset_backends(trees));
-
-	trace!("TxHashSet (readonly) extension done.");
-
-	result_with_discard(res, discard_result(discard_err), "extending_readonly")
+	let batch = trees.commit_index.batch_write()?;
+	batch.check_body_ready()?;
+	Ok(run_extension(&batch, trees, batch.head()?, inner)?.0)
 }
 
-/// Readonly view on the UTXO set.
-/// Based on the current txhashset output_pmmr.
-pub fn utxo_view<F, T>(
-	handle: &PMMRHandle<BlockHeader>,
-	trees: &TxHashSet,
-	inner: F,
-) -> Result<T, Error>
+/// Read both the output and rangeproof through one MVCC snapshot.
+pub fn utxo_view<F, T>(_handle: &HeaderPMMR<'_>, trees: &TxHashSet, inner: F) -> Result<T, Error>
 where
 	F: FnOnce(&UTXOView<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	let res: Result<T, Error>;
-	{
-		let header_pmmr = ReadonlyPMMR::at(&handle.backend, handle.size);
-		let output_pmmr = ReadonlyPMMR::at(&trees.output_pmmr_h.backend, trees.output_pmmr_h.size);
-		let rproof_pmmr = ReadonlyPMMR::at(&trees.rproof_pmmr_h.backend, trees.rproof_pmmr_h.size);
-
-		// Create a new batch here to pass into the utxo_view.
-		// Discard it (rollback) after we finish with the utxo_view.
-		let batch = trees.commit_index.batch_read()?;
-		let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-		res = inner(&utxo, &batch);
-	}
-	res
+	let batch = trees.commit_index.batch_read()?;
+	let h = HeaderPMMR::from_batch(&batch)?;
+	let t = TxHashSetTrees::from_batch(&batch, trees.commit_index.clone())?;
+	inner(&utxo_view_in_batch(&h, &t)?, &batch)
 }
 
-/// Rewindable (but still readonly) view on the kernel MMR.
-/// The underlying backend is readonly. But we permit the PMMR to be "rewound"
-/// via size.
-/// We create a new db batch for this view and discard it (rollback)
-/// when we are done with the view.
+/// Use this when the header and body PMMRs are already bound to the same MDBX
+/// batch. For example, `OutputReadSnapshot` must read the output and rangeproof
+/// from the same snapshot it used to look up the output position.
+/// Use [`utxo_view`] to open a fresh read transaction and run a callback in it.
+pub(crate) fn utxo_view_in_batch<'a>(
+	h: &'a HeaderPMMR<'a>,
+	t: &'a TxHashSetTrees<'a>,
+) -> Result<UTXOView<'a>, Error> {
+	Ok(UTXOView::new_in_batch(
+		ReadonlyPMMR::at(&h.backend, h.size()?),
+		ReadonlyPMMR::at(&t.output_backend, t.output_mmr_size()?),
+		ReadonlyPMMR::at(&t.rproof_backend, t.rangeproof_mmr_size()?),
+	))
+}
+
+/// Read a rewindable view of the kernel PMMR.
 pub fn rewindable_kernel_view<F, T>(trees: &TxHashSet, inner: F) -> Result<T, Error>
 where
 	F: FnOnce(&mut RewindableKernelView<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	let res: Result<T, Error>;
-	{
-		let kernel_pmmr =
-			RewindablePMMR::at(&trees.kernel_pmmr_h.backend, trees.kernel_pmmr_h.size);
-
-		// Create a new batch here to pass into the kernel_view.
-		// Discard it (rollback) after we finish with the kernel_view.
-		let batch = trees.commit_index.batch_read()?;
-		let header = batch.head_header()?;
-		let mut view = RewindableKernelView::new(kernel_pmmr, header);
-		res = inner(&mut view, &batch);
-	}
-	res
+	let batch = trees.commit_index.batch_read()?;
+	let kernel = PMMRBackend::from_batch(&batch.db, Tree::Kernel)?;
+	let mut view = RewindableKernelView::new_in_batch(
+		RewindablePMMR::at(&kernel, kernel.unpruned_size()?),
+		batch.head_header()?,
+	);
+	inner(&mut view, &batch)
 }
 
-/// Starts a new unit of work to extend the chain with additional blocks,
-/// accepting a closure that will work within that unit of work. The closure
-/// has access to an Extension object that allows the addition of blocks to
-/// the txhashset and the checking of the current tree roots.
-///
-/// If the closure returns an error, modifications are canceled and the unit
-/// of work is abandoned. Otherwise, PMMR changes are synced and index changes
-/// are merged into the caller's batch. The caller must still commit that outer
-/// batch; PMMR files and the database are separate durability domains.
+fn run_extension<F, T>(
+	batch: &Batch<'_>,
+	trees: &TxHashSet,
+	head: Tip,
+	inner: F,
+) -> Result<(T, bool), Error>
+where
+	F: FnOnce(&mut ExtensionPair<'_>, &Batch<'_>) -> Result<T, Error>,
+{
+	let mut h = PMMRBackend::temporary_headers(&batch.db)?;
+	let n = h.unpruned_size()?;
+	let mut headers = HeaderExtension::new_in_batch(PMMR::at(&mut h, n), batch.header_head()?);
+	let mut scoped = TxHashSetTrees::from_batch(batch, trees.commit_index.clone())?;
+	let mut body = Extension::new_in_batch(batch.get_context_id(), &mut scoped, head)?;
+	let mut pair = ExtensionPair {
+		header_extension: &mut headers,
+		extension: &mut body,
+	};
+	let value = inner(&mut pair, batch)?;
+	Ok((value, pair.extension.rollback))
+}
+
+/// Merge successful extension changes into the caller's transaction.
 pub fn extending<'a, F, T>(
-	header_pmmr: &'a mut PMMRHandle<BlockHeader>,
+	header_pmmr: &'a mut HeaderPMMR<'static>,
 	trees: &'a mut TxHashSet,
 	batch: &'a mut Batch<'_>,
 	inner: F,
@@ -2289,7 +2024,7 @@ where
 /// already been rebuilt to a known archive header, but the durable DB body head
 /// must not be moved until validation succeeds.
 pub fn extending_with_head<'a, F, T>(
-	header_pmmr: &'a mut PMMRHandle<BlockHeader>,
+	_header_pmmr: &'a mut HeaderPMMR<'static>,
 	trees: &'a mut TxHashSet,
 	batch: &'a mut Batch<'_>,
 	head: Tip,
@@ -2298,249 +2033,60 @@ pub fn extending_with_head<'a, F, T>(
 where
 	F: FnOnce(&mut ExtensionPair<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	let sizes: (u64, u64, u64);
-	let res: Result<T, Error>;
-	let rollback: bool;
-	let context_id = batch.db.get_context_id();
-
-	let header_head = batch.header_head()?;
-
-	// create a child transaction so if the state is rolled back by itself, all
-	// index saving can be undone
-	let child_batch = batch.child()?;
-	{
-		trace!("Starting new txhashset extension.");
-
-		let header_pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-		let mut header_extension = HeaderExtension::new(header_pmmr, header_head);
-		let mut extension = Extension::new(context_id, trees, head);
-		let mut extension_pair = ExtensionPair {
-			header_extension: &mut header_extension,
-			extension: &mut extension,
-		};
-		res = inner(&mut extension_pair, &child_batch);
-
-		rollback = extension_pair.extension.rollback;
-		sizes = extension_pair.extension.sizes();
+	let child = batch.child()?;
+	let (value, rollback) = run_extension(&child, trees, head, inner)?;
+	if !rollback {
+		child.commit()?;
 	}
-
-	// During an extension we do not want to modify the header_extension (and only read from it).
-	// So make sure we discard any changes to the header MMR backed.
-	let header_discard = header_pmmr.backend.discard();
-
-	match res {
-		Err(inner_err) => {
-			debug!(
-				"Error returned, discarding txhashset extension: {}",
-				inner_err
-			);
-			let mut discard_err = None;
-			record_discard_result(&mut discard_err, header_discard);
-			record_discard_result(&mut discard_err, discard_txhashset_backends(trees));
-			result_with_discard(Err(inner_err), discard_result(discard_err), "extending")
-		}
-		Ok(r) => {
-			if rollback {
-				trace!("Rollbacking txhashset extension. sizes {:?}", sizes);
-				let mut discard_err = None;
-				record_discard_result(&mut discard_err, header_discard);
-				record_discard_result(&mut discard_err, discard_txhashset_backends(trees));
-				result_with_discard(Ok(()), discard_result(discard_err), "extending rollback")?;
-			} else {
-				let mut discard_err = None;
-				record_discard_result(&mut discard_err, header_discard);
-				if discard_err.is_some() {
-					record_discard_result(&mut discard_err, discard_txhashset_backends(trees));
-					result_with_discard(
-						Ok(()),
-						discard_result(discard_err),
-						"extending header discard",
-					)?;
-				}
-				trace!("Committing txhashset extension. sizes {:?}", sizes);
-				if let Err(e) = child_batch.commit() {
-					let commit_err: Error = e.into();
-					return result_with_discard(
-						Err(commit_err),
-						discard_txhashset_backends(trees),
-						"extending commit",
-					);
-				}
-				if let Err(e) = trees.output_pmmr_h.backend.sync() {
-					let sync_err = Error::PmmrSyncStateUncertain {
-						context: "extending output sync".to_owned(),
-						source: e,
-					};
-					return result_with_discard(
-						Err(sync_err),
-						discard_txhashset_backends(trees),
-						"extending output sync",
-					);
-				}
-				if let Err(e) = trees.rproof_pmmr_h.backend.sync() {
-					let sync_err = Error::PmmrSyncStateUncertain {
-						context: "extending rangeproof sync".to_owned(),
-						source: e,
-					};
-					return result_with_discard(
-						Err(sync_err),
-						discard_txhashset_backends(trees),
-						"extending rangeproof sync",
-					);
-				}
-				if let Err(e) = trees.kernel_pmmr_h.backend.sync() {
-					let sync_err = Error::PmmrSyncStateUncertain {
-						context: "extending kernel sync".to_owned(),
-						source: e,
-					};
-					return result_with_discard(
-						Err(sync_err),
-						discard_txhashset_backends(trees),
-						"extending kernel sync",
-					);
-				}
-				trees.output_pmmr_h.size = sizes.0;
-				trees.rproof_pmmr_h.size = sizes.1;
-				trees.kernel_pmmr_h.size = sizes.2;
-			}
-
-			trace!("TxHashSet extension done.");
-			Ok(r)
-		}
-	}
+	Ok(value)
 }
 
 /// Start a new readonly header MMR extension.
 /// This MMR can be extended individually beyond the other (output, rangeproof and kernel) MMRs
 /// to allow headers to be validated before we receive the full block data.
 pub fn header_extending_readonly<'a, F, T>(
-	handle: &'a mut PMMRHandle<BlockHeader>,
+	_handle: &'a mut HeaderPMMR<'static>,
 	batch_read: Batch<'_>,
 	inner: F,
 ) -> Result<T, Error>
 where
 	F: FnOnce(&mut HeaderExtension<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	let head = match handle.head_hash() {
-		Ok(hash) => {
-			let header = batch_read.get_block_header(&hash)?;
-			Tip::try_from_header(&header)?
-		}
-		Err(Error::EmptyMMR) => Tip::default(),
-		Err(err) => return Err(err),
-	};
-
-	let pmmr = PMMR::at(&mut handle.backend, handle.size);
-	let mut extension = HeaderExtension::new(pmmr, head);
-	let res = inner(&mut extension, &batch_read);
-
-	result_with_discard(res, handle.backend.discard(), "header_extending_readonly")
+	let mut headers = PMMRBackend::temporary_headers(&batch_read.db)?;
+	let n = headers.unpruned_size()?;
+	let head = batch_read.header_head()?;
+	let mut ext = HeaderExtension::new_in_batch(PMMR::at(&mut headers, n), head);
+	inner(&mut ext, &batch_read)
 }
 
 /// Start a new header MMR unit of work.
 /// This MMR can be extended individually beyond the other (output, rangeproof and kernel) MMRs
 /// to allow headers to be validated before we receive the full block data.
 pub fn header_extending<'a, F, T>(
-	handle: &'a mut PMMRHandle<BlockHeader>,
+	_handle: &'a mut HeaderPMMR<'static>,
 	batch: &'a mut Batch<'_>,
 	inner: F,
 ) -> Result<T, Error>
 where
 	F: FnOnce(&mut HeaderExtension<'_>, &Batch<'_>) -> Result<T, Error>,
 {
-	header_extending_with_head(handle, batch, None, inner)
-}
-
-/// Start a header MMR unit of work with an explicit logical head.
-///
-/// Normal header extensions derive their head from the PMMR's final leaf and
-/// require the corresponding BlockHeader to be visible in the enclosing DB
-/// batch. Recovery cannot make that assumption: the PMMR files are synced
-/// before the enclosing batch commits, so an interrupted operation can leave a
-/// valid speculative PMMR suffix whose header records were rolled back. Passing
-/// the durable DB-selected head lets recovery enter the extension and rewind
-/// that suffix without first resolving its speculative final leaf through the
-/// DB.
-pub(crate) fn header_extending_with_explicit_head<'a, F, T>(
-	handle: &'a mut PMMRHandle<BlockHeader>,
-	batch: &'a mut Batch<'_>,
-	head: Tip,
-	inner: F,
-) -> Result<T, Error>
-where
-	F: FnOnce(&mut HeaderExtension<'_>, &Batch<'_>) -> Result<T, Error>,
-{
-	header_extending_with_head(handle, batch, Some(head), inner)
-}
-
-fn header_extending_with_head<'a, F, T>(
-	handle: &'a mut PMMRHandle<BlockHeader>,
-	batch: &'a mut Batch<'_>,
-	explicit_head: Option<Tip>,
-	inner: F,
-) -> Result<T, Error>
-where
-	F: FnOnce(&mut HeaderExtension<'_>, &Batch<'_>) -> Result<T, Error>,
-{
-	let size: u64;
-	let res: Result<T, Error>;
-	let rollback: bool;
-
-	// create a child transaction so if the state is rolled back by itself, all
-	// index saving can be undone
-	let child_batch = batch.child()?;
-
-	let head = match explicit_head {
-		Some(head) => head,
-		None => match handle.head_hash() {
-			Ok(hash) => {
-				let header = child_batch.get_block_header(&hash)?;
-				Tip::try_from_header(&header)?
-			}
-			Err(Error::EmptyMMR) => Tip::default(),
-			Err(err) => return Err(err),
-		},
+	let child = batch.child()?;
+	let mut headers = PMMRBackend::from_batch(&child.db, Tree::Header)?;
+	let n = headers.unpruned_size()?;
+	let head = if n == 0 {
+		Tip::default()
+	} else {
+		let pos = pmmr::bintree_rightmost(n - 1)?;
+		let entry = Backend::<BlockHeader>::get_data(&headers, pos)?.ok_or(Error::EmptyMMR)?;
+		let header = child.get_block_header(&entry.hash(child.get_context_id())?)?;
+		Tip::try_from_header(&header)?
 	};
-
-	{
-		let pmmr = PMMR::at(&mut handle.backend, handle.size);
-		let mut extension = HeaderExtension::new(pmmr, head);
-		res = inner(&mut extension, &child_batch);
-
-		rollback = extension.rollback;
-		size = extension.size();
+	let mut ext = HeaderExtension::new_in_batch(PMMR::at(&mut headers, n), head);
+	let value = inner(&mut ext, &child)?;
+	if !ext.rollback {
+		child.commit()?;
 	}
-
-	match res {
-		Err(e) => result_with_discard(Err(e), handle.backend.discard(), "header_extending"),
-		Ok(r) => {
-			if rollback {
-				result_with_discard(Ok(r), handle.backend.discard(), "header_extending rollback")
-			} else {
-				if let Err(e) = child_batch.commit() {
-					let commit_err: Error = e.into();
-					return result_with_discard(
-						Err(commit_err),
-						handle.backend.discard(),
-						"header_extending commit",
-					);
-				}
-				if let Err(e) = handle.backend.sync() {
-					let sync_err = Error::PmmrSyncStateUncertain {
-						context: "header_extending sync".to_owned(),
-						source: e,
-					};
-					return result_with_discard(
-						Err(sync_err),
-						handle.backend.discard(),
-						"header_extending sync",
-					);
-				}
-				handle.size = size;
-				Ok(r)
-			}
-		}
-	}
+	Ok(value)
 }
 
 /// A header extension to allow the header MMR to extend beyond the other MMRs individually.
@@ -2548,15 +2094,15 @@ where
 pub struct HeaderExtension<'a> {
 	head: Tip,
 
-	pmmr: PMMR<'a, BlockHeader, PMMRBackend<BlockHeader>>,
+	pmmr: PMMR<'a, BlockHeader, PMMRBackend<'a, BlockHeader>>,
 
 	/// Rollback flag.
 	rollback: bool,
 }
 
 impl<'a> HeaderExtension<'a> {
-	fn new(
-		pmmr: PMMR<'a, BlockHeader, PMMRBackend<BlockHeader>>,
+	fn new_in_batch(
+		pmmr: PMMR<'a, BlockHeader, PMMRBackend<'a, BlockHeader>>,
 		head: Tip,
 	) -> HeaderExtension<'a> {
 		HeaderExtension {
@@ -2567,7 +2113,7 @@ impl<'a> HeaderExtension<'a> {
 	}
 
 	/// Get the header hash for the specified pos from the underlying MMR backend.
-	fn get_header_hash(&self, pos0: u64) -> Result<Option<Hash>, Error> {
+	fn get_header_hash_in_batch(&self, pos0: u64) -> Result<Option<Hash>, Error> {
 		match self.pmmr.get_data(pos0)? {
 			None => Ok(None),
 			Some(header) => Ok(Some(header.hash(self.pmmr.get_context_id())?)),
@@ -2575,15 +2121,15 @@ impl<'a> HeaderExtension<'a> {
 	}
 
 	/// The head representing the furthest extent of the current extension.
-	pub fn head(&self) -> Tip {
+	pub fn head_in_batch(&self) -> Tip {
 		self.head.clone()
 	}
 
 	/// Get header hash by height.
 	/// Based on current header MMR.
-	pub fn get_header_hash_by_height(&self, height: u64) -> Result<Option<Hash>, Error> {
+	pub fn get_header_hash_by_height_in_batch(&self, height: u64) -> Result<Option<Hash>, Error> {
 		let pos = pmmr::insertion_to_pmmr_index(height)?;
-		self.get_header_hash(pos)
+		self.get_header_hash_in_batch(pos)
 	}
 
 	/// Get the header at the specified height based on the current state of the header extension.
@@ -2594,7 +2140,7 @@ impl<'a> HeaderExtension<'a> {
 		height: u64,
 		batch: &Batch<'_>,
 	) -> Result<BlockHeader, Error> {
-		if let Some(hash) = self.get_header_hash_by_height(height)? {
+		if let Some(hash) = self.get_header_hash_by_height_in_batch(height)? {
 			Ok(batch.get_block_header(&hash)?)
 		} else {
 			Err(Error::Other(format!(
@@ -2631,71 +2177,15 @@ impl<'a> HeaderExtension<'a> {
 		Ok(self.get_header_by_height(header.height, batch)? == *header)
 	}
 
-	/// Compare an authoritative persisted header directly with the PMMR entry at
-	/// the same height, without resolving the PMMR entry's block hash through the
-	/// database.
-	///
-	/// Recovery uses this while the PMMR may contain a valid speculative suffix
-	/// whose enclosing DB transaction was rolled back. A different embedded block
-	/// hash denotes a fork and is safe to rewind. Once the embedded hash matches,
-	/// however, both the cached HeaderEntry metadata and the indexed PMMR leaf hash
-	/// must authenticate the complete authoritative header; a mismatch then is
-	/// corruption rather than an alternate fork. This method only compares the
-	/// PMMR projection; its recovery caller must authenticate the complete header
-	/// first because neither stored value commits to every BlockHeader field.
-	pub(crate) fn is_persisted_header_on_current_chain(
-		&self,
-		header: &BlockHeader,
-	) -> Result<bool, Error> {
-		let pos0 = pmmr::insertion_to_pmmr_index(header.height)?;
-		if pos0 >= self.size() {
-			return Ok(false);
-		}
-
-		let stored_entry = self.pmmr.get_data_from_file(pos0)?.ok_or_else(|| {
-			Error::InvalidPersistedChainState(format!(
-				"header PMMR is missing data at leaf position {} for height {}",
-				pos0, header.height
-			))
-		})?;
-		let expected_entry = header.as_elmt()?;
-		if stored_entry.hash != expected_entry.hash {
-			return Ok(false);
-		}
-		if stored_entry != expected_entry {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"header PMMR data at leaf position {} does not match authoritative header at height {}",
-				pos0, header.height
-			)));
-		}
-
-		let stored_hash = self.pmmr.get_from_file(pos0)?.ok_or_else(|| {
-			Error::InvalidPersistedChainState(format!(
-				"header PMMR is missing hash at leaf position {} for height {}",
-				pos0, header.height
-			))
-		})?;
-		let context_id = self.pmmr.get_context_id();
-		let expected_hash = header.hash_with_index(context_id, pos0)?;
-		if stored_hash != expected_hash {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"header PMMR hash at leaf position {} does not authenticate authoritative header at height {}",
-				pos0, header.height
-			)));
-		}
-
-		Ok(true)
-	}
-
 	/// Force the rollback of this extension, no matter the result.
-	pub fn force_rollback(&mut self) {
+	pub fn force_rollback_in_batch(&mut self) {
 		self.rollback = true;
 	}
 
 	/// Apply a new header to the header MMR extension.
 	/// This may be either the header MMR or the sync MMR depending on the
 	/// extension.
-	pub fn apply_header(&mut self, header: &BlockHeader) -> Result<(), Error> {
+	pub fn apply_header_in_batch(&mut self, header: &BlockHeader) -> Result<(), Error> {
 		self.pmmr.push(header).map_err(|e| {
 			Error::TxHashSetErr(format!(
 				"Unable to apply header with height {}, {}",
@@ -2708,7 +2198,7 @@ impl<'a> HeaderExtension<'a> {
 
 	/// Rewind the header extension to the specified header.
 	/// Note the close relationship between header height and insertion index.
-	pub fn rewind(&mut self, header: &BlockHeader) -> Result<(), Error> {
+	pub fn rewind_in_batch(&mut self, header: &BlockHeader) -> Result<(), Error> {
 		let context_id = self.pmmr.get_context_id();
 		let header_hash = header.hash(context_id)?;
 		let current_head_hash = self.head.hash(context_id)?;
@@ -2773,7 +2263,7 @@ impl<'a> HeaderExtension<'a> {
 		info!(
 			"validate_persisted_ancestry: started, target height {}, PMMR size {}",
 			header.height,
-			self.size()
+			self.size_in_batch()
 		);
 		let result = self.validate_persisted_ancestry_inner(
 			header,
@@ -2823,10 +2313,10 @@ impl<'a> HeaderExtension<'a> {
 			))
 		})?;
 		let expected_size = pmmr::insertion_to_pmmr_index(next_height)?;
-		if self.size() != expected_size {
+		if self.size_in_batch() != expected_size {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"header PMMR size {} does not match target height {} expected size {}",
-				self.size(),
+				self.size_in_batch(),
 				header.height,
 				expected_size
 			)));
@@ -3041,23 +2531,23 @@ impl<'a> HeaderExtension<'a> {
 	}
 
 	/// The size of the header MMR.
-	pub fn size(&self) -> u64 {
+	pub fn size_in_batch(&self) -> u64 {
 		self.pmmr.unpruned_size()
 	}
 
 	/// The root of the header MMR for convenience.
-	pub fn root(&self) -> Result<Hash, Error> {
+	pub fn root_in_batch(&self) -> Result<Hash, Error> {
 		Ok(self.pmmr.root()?)
 	}
 
 	/// Validate the prev_root of the header against the root of the current header MMR.
-	pub fn validate_root(&self, header: &BlockHeader) -> Result<(), Error> {
+	pub fn validate_root_in_batch(&self, header: &BlockHeader) -> Result<(), Error> {
 		// If we are validating the genesis block then we have no prev_root.
 		// So we are done here.
 		if header.height == 0 {
 			return Ok(());
 		}
-		let root = self.root()?;
+		let root = self.root_in_batch()?;
 		if root != header.prev_root {
 			Err(Error::InvalidRoot(format!(
 				"Unable to validate root, Expected header.prev_root {}, get {}",
@@ -3083,7 +2573,6 @@ struct RewindBlockPlan {
 	block: Block,
 	previous_header: BlockHeader,
 	spent_outputs: Vec<SpentOutput>,
-	persist_spent_index: bool,
 }
 
 /// Allows the application of new blocks on top of the txhashset in a
@@ -3094,60 +2583,63 @@ pub struct Extension<'a> {
 	// Derived only from this extension; never survives rollback or commit.
 	bitmap_cache: RecursiveRwLock<Option<UnspentBitmap>>,
 
-	output_pmmr: PMMR<'a, OutputIdentifier, PMMRBackend<OutputIdentifier>>,
-	rproof_pmmr: PMMR<'a, RangeProof, PMMRBackend<RangeProof>>,
-	kernel_pmmr: PMMR<'a, TxKernel, PMMRBackend<TxKernel>>,
+	output_pmmr: PMMR<'a, OutputIdentifier, PMMRBackend<'a, OutputIdentifier>>,
+	rproof_pmmr: PMMR<'a, RangeProof, PMMRBackend<'a, RangeProof>>,
+	kernel_pmmr: PMMR<'a, TxKernel, PMMRBackend<'a, TxKernel>>,
 	/// Rollback flag.
 	rollback: bool,
 	context_id: u32,
 }
 
 impl<'a> Extension<'a> {
-	fn new(context_id: u32, trees: &'a mut TxHashSet, head: Tip) -> Extension<'a> {
-		Extension {
+	fn new_in_batch(
+		context_id: u32,
+		trees: &'a mut TxHashSetTrees<'a>,
+		head: Tip,
+	) -> Result<Self, Error> {
+		let (out, rp, k) = (
+			trees.output_mmr_size()?,
+			trees.rangeproof_mmr_size()?,
+			trees.kernel_mmr_size()?,
+		);
+		Ok(Extension {
 			head,
 			bitmap_cache: RecursiveRwLock::new(None),
-			output_pmmr: PMMR::at(&mut trees.output_pmmr_h.backend, trees.output_pmmr_h.size),
-			rproof_pmmr: PMMR::at(&mut trees.rproof_pmmr_h.backend, trees.rproof_pmmr_h.size),
-			kernel_pmmr: PMMR::at(&mut trees.kernel_pmmr_h.backend, trees.kernel_pmmr_h.size),
+			output_pmmr: PMMR::at(&mut trees.output_backend, out),
+			rproof_pmmr: PMMR::at(&mut trees.rproof_backend, rp),
+			kernel_pmmr: PMMR::at(&mut trees.kernel_backend, k),
 			rollback: false,
 			context_id,
-		}
+		})
 	}
 
 	/// The head representing the furthest extent of the current extension.
-	pub fn head(&self) -> Tip {
+	pub fn head_in_batch(&self) -> Tip {
 		self.head.clone()
 	}
 
 	/// Build a view of the current UTXO set based on the output PMMR
 	/// and the provided header extension.
-	pub fn utxo_view(&'a self, header_ext: &'a HeaderExtension<'a>) -> UTXOView<'a> {
-		UTXOView::new(
+	pub fn utxo_view_in_batch<'b>(&'b self, header_ext: &'b HeaderExtension<'_>) -> UTXOView<'b> {
+		UTXOView::new_in_batch(
 			header_ext.pmmr.readonly_pmmr(),
-			self.output_readonly_pmmr(),
-			self.rproof_readonly_pmmr(),
+			self.output_readonly_pmmr_in_batch(),
+			self.rproof_readonly_pmmr_in_batch(),
 		)
 	}
 
 	/// Readonly view of our output data.
-	pub fn output_readonly_pmmr(
+	pub fn output_readonly_pmmr_in_batch(
 		&'_ self,
-	) -> ReadonlyPMMR<'_, OutputIdentifier, PMMRBackend<OutputIdentifier>> {
+	) -> ReadonlyPMMR<'_, OutputIdentifier, PMMRBackend<'_, OutputIdentifier>> {
 		self.output_pmmr.readonly_pmmr()
 	}
 
 	/// Readonly view of our rangeproof data.
-	pub fn rproof_readonly_pmmr(&'_ self) -> ReadonlyPMMR<'_, RangeProof, PMMRBackend<RangeProof>> {
+	pub fn rproof_readonly_pmmr_in_batch(
+		&'_ self,
+	) -> ReadonlyPMMR<'_, RangeProof, PMMRBackend<'_, RangeProof>> {
 		self.rproof_pmmr.readonly_pmmr()
-	}
-
-	/// Reset prune lists
-	pub fn reset_prune_lists(&mut self) -> Result<(), Error> {
-		*self.bitmap_cache.get_mut() = None;
-		self.output_pmmr.reset_prune_list()?;
-		self.rproof_pmmr.reset_prune_list()?;
-		Ok(())
 	}
 
 	/// Apply a new block to the current txhashet extension (output, rangeproof, kernel MMRs).
@@ -3169,7 +2661,7 @@ impl<'a> Extension<'a> {
 		// Resolve spent outputs before adding any new outputs from this block.
 		// Inputs must be validated against the pre-block UTXO set.
 		let spent = self
-			.utxo_view(header_ext)
+			.utxo_view_in_batch(header_ext)
 			.validate_inputs(&b.inputs(), batch)?;
 		self.validate_block_binding(b, &spent, header_ext, batch)?;
 		let mut spent_records = Vec::with_capacity(spent.len());
@@ -3192,7 +2684,7 @@ impl<'a> Extension<'a> {
 		// Remove the spent outputs from the output_pos index.
 		//save the spent commitment in the db for replay attack detection.
 		for (out, pos) in &spent {
-			self.apply_input(out.commitment(), *pos)?;
+			self.apply_input_in_batch(out.commitment(), *pos)?;
 			batch.delete_output_pos_height(&out.commitment())?;
 			//save the spent commitments.
 			let record = SpentCommitmentRecord {
@@ -3230,7 +2722,7 @@ impl<'a> Extension<'a> {
 
 	/// Build once per extension, then hash the packed bytes updated by spends and
 	/// outputs. The historical leaf count and zero padding remain consensus-identical.
-	fn bitmap_hash(&self) -> Result<Hash, Error> {
+	fn bitmap_hash_in_batch(&self) -> Result<Hash, Error> {
 		let mut cache = self.bitmap_cache.write();
 		if cache.is_none() {
 			*cache = Some(UnspentBitmap::new(
@@ -3265,16 +2757,16 @@ impl<'a> Extension<'a> {
 			));
 		}
 		let spent = self
-			.utxo_view(header_ext)
+			.utxo_view_in_batch(header_ext)
 			.validate_inputs(&body.inputs(), batch)?;
-		self.utxo_view(header_ext)
+		self.utxo_view_in_batch(header_ext)
 			.validate_outputs(body.outputs(), batch)?;
 		let reward = consensus::reward(self.context_id, body.fee()?, height)
 			.map_err(|e| Error::InvalidCoinbaseBinding(e.to_string()))?;
-		self.binding_context(parent, &spent, reward, header_ext)
+		self.binding_context_in_batch(parent, &spent, reward, header_ext)
 	}
 
-	fn binding_context(
+	fn binding_context_in_batch(
 		&self,
 		parent: &BlockHeader,
 		spent: &[(OutputIdentifier, CommitPos)],
@@ -3287,7 +2779,7 @@ impl<'a> Extension<'a> {
 			.collect::<Vec<_>>();
 		Ok(CoinbaseBindingContext {
 			genesis_hash: header_ext
-				.get_header_hash_by_height(0)?
+				.get_header_hash_by_height_in_batch(0)?
 				.ok_or(Error::InvalidGenesisHash)?,
 			prev_hash: parent.hash(self.context_id)?,
 			height: parent
@@ -3296,7 +2788,7 @@ impl<'a> Extension<'a> {
 				.ok_or(Error::InvalidBlockHeight)?,
 			input_hash: canonical_input_hash(&inputs)
 				.map_err(|e| Error::InvalidCoinbaseBinding(e.to_string()))?,
-			bitmap_hash: self.bitmap_hash()?,
+			bitmap_hash: self.bitmap_hash_in_batch()?,
 			output_leaf_count: pmmr::n_leaves(self.output_pmmr.unpruned_size())?,
 			reward,
 		})
@@ -3335,7 +2827,7 @@ impl<'a> Extension<'a> {
 			.map_err(|e| Error::InvalidCoinbaseBinding(e.to_string()))?;
 		// This is the authoritative parent bitmap: no outputs or inputs from
 		// the candidate block have been applied yet, including after PIBD.
-		let calculated = self.binding_context(&parent, spent, reward, header_ext)?;
+		let calculated = self.binding_context_in_batch(&parent, spent, reward, header_ext)?;
 		let kernel = block.kernels().iter().find(|k| k.is_coinbase()).unwrap();
 		let opening = block
 			.coinbase_opening
@@ -3349,24 +2841,22 @@ impl<'a> Extension<'a> {
 
 	// Prune output and rangeproof PMMRs based on provided pos.
 	// Input is not valid if we cannot prune successfully.
-	fn apply_input(&mut self, commit: Commitment, pos: CommitPos) -> Result<(), Error> {
+	fn apply_input_in_batch(&mut self, commit: Commitment, pos: CommitPos) -> Result<(), Error> {
 		let pos0 = pos.pos.checked_sub(1).ok_or_else(|| {
 			mwc_store::Error::DataOverflow(format!("Extension::apply_input pos.pos={}", pos.pos))
 		})?;
+		if self.output_pmmr.get_hash(pos0)?.is_none() {
+			return Err(Error::AlreadySpent(commit));
+		}
+		if self.rproof_pmmr.get_hash(pos0)?.is_none() {
+			return Err(Error::TxHashSetErr(format!(
+				"missing rangeproof for {commit:?} at {pos0}"
+			)));
+		}
 		match self.output_pmmr.prune(pos0)? {
 			true => {
 				if let Some(bitmap) = self.bitmap_cache.get_mut() {
 					bitmap.spend(pmmr::n_leaves(pos.pos)? - 1)?;
-				}
-				let rproof_pruned = self
-					.rproof_pmmr
-					.prune(pos0)
-					.map_err(|e| Error::TxHashSetErr(format!("pmmr prune error, {}", e)))?;
-				if !rproof_pruned {
-					return Err(Error::TxHashSetErr(format!(
-						"rangeproof leaf for spent output {:?} at pos {} was already pruned or absent",
-						commit, pos.pos
-					)));
 				}
 				Ok(())
 			}
@@ -3440,9 +2930,8 @@ impl<'a> Extension<'a> {
 		})
 	}
 
-	/// Once the PIBD set is downloaded, we need to ensure that the respective leaf sets
-	/// match the bitmap (particularly in the case of outputs being spent after a PIBD catch-up)
-	pub fn update_leaf_sets(&mut self, bitmap: &Bitmap) -> Result<(), Error> {
+	/// Apply the final PIBD bitmap to the shared UTXO set.
+	pub fn update_leaf_sets_in_batch(&mut self, bitmap: &Bitmap) -> Result<(), Error> {
 		*self.bitmap_cache.get_mut() = None;
 		validation::reset_body(self.context_id);
 		let mut output_pos_to_prune = Vec::new();
@@ -3473,33 +2962,6 @@ impl<'a> Extension<'a> {
 			}
 		}
 
-		let mut rproof_pos_to_prune = Vec::new();
-		for pos0 in self.rproof_pmmr.leaf_pos_iter()? {
-			let pos0 = pos0?;
-			let leaf_idx = pmmr::pmmr_leaf_to_insertion_index(pos0).ok_or_else(|| {
-				Error::Other(format!(
-					"TxHashSet::update_leaf_sets, invalid rangeproof leaf pos {}",
-					pos0
-				))
-			})?;
-			let leaf_idx = u32::try_from(leaf_idx).map_err(|_| {
-				Error::DataOverflow(format!(
-					"TxHashSet::update_leaf_sets, rangeproof leaf_idx={}",
-					leaf_idx
-				))
-			})?;
-			if !bitmap.contains(leaf_idx) {
-				rproof_pos_to_prune.push(pos0);
-			}
-		}
-		for pos0 in rproof_pos_to_prune {
-			if !self.rproof_pmmr.prune(pos0)? {
-				return Err(Error::InvalidSegment(format!(
-					"TxHashSet::update_leaf_sets, rangeproof leaf {} was already pruned",
-					pos0
-				)));
-			}
-		}
 		Ok(())
 	}
 
@@ -3511,7 +2973,7 @@ impl<'a> Extension<'a> {
 	/// genesis position.
 	/// NB: Would like to make this more generic but the hard casting of pmmrs
 	/// held by this struct makes it awkward to do so
-	pub(super) fn apply_validated_output_segments(
+	pub(super) fn apply_validated_output_segments_in_batch(
 		&mut self,
 		segments: Vec<Segment<OutputIdentifier>>,
 		bitmap: &Bitmap,
@@ -3597,10 +3059,10 @@ impl<'a> Extension<'a> {
 	///
 	/// Sort and apply hashes and leaves within a segment to rangeproof pmmr, skipping over
 	/// genesis position.
-	pub(super) fn apply_validated_rangeproof_segments(
+	pub(super) fn apply_validated_rangeproof_segments_in_batch(
 		&mut self,
 		segments: Vec<Segment<RangeProof>>,
-		bitmap: &Bitmap,
+		_bitmap: &Bitmap,
 	) -> Result<(), Error> {
 		validation::reset_body(self.context_id);
 		for segm in segments {
@@ -3613,10 +3075,6 @@ impl<'a> Extension<'a> {
 					)));
 				}
 			}
-			let leaf_pos_copy = leaf_pos.clone();
-
-			//info!("Adding proof segment {}, from mmr pos: {}  hashes sz: {}  leaf_data sz: {}  hash_pos: {:?}  hashes: {:?}   leaf_pos: {:?}  leaf_data: {:?}", sid.idx, self.rproof_pmmr.size(), hashes.len(), leaf_data.len(), hash_pos, hashes, leaf_pos, leaf_data );
-
 			// insert either leaves or pruned subtrees as we go
 			for insert in sort_pmmr_hashes_and_leaves(hash_pos, leaf_pos, Some(0)) {
 				match insert {
@@ -3645,36 +3103,6 @@ impl<'a> Extension<'a> {
 					}
 				}
 			}
-
-			// Pruning elements that wasn't in the bitmap. It is expecte dthat some data might not be pruned
-			// Note: we need to insert all data first and prune after. Also, there is no rpone at the end of PIBD download
-			for pos0 in leaf_pos_copy {
-				let pmmr_index = pmmr::pmmr_leaf_to_insertion_index(pos0);
-				match pmmr_index {
-					Some(i) => {
-						let i = u32::try_from(i).map_err(|_| {
-							Error::DataOverflow(format!(
-								"TxHashSet::apply_rangeproof_segments, leaf_idx={}",
-								i
-							))
-						})?;
-						if !bitmap.contains(i) {
-							if !self.rproof_pmmr.prune(pos0)? {
-								return Err(Error::InvalidSegment(format!(
-									"TxHashSet::apply_rangeproof_segments, rangeproof leaf {} was already pruned",
-									pos0
-								)));
-							}
-						}
-					}
-					None => {
-						return Err(Error::InvalidSegment(format!(
-							"TxHashSet::apply_rangeproof_segments, rangeproof position {} is not a leaf",
-							pos0
-						)));
-					}
-				};
-			}
 		}
 		Ok(())
 	}
@@ -3692,7 +3120,7 @@ impl<'a> Extension<'a> {
 		update_kernel_index: bool,
 	) -> Result<(), Error> {
 		for kernel in kernels {
-			let pos = self.apply_kernel(kernel)?;
+			let pos = self.apply_kernel_in_batch(kernel)?;
 			if update_kernel_index {
 				batch.save_kernel_pos(&kernel.excess(), KernelPos { pos, height })?;
 			}
@@ -3705,7 +3133,7 @@ impl<'a> Extension<'a> {
 	/// Apply already-authenticated kernel segments to the kernel PMMR.
 	/// Desegmenter validates peer segments before calling this so apply does not
 	/// repeat Merkle proof/hash validation while holding txhashset locks.
-	pub(super) fn apply_validated_kernel_segments(
+	pub(super) fn apply_validated_kernel_segments_in_batch(
 		&mut self,
 		segments: Vec<Segment<TxKernel>>,
 	) -> Result<(), Error> {
@@ -3742,8 +3170,8 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
-	/// Push kernel onto MMR (hash and data files).
-	fn apply_kernel(&mut self, kernel: &TxKernel) -> Result<u64, Error> {
+	/// Append the kernel and its hashes to the MMR.
+	fn apply_kernel_in_batch(&mut self, kernel: &TxKernel) -> Result<u64, Error> {
 		let pos = self.kernel_pmmr.push(kernel)?;
 		pos.checked_add(1)
 			.ok_or_else(|| Error::DataOverflow(format!("Extension::apply_kernel, pos={}", pos)))
@@ -3786,24 +3214,8 @@ impl<'a> Extension<'a> {
 		Ok(merkle_proof)
 	}
 
-	/// Saves a snapshot of the output and rangeproof MMRs to disk.
-	/// Specifically - saves a snapshot of the utxo file, tagged with
-	/// the block hash as filename suffix.
-	/// Needed for fast-sync (utxo file needs to be rewound before sending
-	/// across).
-	pub fn snapshot(&mut self, batch: &Batch<'_>) -> Result<(), Error> {
-		let header = batch.get_block_header(&self.head.last_block_h)?;
-		self.output_pmmr
-			.snapshot(&header)
-			.map_err(|e| Error::Other(format!("pmmr snapshot error, {}", e)))?;
-		self.rproof_pmmr
-			.snapshot(&header)
-			.map_err(|e| Error::Other(format!("pmmr snapshot error, {}", e)))?;
-		Ok(())
-	}
-
 	/// Build a new bitmap accumulator for the provided output PMMR. Expected call for Segmenter only.
-	pub fn build_bitmap_accumulator(&self) -> Result<BitmapAccumulator, Error> {
+	pub fn build_bitmap_accumulator_in_batch(&self) -> Result<BitmapAccumulator, Error> {
 		let pmmr = self.output_pmmr.readonly_pmmr();
 		let nbits = pmmr::n_leaves(pmmr.unpruned_size())?;
 		let mut bitmap_accumulator = BitmapAccumulator::new(self.context_id);
@@ -3938,11 +3350,8 @@ impl<'a> Extension<'a> {
 		}
 
 		if rewind_plans.is_empty() {
-			// Nothing to rewind but we do want to truncate the MMRs at header for consistency.
-			// An empty restore bitmap cannot recover older leaves removed by an interrupted,
-			// uncommitted extension. Recovery callers must authenticate the resulting leaf
-			// membership against independently committed state before accepting it.
-			self.rewind_mmrs_to_pos(header.output_mmr_size, header.kernel_mmr_size, &[])?;
+			// A view may be pinned to an earlier PMMR boundary.
+			self.rewind_mmrs_to_pos_in_batch(header.output_mmr_size, header.kernel_mmr_size, &[])?;
 			if let Some(ref mut progress) = progress {
 				progress(rewind_total, rewind_total)?;
 			}
@@ -3976,55 +3385,24 @@ impl<'a> Extension<'a> {
 
 		// The spent index allows us to conveniently "unspend" everything in a
 		// block, but it is derived state and must be authenticated before use.
-		let (positions, cached_spent_index, persist_spent_index, operation) =
-			match batch.get_spent_index(&header_hash) {
-				Ok(spent) => {
-					let positions = spent.iter().map(|entry| entry.position.pos).collect();
-					(positions, Some(spent), false, "rewind spent index")
-				}
-				Err(e) if e.store_error_is_not_found() => {
-					warn!(
-						"prepare_authenticated_rewind_block: fallback to legacy input bitmap for block {} at {}",
-						header_hash, header.height
-					);
-					match batch.get_block_input_bitmap(&header_hash) {
-						Ok(bitmap) => {
-							let positions = bitmap.iter().map(u64::from).collect();
-							(positions, None, true, "rewind legacy input bitmap")
-						}
-						Err(e) if e.store_error_is_not_found() => {
-							if block.inputs().is_empty() {
-								(Vec::new(), None, true, "rewind missing empty spent index")
-							} else {
-								let msg = format!(
-									"rewind block {} at height {} has neither a spent index nor a legacy input bitmap",
-									header_hash, header.height
-								);
-								return Err(Error::InvalidPersistedChainState(msg));
-							}
-						}
-						Err(e) => {
-							return Err(Error::StoreErr(
-								e,
-								"prepare_authenticated_rewind_block get legacy input bitmap".into(),
-							));
-						}
-					}
-				}
-				Err(e) => {
-					return Err(Error::StoreErr(
-						e,
-						"prepare_authenticated_rewind_block get spent index".into(),
-					));
-				}
-			};
-
+		let cached = match batch.get_spent_index(&header_hash) {
+			Ok(entries) => entries,
+			Err(e) if e.store_error_is_not_found() && block.inputs().is_empty() => Vec::new(),
+			Err(e) if e.store_error_is_not_found() => {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"missing spent index for block {} at height {}",
+					header_hash, header.height
+				)));
+			}
+			Err(e) => return Err(Error::StoreErr(e, "read spent index for rewind".into())),
+		};
+		let positions: Vec<_> = cached.iter().map(|entry| entry.position.pos).collect();
 		let spent_outputs = self.authenticate_rewind_spent_index(
-			operation,
+			"rewind spent index",
 			&block,
 			&previous_header,
 			&positions,
-			cached_spent_index.as_deref(),
+			&cached,
 			batch,
 		)?;
 
@@ -4032,7 +3410,6 @@ impl<'a> Extension<'a> {
 			block,
 			previous_header,
 			spent_outputs,
-			persist_spent_index,
 		})
 	}
 
@@ -4042,7 +3419,7 @@ impl<'a> Extension<'a> {
 		block: &Block,
 		previous_header: &BlockHeader,
 		positions: &[u64],
-		cached_spent_index: Option<&[SpentOutput]>,
+		cached: &[SpentOutput],
 		batch: &Batch<'_>,
 	) -> Result<Vec<SpentOutput>, Error> {
 		require_spent_commitment_record_index(operation, batch)?;
@@ -4064,68 +3441,66 @@ impl<'a> Extension<'a> {
 			},
 		)?;
 
-		if let Some(cached) = cached_spent_index {
-			if cached.len() != spent_outputs.len() {
+		if cached.len() != spent_outputs.len() {
+			return Err(Error::InvalidPersistedChainState(format!(
+				"{} for block at height {} contains {} cached occurrences for {} authenticated inputs",
+				operation,
+				block.header.height,
+				cached.len(),
+				spent_outputs.len()
+			)));
+		}
+		let mut authenticated_by_commitment = HashMap::with_capacity(spent_outputs.len());
+		for expected in &spent_outputs {
+			if authenticated_by_commitment
+				.insert(expected.commitment, expected.position)
+				.is_some()
+			{
 				return Err(Error::InvalidPersistedChainState(format!(
-					"{} for block at height {} contains {} cached occurrences for {} authenticated inputs",
-					operation,
-					block.header.height,
-					cached.len(),
-					spent_outputs.len()
+					"{} authenticates duplicate input commitment {:?} for block at height {}",
+					operation, expected.commitment, block.header.height
 				)));
 			}
-			let mut authenticated_by_commitment = HashMap::with_capacity(spent_outputs.len());
-			for expected in &spent_outputs {
-				if authenticated_by_commitment
-					.insert(expected.commitment, expected.position)
-					.is_some()
-				{
-					return Err(Error::InvalidPersistedChainState(format!(
-						"{} authenticates duplicate input commitment {:?} for block at height {}",
-						operation, expected.commitment, block.header.height
-					)));
-				}
+		}
+		let mut cached_commitments = HashSet::with_capacity(cached.len());
+		for cached in cached {
+			let commitment = cached.commitment;
+			let cached_position = cached.position;
+			if cached_position.height > previous_header.height {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"{} for block at height {} records output position {} at height {} above predecessor height {}",
+					operation,
+					block.header.height,
+					cached_position.pos,
+					cached_position.height,
+					previous_header.height
+				)));
 			}
-			let mut cached_commitments = HashSet::with_capacity(cached.len());
-			for cached in cached {
-				let commitment = cached.commitment;
-				let cached_position = cached.position;
-				if cached_position.height > previous_header.height {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"{} for block at height {} records output position {} at height {} above predecessor height {}",
-						operation,
-						block.header.height,
-						cached_position.pos,
-						cached_position.height,
-						previous_header.height
-					)));
-				}
-				if !cached_commitments.insert(commitment) {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"{} for block at height {} contains duplicate cached commitment {:?}",
+			if !cached_commitments.insert(commitment) {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"{} for block at height {} contains duplicate cached commitment {:?}",
+					operation, block.header.height, commitment
+				)));
+			}
+			let expected = authenticated_by_commitment
+				.get(&commitment)
+				.ok_or_else(|| {
+					Error::InvalidPersistedChainState(format!(
+						"{} for block at height {} caches commitment {:?} that is not an input",
 						operation, block.header.height, commitment
-					)));
-				}
-				let expected = authenticated_by_commitment
-					.get(&commitment)
-					.ok_or_else(|| {
-						Error::InvalidPersistedChainState(format!(
-							"{} for block at height {} caches commitment {:?} that is not an input",
-							operation, block.header.height, commitment
-						))
-					})?;
-				if cached_position != *expected {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"{} for block at height {} records commitment {:?} at output position {} and height {}, but the authenticated spent commitment record identifies position {} and height {}",
-						operation,
-						block.header.height,
-						commitment,
-						cached_position.pos,
-						cached_position.height,
-						expected.pos,
-						expected.height
-					)));
-				}
+					))
+				})?;
+			if cached_position != *expected {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"{} for block at height {} records commitment {:?} at output position {} and height {}, but the authenticated spent commitment record identifies position {} and height {}",
+					operation,
+					block.header.height,
+					commitment,
+					cached_position.pos,
+					cached_position.height,
+					expected.pos,
+					expected.height
+				)));
 			}
 		}
 		Ok(spent_outputs)
@@ -4140,7 +3515,6 @@ impl<'a> Extension<'a> {
 			block,
 			previous_header: prev_header,
 			spent_outputs,
-			persist_spent_index,
 		} = plan;
 		let header = &block.header;
 		let header_hash = header.hash(self.context_id)?;
@@ -4150,9 +3524,9 @@ impl<'a> Extension<'a> {
 			.collect::<Vec<_>>();
 
 		if header.height == 0 {
-			self.rewind_mmrs_to_pos(0, 0, &spent_pos)?;
+			self.rewind_mmrs_to_pos_in_batch(0, 0, &spent_pos)?;
 		} else {
-			self.rewind_mmrs_to_pos(
+			self.rewind_mmrs_to_pos_in_batch(
 				prev_header.output_mmr_size,
 				prev_header.kernel_mmr_size,
 				&spent_pos,
@@ -4229,13 +3603,11 @@ impl<'a> Extension<'a> {
 			);
 		}
 
-		// If NRD feature flag is enabled rewind the kernel_pos index
-		// for any NRD kernels in the block being rewound.
+		// Restore the previous NRD occurrence for each excess in this block.
 		if global::is_nrd_enabled(self.context_id) {
-			let kernel_index = store::nrd_recent_kernel_index();
 			for kernel in block.kernels() {
 				if let KernelFeatures::NoRecentDuplicate { .. } = kernel.features {
-					kernel_index.rewind(batch, kernel.excess(), prev_header.kernel_mmr_size)?;
+					batch.rewind_nrd_kernel(&kernel.excess(), prev_header.kernel_mmr_size)?;
 				}
 			}
 		}
@@ -4244,7 +3616,7 @@ impl<'a> Extension<'a> {
 		// This is necessary to ensure the output_pos index correctly reflects a
 		// reused output commitment. For example an output at pos 1, spent, reused at pos 2.
 		// The output_pos index should be updated to reflect the old pos 1 when unspent.
-		let mut exact_spent_index = Vec::with_capacity(spent_outputs.len());
+
 		for spent_output in spent_outputs {
 			let pos1 = spent_output.position;
 			let pos0 = pos1.pos.checked_sub(1).ok_or_else(|| {
@@ -4258,11 +3630,12 @@ impl<'a> Extension<'a> {
 					if out.commitment() != spent_output.commitment {
 						return Err(Error::InvalidPersistedChainState(format!(
 							"rewind_single_block restored output commitment {:?} at position {}, expected {:?}",
-							out.commitment(), pos1.pos, spent_output.commitment
+							out.commitment(),
+							pos1.pos,
+							spent_output.commitment
 						)));
 					}
 					batch.save_output_pos_height(&spent_output.commitment, pos1)?;
-					exact_spent_index.push(spent_output);
 				}
 				None => {
 					return Err(Error::TxHashSetErr(format!(
@@ -4272,16 +3645,12 @@ impl<'a> Extension<'a> {
 				}
 			}
 		}
-		if persist_spent_index {
-			batch.save_spent_index(&header_hash, &exact_spent_index)?;
-		}
-
 		Ok(())
 	}
 
 	/// Rewinds the MMRs to the provided positions, given the output and
 	/// kernel pos we want to rewind to.
-	fn rewind_mmrs_to_pos(
+	fn rewind_mmrs_to_pos_in_batch(
 		&mut self,
 		output_pos: u64,
 		kernel_pos: u64,
@@ -4302,41 +3671,9 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
-	/// Reset the body MMRs to empty and rebuild them from the hard-coded
-	/// genesis block.
-	pub fn rebuild_genesis(
-		&mut self,
-		genesis: &Block,
-		header_ext: &HeaderExtension<'_>,
-		batch: &Batch<'_>,
-	) -> Result<(), Error> {
-		validation::reset_body(self.context_id);
-		if genesis.header.height != 0 {
-			return Err(Error::InvalidGenesisHash);
-		}
-		// The full kernel_pos index is derived from the kernel PMMR. Rewinding
-		// directly to genesis bypasses the per-block index cleanup, so make any
-		// surviving entries non-authoritative in the same batch as the reset.
-		batch.set_kernel_pos_index_complete(false)?;
-		self.rewind_mmrs_to_pos(0, 0, &[])?;
-		for out in genesis.outputs() {
-			match batch.delete_output_pos_height(&out.commitment()) {
-				Ok(()) => {}
-				Err(e) if e.store_error_is_not_found() => {}
-				Err(e) => {
-					return Err(Error::StoreErr(
-						e,
-						"rebuild_genesis delete output_pos".into(),
-					));
-				}
-			}
-		}
-		self.apply_block(genesis, header_ext, batch).map(|_| ())
-	}
-
 	/// Current root hashes and sums (if applicable) for the Output, range proof
 	/// and kernel MMRs.
-	pub fn roots(&self) -> Result<TxHashSetRoots, Error> {
+	pub fn roots_in_batch(&self) -> Result<TxHashSetRoots, Error> {
 		Ok(TxHashSetRoots {
 			output_root: self.output_pmmr.root()?,
 			output_mmr_size: self.output_pmmr.size(),
@@ -4359,41 +3696,41 @@ impl<'a> Extension<'a> {
 			|| header.kernel_root != ZERO_HASH
 	}
 
-	fn can_skip_genesis_mmr_validation(&self, header: &BlockHeader) -> bool {
+	fn can_skip_genesis_mmr_validation_in_batch(&self, header: &BlockHeader) -> bool {
 		header.height == 0
 			&& !Self::header_has_mmr_data(header)
 			&& !Self::header_has_non_zero_mmr_roots(header)
-			&& self.sizes() == (0, 0, 0)
+			&& self.sizes_in_batch() == (0, 0, 0)
 	}
 
 	/// Validate the MMR (output, rangeproof, kernel) roots against the latest header.
-	pub fn validate_roots(&self, header: &BlockHeader) -> Result<(), Error> {
+	pub fn validate_roots_in_batch(&self, header: &BlockHeader) -> Result<(), Error> {
 		if header.height == 0 && !Self::header_has_mmr_data(header) {
 			if Self::header_has_non_zero_mmr_roots(header) {
 				return Err(Error::InvalidRoot(
 					"empty genesis header has non-zero MMR roots".into(),
 				));
 			}
-			if self.sizes() != (0, 0, 0) {
+			if self.sizes_in_batch() != (0, 0, 0) {
 				return Err(Error::InvalidRoot(
 					"empty genesis header does not match non-empty txhashset MMRs".into(),
 				));
 			}
 			return Ok(());
 		}
-		self.roots()?.validate(header)
+		self.roots_in_batch()?.validate(header)
 	}
 
 	/// Validate the header, output and kernel MMR sizes against the block header.
-	pub fn validate_sizes(&self, header: &BlockHeader) -> Result<(), Error> {
-		if self.can_skip_genesis_mmr_validation(header) {
+	pub fn validate_sizes_in_batch(&self, header: &BlockHeader) -> Result<(), Error> {
+		if self.can_skip_genesis_mmr_validation_in_batch(header) {
 			return Ok(());
 		}
 		if (
 			header.output_mmr_size,
 			header.output_mmr_size,
 			header.kernel_mmr_size,
-		) != self.sizes()
+		) != self.sizes_in_batch()
 		{
 			Err(Error::InvalidMMRSize)
 		} else {
@@ -4401,7 +3738,7 @@ impl<'a> Extension<'a> {
 		}
 	}
 
-	fn validate_mmrs(&self) -> Result<(), Error> {
+	fn validate_mmrs_in_batch(&self) -> Result<(), Error> {
 		let now = Instant::now();
 
 		info!("Starting PMMR validation");
@@ -4439,39 +3776,6 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
-	fn validate_output_rangeproof_leaf_sets(&self) -> Result<(), Error> {
-		let mut output_positions = self.output_pmmr.leaf_pos_iter()?;
-		let mut rangeproof_positions = self.rproof_pmmr.leaf_pos_iter()?;
-
-		loop {
-			match (output_positions.next(), rangeproof_positions.next()) {
-				(None, None) => return Ok(()),
-				(Some(output_pos), Some(rangeproof_pos)) => {
-					let output_pos = output_pos?;
-					let rangeproof_pos = rangeproof_pos?;
-					if output_pos != rangeproof_pos {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"output leaf position {} does not match rangeproof leaf position {}",
-							output_pos, rangeproof_pos
-						)));
-					}
-				}
-				(Some(output_pos), None) => {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"output leaf position {} has no matching rangeproof leaf",
-						output_pos?
-					)));
-				}
-				(None, Some(rangeproof_pos)) => {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"rangeproof leaf position {} has no matching output leaf",
-						rangeproof_pos?
-					)));
-				}
-			}
-		}
-	}
-
 	pub(crate) fn validate_output_pos_index_once(
 		&self,
 		batch: &Batch<'_>,
@@ -4488,21 +3792,16 @@ impl<'a> Extension<'a> {
 	/// Validate exact UTXO leaf membership against the transactionally committed
 	/// output-position index.
 	///
-	/// PMMR roots authenticate append history, not the prunable leaf bitmap, and
-	/// output/rangeproof leaf-set equality only proves that the two bitmaps agree
-	/// with each other. Recovery therefore needs this independent, bidirectional
-	/// check before it can accept a leaf set produced by a zero-step rewind.
+	/// PMMR roots authenticate append history. Check the shared UTXO bitmap
+	/// against the output index in both directions to verify spend status.
 	pub(crate) fn validate_output_pos_index(
 		&self,
 		batch: &Batch<'_>,
 		header: &BlockHeader,
 	) -> Result<(), Error> {
-		let index_complete = batch.is_output_pos_index_complete().map_err(|e| {
-			Error::StoreErr(
-				e,
-				"validate output_pos index completeness during recovery".into(),
-			)
-		})?;
+		let index_complete = batch
+			.is_output_pos_index_complete()
+			.map_err(|e| Error::StoreErr(e, "validate output_pos index completeness".into()))?;
 		if !index_complete {
 			return Err(Error::InvalidPersistedChainState(
 				"cannot authenticate UTXO leaf membership: output_pos index is incomplete".into(),
@@ -4520,10 +3819,10 @@ impl<'a> Extension<'a> {
 		let mut indexed_outputs = 0u64;
 		let output_pos_iter = batch
 			.output_pos_iter()
-			.map_err(|e| Error::StoreErr(e, "iterate output_pos index during recovery".into()))?;
+			.map_err(|e| Error::StoreErr(e, "iterate output_pos index".into()))?;
 		for entry in output_pos_iter {
-			let (key, pos1) = entry
-				.map_err(|e| Error::StoreErr(e, "read output_pos entry during recovery".into()))?;
+			let (key, pos1) =
+				entry.map_err(|e| Error::StoreErr(e, "read output_pos entry".into()))?;
 			let pos0 = pos1.pos.checked_sub(1).ok_or_else(|| {
 				Error::InvalidPersistedChainState(
 					"output_pos index contains invalid position 0".into(),
@@ -4531,7 +3830,7 @@ impl<'a> Extension<'a> {
 			})?;
 			if pos1.pos > header.output_mmr_size || !pmmr::is_leaf(pos0) {
 				return Err(Error::InvalidPersistedChainState(format!(
-					"output_pos index contains invalid position {} for recovered output MMR size {}",
+					"output_pos index contains invalid position {} for output MMR size {}",
 					pos1.pos, header.output_mmr_size
 				)));
 			}
@@ -4542,7 +3841,7 @@ impl<'a> Extension<'a> {
 					pos1.pos
 				))
 			})?;
-			if !batch.is_match_output_pos_key(&key, &output.commitment()) {
+			if key.as_slice() != output.commitment().as_ref() {
 				return Err(Error::InvalidPersistedChainState(format!(
 					"committed output_pos key does not match output commitment at position {}",
 					pos1.pos
@@ -4601,9 +3900,7 @@ impl<'a> Extension<'a> {
 			})?;
 			let indexed_pos = batch
 				.get_output_pos_height(&output.commitment())
-				.map_err(|e| {
-					Error::StoreErr(e, "look up output_pos entry during recovery".into())
-				})?;
+				.map_err(|e| Error::StoreErr(e, "look up output_pos entry".into()))?;
 			match indexed_pos {
 				Some(indexed_pos) if indexed_pos.pos == pos1 => {}
 				Some(indexed_pos) => {
@@ -4681,7 +3978,7 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
-	fn output_commitments_iter(
+	fn output_commitments_iter_in_batch(
 		&self,
 	) -> Result<Box<dyn Iterator<Item = Result<Commitment, Error>> + '_>, Error> {
 		let output_positions = self.output_pmmr.leaf_pos_iter()?;
@@ -4697,7 +3994,9 @@ impl<'a> Extension<'a> {
 		})))
 	}
 
-	fn kernel_commitments_iter(&self) -> Box<dyn Iterator<Item = Result<Commitment, Error>> + '_> {
+	fn kernel_commitments_iter_in_batch(
+		&self,
+	) -> Box<dyn Iterator<Item = Result<Commitment, Error>> + '_> {
 		Box::new(
 			(0..self.kernel_pmmr.unpruned_size())
 				.filter(|n| pmmr::is_leaf(*n))
@@ -4718,7 +4017,7 @@ impl<'a> Extension<'a> {
 	/// This is an expensive operation as we need to retrieve all the UTXOs and kernels
 	/// from the respective MMRs.
 	/// For a significantly faster way of validating full kernel sums see BlockSums.
-	pub fn validate_kernel_sums(
+	pub fn validate_kernel_sums_in_batch(
 		&self,
 		genesis: &BlockHeader,
 		header: &BlockHeader,
@@ -4740,9 +4039,9 @@ impl<'a> Extension<'a> {
 		let result = (|| {
 			let overage = header.total_overage(self.context_id, genesis.kernel_mmr_size > 0)?;
 			verify_kernel_sums_iter(
-				self.output_commitments_iter()?,
+				self.output_commitments_iter_in_batch()?,
 				std::iter::empty::<Result<Commitment, Error>>(),
-				self.kernel_commitments_iter(),
+				self.kernel_commitments_iter_in_batch(),
 				overage,
 				header.total_kernel_offset(),
 				COMMIT_SUM_BATCH_SIZE,
@@ -4805,7 +4104,7 @@ impl<'a> Extension<'a> {
 	/// Validate the txhashset state against the provided block header.
 	/// A "fast validation" will skip rangeproof verification and kernel signature verification.
 	/// Returns newly calculated sums, or None when the sum check was already completed.
-	pub fn validate(
+	pub fn validate_in_batch(
 		&self,
 		genesis: &BlockHeader,
 		fast_validation: bool,
@@ -4821,7 +4120,7 @@ impl<'a> Extension<'a> {
 			TxHashsetStateValidationStage::ValidateMmrs,
 			0,
 		)?;
-		self.validate_mmrs()?;
+		self.validate_mmrs_in_batch()?;
 		Self::update_state_validation_status(
 			&status,
 			TxHashsetStateValidationStage::ValidateRoots,
@@ -4831,7 +4130,7 @@ impl<'a> Extension<'a> {
 			context_id,
 			"txhashset roots",
 			|v| &mut v.roots,
-			|| self.validate_roots(header),
+			|| self.validate_roots_in_batch(header),
 		)?;
 		Self::update_state_validation_status(
 			&status,
@@ -4842,16 +4141,12 @@ impl<'a> Extension<'a> {
 			context_id,
 			"txhashset sizes",
 			|v| &mut v.sizes,
-			|| self.validate_sizes(header),
-		)?;
-		validation::run(
-			context_id,
-			"output/rangeproof leaf sets",
-			|v| &mut v.output_rangeproof_leaf_sets,
-			|| self.validate_output_rangeproof_leaf_sets(),
+			|| self.validate_sizes_in_batch(header),
 		)?;
 
-		if self.can_skip_genesis_mmr_validation(header) && header.total_kernel_offset().is_zero() {
+		if self.can_skip_genesis_mmr_validation_in_batch(header)
+			&& header.total_kernel_offset().is_zero()
+		{
 			Self::check_stop_state(&stop_state)?;
 			if validation::get(context_id).kernel_sums {
 				return Ok(None);
@@ -4874,7 +4169,7 @@ impl<'a> Extension<'a> {
 			info!("validation: kernel sums already completed");
 			None
 		} else {
-			let sums = self.validate_kernel_sums(
+			let sums = self.validate_kernel_sums_in_batch(
 				genesis,
 				header,
 				status.clone(),
@@ -4894,7 +4189,7 @@ impl<'a> Extension<'a> {
 				"range proofs",
 				|v| &mut v.rangeproofs,
 				|| {
-					self.verify_rangeproofs(status.clone(), None, stop_state.clone())?;
+					self.verify_rangeproofs_in_batch(status.clone(), None, stop_state.clone())?;
 					Self::check_stop_state(&stop_state)
 				},
 			)?;
@@ -4906,7 +4201,7 @@ impl<'a> Extension<'a> {
 				"kernel signatures",
 				|v| &mut v.kernel_signatures,
 				|| {
-					self.verify_kernel_signatures(status, stop_state.clone())?;
+					self.verify_kernel_signatures_in_batch(status, stop_state.clone())?;
 					Self::check_stop_state(&stop_state)
 				},
 			)?;
@@ -4932,13 +4227,13 @@ impl<'a> Extension<'a> {
 	}
 
 	/// Force the rollback of this extension, no matter the result
-	pub fn force_rollback(&mut self) {
+	pub fn force_rollback_in_batch(&mut self) {
 		self.rollback = true;
 	}
 
 	/// Dumps the output MMR.
 	/// We use this after compacting for visual confirmation that it worked.
-	pub fn dump_output_pmmr(&self) -> Result<(), Error> {
+	pub fn dump_output_pmmr_in_batch(&self) -> Result<(), Error> {
 		debug!("-- outputs --");
 		self.output_pmmr.dump_from_file(false)?;
 		debug!("--");
@@ -4949,7 +4244,7 @@ impl<'a> Extension<'a> {
 
 	/// Dumps the state of the 3 MMRs to stdout for debugging. Short
 	/// version only prints the Output tree.
-	pub fn dump(&self, short: bool) -> Result<(), Error> {
+	pub fn dump_in_batch(&self, short: bool) -> Result<(), Error> {
 		debug!("-- outputs --");
 		self.output_pmmr.dump(short)?;
 		if !short {
@@ -4962,7 +4257,7 @@ impl<'a> Extension<'a> {
 	}
 
 	/// Sizes of each of the MMRs
-	pub fn sizes(&self) -> (u64, u64, u64) {
+	pub fn sizes_in_batch(&self) -> (u64, u64, u64) {
 		(
 			self.output_pmmr.unpruned_size(),
 			self.rproof_pmmr.unpruned_size(),
@@ -4970,7 +4265,7 @@ impl<'a> Extension<'a> {
 		)
 	}
 
-	fn verify_kernel_signatures(
+	fn verify_kernel_signatures_in_batch(
 		&self,
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
@@ -5139,7 +4434,7 @@ impl<'a> Extension<'a> {
 		}
 	}
 
-	fn verify_rangeproofs(
+	fn verify_rangeproofs_in_batch(
 		&self,
 		status: Option<Arc<NodeSyncStatus>>,
 		batch_size: Option<usize>,
@@ -5323,112 +4618,13 @@ impl<'a> Extension<'a> {
 	}
 }
 
-/// Result of replacing the txhashset directory on disk.
-#[derive(Debug)]
-pub enum TxHashSetReplaceResult {
-	/// The replacement completed and the previous txhashset backup was removed.
-	Replaced,
-	/// The replacement completed, but removing the previous txhashset backup failed.
-	ReplacedWithBackupCleanupFailure {
-		/// Path to the leftover backup directory.
-		backup_path: PathBuf,
-		/// Error returned while trying to remove the backup directory.
-		cleanup_error: io::Error,
-	},
-}
-
-/// Overwrite txhashset folders in "to" folder with "from" folder.
-pub fn txhashset_replace(from: PathBuf, to: PathBuf) -> Result<TxHashSetReplaceResult, Error> {
-	debug!("txhashset_replace: move from {:?} to {:?}", from, to);
-
-	let source_path = from.join(TXHASHSET_SUBDIR);
-	let destination_path = to.join(TXHASHSET_SUBDIR);
-	let backup_path = if destination_path.try_exists()? {
-		let backup_path = txhashset_replace_backup_path(&to)?;
-		fs::rename(&destination_path, &backup_path).map_err(|e| {
-			error!(
-				"txhashset_replace: failed to move existing {} from {:?} to {:?}. err: {}",
-				TXHASHSET_SUBDIR, destination_path, backup_path, e
-			);
-			Error::IOErr(e)
-		})?;
-		Some(backup_path)
-	} else {
-		None
-	};
-
-	if let Err(e) = fs::rename(&source_path, &destination_path) {
-		error!("hashset_replace fail on {}. err: {}", TXHASHSET_SUBDIR, e);
-		if let Some(backup_path) = backup_path {
-			if let Err(restore_err) = fs::rename(&backup_path, &destination_path) {
-				error!(
-					"txhashset_replace: failed to restore previous {} from {:?} to {:?}. err: {}",
-					TXHASHSET_SUBDIR, backup_path, destination_path, restore_err
-				);
-				return Err(Error::TxHashSetErr(format!(
-					"txhashset_replace: failed to move new {} from {:?} to {:?}. err: {}; \
-					also failed to restore previous {} from {:?} to {:?}. err: {}",
-					TXHASHSET_SUBDIR,
-					source_path,
-					destination_path,
-					e,
-					TXHASHSET_SUBDIR,
-					backup_path,
-					destination_path,
-					restore_err,
-				)));
-			}
-		}
-		return Err(Error::IOErr(e));
-	}
-
-	if let Some(backup_path) = backup_path {
-		if let Err(e) = fs::remove_dir_all(&backup_path) {
-			return Ok(TxHashSetReplaceResult::ReplacedWithBackupCleanupFailure {
-				backup_path,
-				cleanup_error: e,
-			});
-		}
-	}
-
-	Ok(TxHashSetReplaceResult::Replaced)
-}
-
-fn txhashset_replace_backup_path(root_dir: &Path) -> Result<PathBuf, Error> {
-	for idx in 0..1024 {
-		let backup_path = root_dir.join(format!(
-			".{}.replace_backup.{}.{}",
-			TXHASHSET_SUBDIR,
-			std::process::id(),
-			idx
-		));
-		if !backup_path.try_exists()? {
-			return Ok(backup_path);
-		}
-	}
-
-	Err(Error::TxHashSetErr(format!(
-		"unable to find a txhashset backup path in {:?}",
-		root_dir
-	)))
-}
-
-/// Clean the txhashset folder
-pub fn clean_txhashset_folder(root_dir: &PathBuf) -> Result<(), Error> {
-	let txhashset_path = root_dir.clone().join(TXHASHSET_SUBDIR);
-	if txhashset_path.try_exists()? {
-		fs::remove_dir_all(&txhashset_path)?;
-	}
-	Ok(())
-}
-
 /// Given a block header to rewind to and the block header at the
 /// head of the current chain state, we need to calculate the positions
 /// of all inputs (spent outputs) we need to "undo" during a rewind.
 /// We do this by leveraging the "block_input_bitmap" cache and OR'ing
 /// the set of bitmaps together for the set of blocks being rewound.
 fn input_pos_to_rewind(
-	txhashset: &TxHashSet,
+	txhashset: &TxHashSetTrees<'_>,
 	block_header: &BlockHeader,
 	head_header: &BlockHeader,
 	batch: &Batch<'_>,
@@ -5535,9 +4731,9 @@ fn apply_kernel_rules(kernel: &TxKernel, pos: CommitPos, batch: &Batch<'_>) -> R
 		KernelFeatures::NoRecentDuplicate {
 			relative_height, ..
 		} => {
-			let kernel_index = store::nrd_recent_kernel_index();
-			debug!("checking NRD index: {:?}", kernel.excess());
-			if let Some(prev) = kernel_index.peek_pos(batch, kernel.excess())? {
+			let excess = kernel.excess();
+			debug!("checking NRD index: {:?}", excess);
+			if let Some(prev) = batch.get_latest_nrd_kernel(&excess)? {
 				let diff = pos.height.saturating_sub(prev.height);
 				debug!(
 					"NRD check: {}, {:?}, {:?}",
@@ -5547,12 +4743,8 @@ fn apply_kernel_rules(kernel: &TxKernel, pos: CommitPos, batch: &Batch<'_>) -> R
 					return Err(Error::NRDRelativeHeight);
 				}
 			}
-			debug!(
-				"pushing entry to NRD index: {:?}: {:?}",
-				kernel.excess(),
-				pos,
-			);
-			kernel_index.push_pos(batch, kernel.excess(), pos)?;
+			debug!("pushing entry to NRD index: {:?}: {:?}", excess, pos);
+			batch.save_nrd_kernel(&excess, pos)?;
 		}
 		_ => {}
 	}
@@ -5585,6 +4777,7 @@ pub fn sort_pmmr_hashes_and_leaves(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::tests::chain_test_helper::assert_data_overflow;
 	use mwc_core::core::pmmr::segment::SegmentError;
 	use mwc_core::core::{
 		block, HeaderVersion, Input, NRDRelativeHeight, OutputFeatures, SegmentIdentifier,
@@ -5594,20 +4787,12 @@ mod tests {
 	use mwc_core::libtx::{reward, ProofBuilder};
 	use mwc_crates::secp::ContextFlag;
 	use mwc_keychain::{ExtKeychain, Keychain};
-	use std::{fs, io};
+	use std::fs;
 
 	fn spent_cache_entry(commitment: Commitment, pos: u64, height: u64) -> SpentOutput {
 		SpentOutput {
 			commitment,
 			position: CommitPos { pos, height },
-		}
-	}
-
-	fn assert_data_overflow<T>(result: Result<T, Error>) {
-		match result {
-			Err(Error::DataOverflow(_)) => {}
-			Err(other) => panic!("expected data overflow error, got {:?}", other),
-			Ok(_) => panic!("expected data overflow error, got Ok"),
 		}
 	}
 
@@ -5657,7 +4842,7 @@ mod tests {
 
 	fn empty_segment_proof() -> SegmentProof {
 		let mut proof_bytes = [0u8; 8].as_ref();
-		mwc_core::ser::deserialize_default(0, &mut proof_bytes, true).unwrap()
+		mwc_core::ser::deserialize_network_default(0, &mut proof_bytes, true).unwrap()
 	}
 
 	fn reward_kernel(secp: &mut Secp256k1, child: u32) -> TxKernel {
@@ -5679,7 +4864,7 @@ mod tests {
 		kernel
 	}
 
-	fn save_block_headers(store: &ChainStore, headers: &[&BlockHeader]) {
+	fn save_block_headers(store: &ChainStateStore, headers: &[&BlockHeader]) {
 		let batch = store.batch_write().unwrap();
 		for header in headers {
 			batch.save_block_header(header).unwrap();
@@ -5687,7 +4872,7 @@ mod tests {
 		batch.commit().unwrap();
 	}
 
-	fn save_empty_body_chain(store: &ChainStore, height: u64) -> Vec<BlockHeader> {
+	fn save_empty_body_chain(store: &ChainStateStore, height: u64) -> Vec<BlockHeader> {
 		let mut headers = vec![BlockHeader::default(0)];
 		for next_height in 1..=height {
 			let mut header = BlockHeader::default(0);
@@ -5737,20 +4922,19 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let _ = fs::remove_dir_all(chain_dir);
 
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 		let kernel = reward_kernel(&mut secp, 1);
-		let kernel_mmr_size = {
-			let mut kernel_pmmr = PMMR::at(
-				&mut txhashset.kernel_pmmr_h.backend,
-				txhashset.kernel_pmmr_h.size,
-			);
+		{
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Kernel).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut kernel_pmmr = PMMR::at(&mut backend, size);
+
 			kernel_pmmr.push(&kernel).unwrap();
-			kernel_pmmr.size()
+			write.commit().unwrap();
 		};
-		txhashset.kernel_pmmr_h.size = kernel_mmr_size;
 
 		let head = BlockHeader::default(0);
 		save_block_headers(&store, &[&head]);
@@ -5801,22 +4985,20 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(nrd_enabled);
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 
 		let kernel_mmr_size = {
-			let mut kernel_pmmr = PMMR::at(
-				&mut txhashset.kernel_pmmr_h.backend,
-				txhashset.kernel_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Kernel).unwrap();
+			let mut kernel_pmmr = PMMR::new(&mut backend);
 			for kernel in kernels {
 				kernel_pmmr.push(kernel).unwrap();
 			}
-			kernel_pmmr.size()
+			let n = kernel_pmmr.size();
+			write.commit().unwrap();
+			n
 		};
-		txhashset.kernel_pmmr_h.size = kernel_mmr_size;
 
 		let mut headers = vec![BlockHeader::default(0)];
 		for height in 1..=inclusion_height {
@@ -5831,22 +5013,20 @@ mod tests {
 			headers.push(header);
 		}
 
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+		let header_pmmr = HeaderPMMR::new(&store);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			for header in &headers {
 				pmmr.push(header).unwrap();
 			}
-			pmmr.size()
-		};
+
+			batch.commit().unwrap();
+		}
 
 		{
 			let batch = store.batch_write().unwrap();
@@ -5882,24 +5062,24 @@ mod tests {
 		global::set_local_nrd_enabled(true);
 		let _ = fs::remove_dir_all(chain_dir);
 
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 		let kernel = TxKernel::with_features(KernelFeatures::NoRecentDuplicate {
 			fee: 1u32.try_into().unwrap(),
 			relative_height: NRDRelativeHeight::new(2).unwrap(),
 		})
 		.unwrap();
 		let kernel_mmr_size = {
-			let mut kernel_pmmr = PMMR::at(
-				&mut txhashset.kernel_pmmr_h.backend,
-				txhashset.kernel_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Kernel).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut kernel_pmmr = PMMR::at(&mut backend, size);
+
 			kernel_pmmr.push(&kernel).unwrap();
-			kernel_pmmr.size()
+			let result = kernel_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.kernel_pmmr_h.size = kernel_mmr_size;
 
 		let genesis = BlockHeader::default(0);
 		let genesis_hash = genesis.hash(0).unwrap();
@@ -5943,31 +5123,28 @@ mod tests {
 			batch.commit().unwrap();
 		}
 
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+		let header_pmmr = HeaderPMMR::new(&store);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			for header in [&genesis, &header_fork_1, &header_fork_2] {
 				pmmr.push(header).unwrap();
 			}
-			pmmr.size()
-		};
 
-		let kernel_index = store::nrd_recent_kernel_index();
+			batch.commit().unwrap();
+		}
+
 		{
 			let batch = store.batch_write().unwrap();
 			txhashset
 				.init_recent_kernel_pos_index(&batch, None, None)
 				.unwrap();
-			let stored = kernel_index
-				.peek_pos(&batch, kernel.excess())
+			let stored = batch
+				.get_latest_nrd_kernel(&kernel.excess())
 				.unwrap()
 				.unwrap();
 			assert_eq!(stored.height, body_2.height);
@@ -5997,8 +5174,8 @@ mod tests {
 				other => panic!("expected terminal header mismatch, got {:?}", other),
 			}
 			assert_eq!(
-				kernel_index
-					.peek_pos(&batch, kernel.excess())
+				batch
+					.get_latest_nrd_kernel(&kernel.excess())
 					.unwrap()
 					.unwrap()
 					.height,
@@ -6038,8 +5215,8 @@ mod tests {
 				other => panic!("expected complete start header mismatch, got {:?}", other),
 			}
 			assert_eq!(
-				kernel_index
-					.peek_pos(&batch, kernel.excess())
+				batch
+					.get_latest_nrd_kernel(&kernel.excess())
 					.unwrap()
 					.unwrap()
 					.height,
@@ -6080,8 +5257,8 @@ mod tests {
 				),
 			}
 			assert_eq!(
-				kernel_index
-					.peek_pos(&batch, kernel.excess())
+				batch
+					.get_latest_nrd_kernel(&kernel.excess())
 					.unwrap()
 					.unwrap()
 					.height,
@@ -6104,9 +5281,8 @@ mod tests {
 		global::set_local_nrd_enabled(true);
 		let _ = fs::remove_dir_all(chain_dir);
 
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let txhashset = TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 
 		let genesis = BlockHeader::default(0);
 		let mut off_pmmr_predecessor = BlockHeader::default(0);
@@ -6129,35 +5305,30 @@ mod tests {
 			&[&genesis, &off_pmmr_predecessor, &start, &terminal],
 		);
 
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+		let header_pmmr = HeaderPMMR::new(&store);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			for header in [&genesis, &start, &terminal] {
 				pmmr.push(header).unwrap();
 			}
-			pmmr.size()
-		};
+
+			batch.commit().unwrap();
+		}
 
 		let kernel = TxKernel::with_features(KernelFeatures::NoRecentDuplicate {
 			fee: 1u32.try_into().unwrap(),
 			relative_height: NRDRelativeHeight::new(2).unwrap(),
 		})
 		.unwrap();
-		let kernel_index = store::nrd_recent_kernel_index();
 		let sentinel = CommitPos { pos: 1, height: 42 };
 		{
 			let batch = store.batch_write().unwrap();
-			kernel_index
-				.push_pos(&batch, kernel.excess(), sentinel)
-				.unwrap();
+			batch.save_nrd_kernel(&kernel.excess(), sentinel).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -6173,8 +5344,8 @@ mod tests {
 				}
 				other => panic!("expected start predecessor mismatch, got {:?}", other),
 			}
-			let stored = kernel_index
-				.peek_pos(&batch, kernel.excess())
+			let stored = batch
+				.get_latest_nrd_kernel(&kernel.excess())
 				.unwrap()
 				.unwrap();
 			assert_eq!(stored.pos, sentinel.pos);
@@ -6208,22 +5379,14 @@ mod tests {
 				&wrong_height_terminal,
 			],
 		);
-		let mut wrong_height_header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir)
-				.join("wrong_height_header")
-				.join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-		wrong_height_header_pmmr.size = {
-			let mut pmmr = PMMR::at(
-				&mut wrong_height_header_pmmr.backend,
-				wrong_height_header_pmmr.size,
-			);
+		let wrong_height_header_pmmr = HeaderPMMR::new(&store);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			for header in [
 				&wrong_height_predecessor,
 				&wrong_height_start,
@@ -6231,8 +5394,9 @@ mod tests {
 			] {
 				pmmr.push(header).unwrap();
 			}
-			pmmr.size()
-		};
+
+			batch.commit().unwrap();
+		}
 
 		{
 			let batch = store.batch_write().unwrap();
@@ -6253,8 +5417,8 @@ mod tests {
 				}
 				other => panic!("expected predecessor height mismatch, got {:?}", other),
 			}
-			let stored = kernel_index
-				.peek_pos(&batch, kernel.excess())
+			let stored = batch
+				.get_latest_nrd_kernel(&kernel.excess())
 				.unwrap()
 				.unwrap();
 			assert_eq!(stored.pos, sentinel.pos);
@@ -6276,9 +5440,8 @@ mod tests {
 		global::set_local_nrd_enabled(true);
 		let _ = fs::remove_dir_all(chain_dir);
 
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let txhashset = TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 
 		let genesis = BlockHeader::default(0);
 		let genesis_hash = genesis.hash(0).unwrap();
@@ -6308,35 +5471,30 @@ mod tests {
 			&[&genesis, &pmmr_height_one, &off_pmmr_height_one, &terminal],
 		);
 
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+		let header_pmmr = HeaderPMMR::new(&store);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			for header in [&genesis, &pmmr_height_one, &terminal] {
 				pmmr.push(header).unwrap();
 			}
-			pmmr.size()
-		};
+
+			batch.commit().unwrap();
+		}
 
 		let kernel = TxKernel::with_features(KernelFeatures::NoRecentDuplicate {
 			fee: 1u32.try_into().unwrap(),
 			relative_height: NRDRelativeHeight::new(2).unwrap(),
 		})
 		.unwrap();
-		let kernel_index = store::nrd_recent_kernel_index();
 		let sentinel = CommitPos { pos: 1, height: 42 };
 		{
 			let batch = store.batch_write().unwrap();
-			kernel_index
-				.push_pos(&batch, kernel.excess(), sentinel)
-				.unwrap();
+			batch.save_nrd_kernel(&kernel.excess(), sentinel).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -6353,8 +5511,8 @@ mod tests {
 				}
 				other => panic!("expected disconnected header ancestry, got {:?}", other),
 			}
-			let stored = kernel_index
-				.peek_pos(&batch, kernel.excess())
+			let stored = batch
+				.get_latest_nrd_kernel(&kernel.excess())
 				.unwrap()
 				.unwrap();
 			assert_eq!(stored.pos, sentinel.pos);
@@ -6467,194 +5625,22 @@ mod tests {
 	}
 
 	#[test]
-	fn txhashset_replace_swaps_in_new_txhashset() {
-		let root_dir = PathBuf::from("target/txhashset_replace_swaps_in_new_txhashset");
-		let from = root_dir.join("from");
-		let to = root_dir.join("to");
-		let source_path = from.join(TXHASHSET_SUBDIR);
-		let destination_path = to.join(TXHASHSET_SUBDIR);
-
-		let _ = fs::remove_dir_all(&root_dir);
-		fs::create_dir_all(&source_path).unwrap();
-		fs::write(source_path.join("state"), b"new").unwrap();
-		fs::create_dir_all(&destination_path).unwrap();
-		fs::write(destination_path.join("state"), b"old").unwrap();
-
-		assert!(matches!(
-			txhashset_replace(from.clone(), to.clone()).unwrap(),
-			TxHashSetReplaceResult::Replaced
-		));
-
-		assert_eq!(
-			fs::read(to.join(TXHASHSET_SUBDIR).join("state")).unwrap(),
-			b"new".to_vec()
-		);
-		assert!(!from.join(TXHASHSET_SUBDIR).try_exists().unwrap());
-		assert_eq!(fs::read_dir(&to).unwrap().count(), 1);
-
-		let _ = fs::remove_dir_all(&root_dir);
-	}
-
-	#[test]
-	fn txhashset_replace_restores_existing_txhashset_on_rename_error() {
-		let root_dir =
-			PathBuf::from("target/txhashset_replace_restores_existing_txhashset_on_rename_error");
-		let from = root_dir.join("from");
-		let to = root_dir.join("to");
-		let destination_path = to.join(TXHASHSET_SUBDIR);
-
-		let _ = fs::remove_dir_all(&root_dir);
-		fs::create_dir_all(&from).unwrap();
-		fs::create_dir_all(&destination_path).unwrap();
-		fs::write(destination_path.join("state"), b"old").unwrap();
-
-		let err = txhashset_replace(from, to.clone()).unwrap_err();
-		match err {
-			Error::IOErr(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
-			other => panic!("expected io error, got {:?}", other),
-		}
-
-		assert_eq!(
-			fs::read(to.join(TXHASHSET_SUBDIR).join("state")).unwrap(),
-			b"old".to_vec()
-		);
-		assert_eq!(fs::read_dir(&to).unwrap().count(), 1);
-
-		let _ = fs::remove_dir_all(&root_dir);
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn txhashset_replace_reports_backup_cleanup_failure_after_replacement() {
-		use std::os::unix::fs::PermissionsExt;
-
-		let root_dir = PathBuf::from(
-			"target/txhashset_replace_reports_backup_cleanup_failure_after_replacement",
-		);
-		let from = root_dir.join("from");
-		let to = root_dir.join("to");
-		let source_path = from.join(TXHASHSET_SUBDIR);
-		let destination_path = to.join(TXHASHSET_SUBDIR);
-		let protected_path = destination_path.join("protected");
-
-		let _ = fs::remove_dir_all(&root_dir);
-		fs::create_dir_all(&source_path).unwrap();
-		fs::write(source_path.join("state"), b"new").unwrap();
-		fs::create_dir_all(&protected_path).unwrap();
-		fs::write(protected_path.join("state"), b"old").unwrap();
-		fs::set_permissions(&protected_path, fs::Permissions::from_mode(0o500)).unwrap();
-
-		let expected_backup_path = txhashset_replace_backup_path(&to).unwrap();
-		let actual_backup_path = match txhashset_replace(from.clone(), to.clone()).unwrap() {
-			TxHashSetReplaceResult::ReplacedWithBackupCleanupFailure {
-				backup_path,
-				cleanup_error: _,
-			} => {
-				assert_eq!(backup_path, expected_backup_path);
-				backup_path
-			}
-			other => panic!("expected backup cleanup failure status, got {:?}", other),
-		};
-
-		assert_eq!(
-			fs::read(to.join(TXHASHSET_SUBDIR).join("state")).unwrap(),
-			b"new".to_vec()
-		);
-		assert!(!from.join(TXHASHSET_SUBDIR).try_exists().unwrap());
-		assert!(actual_backup_path.try_exists().unwrap());
-
-		fs::set_permissions(
-			actual_backup_path.join("protected"),
-			fs::Permissions::from_mode(0o700),
-		)
-		.unwrap();
-		let _ = fs::remove_dir_all(&root_dir);
-	}
-
-	#[test]
-	fn kernel_pmmr_probe_error_classifier_only_retries_version_reads() {
-		let retry = Error::PMMRErr(pmmr::Error::IOErr(io::Error::new(
-			io::ErrorKind::Other,
-			"Fail to deserialize data, unexpected end of input",
-		)));
-		assert!(is_kernel_pmmr_version_probe_error(&retry));
-
-		let fatal_state = Error::PMMRErr(pmmr::Error::InvalidState(
-			"partial PMMR file set".to_string(),
-		));
-		assert!(!is_kernel_pmmr_version_probe_error(&fatal_state));
-
-		let fatal_io = Error::PMMRErr(pmmr::Error::IOErr(io::Error::new(
-			io::ErrorKind::PermissionDenied,
-			"permission denied",
-		)));
-		assert!(!is_kernel_pmmr_version_probe_error(&fatal_io));
-	}
-
-	#[test]
-	fn open_falls_back_to_v1_kernel_pmmr_after_v2_probe_fails() {
-		global::set_local_chain_type(ChainTypes::AutomatedTesting);
-		let chain_dir = "target/open_falls_back_to_v1_kernel_pmmr_after_v2_probe_fails";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let kernel = reward_kernel(&mut secp, 1);
-		kernel.verify(0, &secp).unwrap();
-
-		let kernel_dir = Path::new(chain_dir)
-			.join(TXHASHSET_SUBDIR)
-			.join(KERNEL_SUBDIR);
-		mwc_util::file::ensure_owner_only_dir_all(&kernel_dir).unwrap();
-		{
-			let mut backend = PMMRBackend::<TxKernel>::new(
-				&kernel_dir,
-				false,
-				ProtocolVersion(1),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			{
-				let mut pmmr = PMMR::new(&mut backend);
-				assert_eq!(pmmr.push(&kernel).unwrap(), 0);
-			}
-			backend.sync().unwrap();
-		}
-
-		let txhashset = TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		assert_eq!(txhashset.kernel_pmmr_h.size, 1);
-		let read_kernel = ReadonlyPMMR::at(
-			&txhashset.kernel_pmmr_h.backend,
-			txhashset.kernel_pmmr_h.size,
-		)
-		.get_data(0)
-		.unwrap()
-		.unwrap();
-		read_kernel.verify(0, &secp).unwrap();
-
-		drop(txhashset);
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
 	fn validate_roots_rejects_empty_genesis_header_with_nonzero_roots() {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_roots_rejects_empty_genesis_header_with_nonzero_roots";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let mut header = BlockHeader::default(0);
 		header.output_root = Hash::from_vec(&[42]);
 
 		{
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
-			let err = extension.validate_roots(&header).unwrap_err();
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
+			let err = extension.validate_roots_in_batch(&header).unwrap_err();
 			match err {
 				Error::InvalidRoot(msg) => {
 					assert!(msg.contains("empty genesis header"), "{}", msg);
@@ -6664,7 +5650,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -6674,16 +5659,18 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_roots_rejects_empty_genesis_header_with_populated_mmrs";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let header = BlockHeader::default(0);
 
 		{
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 			let proof = RangeProof::zero();
@@ -6693,7 +5680,7 @@ mod tests {
 			assert_eq!(extension.rproof_pmmr.push(&proof).unwrap(), 0);
 			assert_eq!(extension.kernel_pmmr.push(&kernel).unwrap(), 0);
 
-			let err = extension.validate_roots(&header).unwrap_err();
+			let err = extension.validate_roots_in_batch(&header).unwrap_err();
 			match err {
 				Error::InvalidRoot(msg) => {
 					assert!(msg.contains("empty genesis header"), "{}", msg);
@@ -6713,10 +5700,9 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_output_pos_index_accepts_exact_utxo_membership";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+
 		let mut header = BlockHeader::default(0);
 		header.output_mmr_size = 1;
 		let commit = secp.commit_value(1).unwrap();
@@ -6728,8 +5714,10 @@ mod tests {
 		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
 			assert_eq!(extension.rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 			extension
@@ -6738,21 +5726,20 @@ mod tests {
 		}
 
 		drop(batch);
-		drop(txhashset);
+
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
 
 	#[test]
-	fn validate_output_pos_index_rejects_indexed_output_missing_from_leaf_sets() {
+	fn validate_output_pos_index_rejects_indexed_output_missing_from_utxo_set() {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir =
-			"target/validate_output_pos_index_rejects_indexed_output_missing_from_leaf_sets";
+			"target/validate_output_pos_index_rejects_indexed_output_missing_from_utxo_set";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+
 		let mut header = BlockHeader::default(0);
 		header.output_mmr_size = 1;
 		let commit = secp.commit_value(1).unwrap();
@@ -6764,12 +5751,13 @@ mod tests {
 		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
 			assert_eq!(extension.rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 			assert!(extension.output_pmmr.prune(0).unwrap());
-			assert!(extension.rproof_pmmr.prune(0).unwrap());
 
 			let err = extension
 				.validate_output_pos_index(&batch, &header)
@@ -6782,7 +5770,7 @@ mod tests {
 		}
 
 		drop(batch);
-		drop(txhashset);
+
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -6792,10 +5780,9 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_output_pos_index_rejects_unindexed_utxo_leaf";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+
 		let mut header = BlockHeader::default(0);
 		header.output_mmr_size = 1;
 		let commit = secp.commit_value(1).unwrap();
@@ -6804,8 +5791,10 @@ mod tests {
 		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
 			assert_eq!(extension.rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 
@@ -6820,7 +5809,7 @@ mod tests {
 		}
 
 		drop(batch);
-		drop(txhashset);
+
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -6830,23 +5819,24 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/get_output_pos_rejects_stale_output_pos_index_entry";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let commit_a = secp.commit_value(1).unwrap();
 		let commit_b = secp.commit_value(2).unwrap();
 		let output_a = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit_a);
 		let output_b = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit_b);
 		let pos_b = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&output_a).unwrap(), 0);
 			let pos_b = output_pmmr.push(&output_b).unwrap();
-			txhashset.output_pmmr_h.size = output_pmmr.size();
+
+			write.commit().unwrap();
 			pos_b
 		};
 		let pos_b1 = pos_b.checked_add(1).unwrap();
@@ -6893,9 +5883,9 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/get_output_pos_rejects_output_pos_index_missing_mmr_data";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let txhashset = TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let commit = secp.commit_value(1).unwrap();
 		{
@@ -6928,23 +5918,24 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/merkle_proof_rejects_stale_output_pos_index_entry";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let commit_a = secp.commit_value(1).unwrap();
 		let commit_b = secp.commit_value(2).unwrap();
 		let output_a = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit_a);
 		let output_b = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit_b);
 		let pos_b = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&output_a).unwrap(), 0);
 			let pos_b = output_pmmr.push(&output_b).unwrap();
-			txhashset.output_pmmr_h.size = output_pmmr.size();
+
+			write.commit().unwrap();
 			pos_b
 		};
 		let pos_b1 = pos_b.checked_add(1).unwrap();
@@ -6994,9 +5985,9 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = Arc::new(ChainStore::new(0, &chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, &chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset = TxHashSet::open(chain_dir.clone(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let target =
 			OutputIdentifier::new(OutputFeatures::Coinbase, &secp.commit_value(1).unwrap());
@@ -7011,10 +6002,11 @@ mod tests {
 		let historical_size;
 		let historical_root;
 		{
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			target_pos0 = output_pmmr.push(&target).unwrap();
 			assert_eq!(output_pmmr.push(&left_sibling).unwrap(), 1);
 			historical_right_pos0 = output_pmmr.push(&historical_right).unwrap();
@@ -7022,8 +6014,9 @@ mod tests {
 			historical_size = output_pmmr.size();
 			assert_eq!(historical_size, 4);
 			historical_root = output_pmmr.root().unwrap();
+			write.commit().unwrap();
 		}
-		txhashset.output_pmmr_h.size = historical_size;
+
 		{
 			let batch = store.batch_write().unwrap();
 			batch
@@ -7041,16 +6034,18 @@ mod tests {
 		let current_root;
 		let later_pos0;
 		{
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			later_pos0 = output_pmmr.push(&later).unwrap();
 			assert_eq!(later_pos0, 4);
-			txhashset.output_pmmr_h.size = output_pmmr.size();
+
 			current_root = output_pmmr.root().unwrap();
+			write.commit().unwrap();
 		}
-		assert_eq!(txhashset.output_pmmr_h.size, 7);
+		assert_eq!(txhashset.output_mmr_size().unwrap(), 7);
 
 		// The right peak at pos 3 and the later leaf at pos 4 are spent together.
 		// Compaction rolls them into their parent at pos 5 and physically removes
@@ -7058,31 +6053,37 @@ mod tests {
 		// the retained parent. Proofs against the earlier size/root are
 		// intentionally outside the API contract.
 		{
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			output_pmmr.prune(historical_right_pos0).unwrap();
 			output_pmmr.prune(later_pos0).unwrap();
+			write.commit().unwrap();
 		}
-		txhashset.output_pmmr_h.backend.sync().unwrap();
-		txhashset
-			.output_pmmr_h
-			.backend
-			.check_compact(txhashset.output_pmmr_h.size, &Bitmap::new())
-			.unwrap();
-		txhashset.output_pmmr_h.backend.sync().unwrap();
+
+		{
+			let write = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&write.db, Tree::Output).unwrap();
+			backend
+				.check_compact_in_batch(backend.unpruned_size().unwrap(), &Bitmap::new())
+				.unwrap();
+			write.commit().unwrap();
+		}
+
 		assert_eq!(
 			txhashset
-				.output_pmmr_h
-				.backend
+				.output_backend
 				.get_from_file(historical_right_pos0)
 				.unwrap(),
 			None
 		);
 
 		let proof = txhashset.merkle_proof(target.commitment()).unwrap();
-		assert_eq!(proof.mmr_size, txhashset.output_pmmr_h.size);
+		assert_eq!(proof.mmr_size, txhashset.output_mmr_size().unwrap());
 		proof.verify(0, current_root, &target, target_pos0).unwrap();
 		assert!(proof
 			.verify(0, historical_root, &target, target_pos0)
@@ -7092,8 +6093,8 @@ mod tests {
 		// after reopening; no per-header historical peak archive is involved.
 		drop(txhashset);
 		drop(store);
-		let store = Arc::new(ChainStore::new(0, &chain_dir).unwrap());
-		let txhashset = TxHashSet::open(chain_dir.clone(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, &chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 		let reopened_proof = txhashset.merkle_proof(target.commitment()).unwrap();
 		assert_eq!(reopened_proof, proof);
 
@@ -7108,23 +6109,23 @@ mod tests {
 		let chain_dir =
 			"target/extension_merkle_proof_rejects_output_pos_index_identifier_mismatch";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let commit = secp.commit_value(1).unwrap();
 		let plain_output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 		let coinbase_output =
 			OutputIdentifier::new(mwc_core::core::OutputFeatures::Coinbase, &commit);
 		let pos_coinbase = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&plain_output).unwrap(), 0);
 			let pos_coinbase = output_pmmr.push(&coinbase_output).unwrap();
-			txhashset.output_pmmr_h.size = output_pmmr.size();
+
+			write.commit().unwrap();
 			pos_coinbase
 		};
 		let pos_coinbase1 = pos_coinbase.checked_add(1).unwrap();
@@ -7145,7 +6146,8 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			let extension = Extension::new(0, &mut txhashset, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 
 			extension.merkle_proof(coinbase_output, &batch).unwrap();
 			let err = extension.merkle_proof(plain_output, &batch).unwrap_err();
@@ -7157,7 +6159,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7167,21 +6168,21 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_output_rejects_output_pos_index_commitment_mismatch";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let indexed_commit = secp.commit_value(1).unwrap();
 		let mmr_commit = secp.commit_value(2).unwrap();
 		let mmr_output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &mmr_commit);
 		let pos = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			let pos = output_pmmr.push(&mmr_output).unwrap();
-			txhashset.output_pmmr_h.size = output_pmmr.size();
+
+			write.commit().unwrap();
 			pos
 		};
 
@@ -7201,7 +6202,8 @@ mod tests {
 
 		{
 			let batch = store.batch_read().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let output = Output::new(
 				mwc_core::core::OutputFeatures::Plain,
 				indexed_commit,
@@ -7217,7 +6219,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7227,10 +6228,8 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_output_rejects_output_pos_index_missing_mmr_data";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let commit = secp.commit_value(1).unwrap();
 		{
@@ -7243,7 +6242,8 @@ mod tests {
 
 		{
 			let batch = store.batch_read().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let output = Output::new(
 				mwc_core::core::OutputFeatures::Plain,
 				commit,
@@ -7263,7 +6263,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7273,19 +6272,8 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_block_resolves_inputs_before_indexing_new_outputs";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
 
 		let commit = secp.commit_value(1).unwrap();
 		let output = Output::new(OutputFeatures::Plain, commit, RangeProof::zero());
@@ -7309,9 +6297,12 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
-			let pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			let header_ext = HeaderExtension::new(pmmr, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let pmmr = PMMR::at(&mut headers, n);
+			let header_ext = HeaderExtension::new_in_batch(pmmr, Tip::default());
 
 			let err = extension
 				.apply_block(&block, &header_ext, &batch)
@@ -7322,7 +6313,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7333,10 +6323,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/extension_rewind_allows_exact_horizon_boundary";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let horizon = u64::from(global::cut_through_horizon(0));
 		let headers = save_empty_body_chain(&store, horizon);
@@ -7345,15 +6332,19 @@ mod tests {
 		assert_eq!(target.height, head.height.saturating_sub(horizon));
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(head).unwrap())
+					.unwrap();
 
 			extension.rewind(target, &batch, None).unwrap();
-			assert_eq!(extension.head(), Tip::try_from_header(target).unwrap());
+			assert_eq!(
+				extension.head_in_batch(),
+				Tip::try_from_header(target).unwrap()
+			);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7364,10 +6355,8 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/extension_rewind_rejects_target_below_horizon_before_mutation";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let horizon = u64::from(global::cut_through_horizon(0));
 		let headers = save_empty_body_chain(&store, horizon + 1);
@@ -7376,13 +6365,14 @@ mod tests {
 		let head_tip = Tip::try_from_header(head).unwrap();
 
 		{
-			let batch = store.batch_read().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, head_tip.clone());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, head_tip.clone()).unwrap();
 			let output =
 				OutputIdentifier::new(OutputFeatures::Plain, &secp.commit_value(1).unwrap());
 			extension.output_pmmr.push(&output).unwrap();
 			extension.rproof_pmmr.push(&RangeProof::zero()).unwrap();
-			let original_sizes = extension.sizes();
+			let original_sizes = extension.sizes_in_batch();
 			let progress_calls = std::cell::Cell::new(0u64);
 			let mut progress = |_, _| {
 				progress_calls.set(progress_calls.get() + 1);
@@ -7404,11 +6394,10 @@ mod tests {
 			));
 			assert!(!err.is_bad_data());
 			assert_eq!(progress_calls.get(), 0);
-			assert_eq!(extension.sizes(), original_sizes);
-			assert_eq!(extension.head(), head_tip);
+			assert_eq!(extension.sizes_in_batch(), original_sizes);
+			assert_eq!(extension.head_in_batch(), head_tip);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7419,10 +6408,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/extension_rewind_allows_genesis_before_chain_reaches_horizon";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let headers = save_empty_body_chain(&store, 1);
 		let target = headers.first().unwrap();
@@ -7430,15 +6416,19 @@ mod tests {
 		assert!(head.height < u64::from(global::cut_through_horizon(0)));
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(head).unwrap())
+					.unwrap();
 
 			extension.rewind(target, &batch, None).unwrap();
-			assert_eq!(extension.head(), Tip::try_from_header(target).unwrap());
+			assert_eq!(
+				extension.head_in_batch(),
+				Tip::try_from_header(target).unwrap()
+			);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7448,10 +6438,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/extension_rewind_rejects_forward_target_header";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let mut head = BlockHeader::default(0);
 		head.height = 1;
@@ -7463,16 +6450,17 @@ mod tests {
 		target.prev_hash = head_hash;
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&head).unwrap())
+					.unwrap();
 
 			let err = extension.rewind(&target, &batch, None).unwrap_err();
 			assert_rewind_target_error(err);
-			assert_eq!(extension.head().last_block_h, head_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, head_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7483,10 +6471,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/extension_rewind_rejects_misindexed_head_header_before_preflight";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let target = BlockHeader::default(0);
 		let target_hash = target.hash(0).unwrap();
@@ -7512,18 +6497,24 @@ mod tests {
 			// Bypass the normal key/hash invariant to model a misindexed record.
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'h', selected_hash), &substituted_head)
+				.set(
+					mwc_store::Table::HEADERS,
+					selected_hash.as_bytes(),
+					&substituted_head,
+				)
 				.unwrap();
 			batch.commit().unwrap();
 		}
 
 		{
-			let batch = store.batch_read().unwrap();
-			let mut extension = Extension::new(
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(
 				0,
-				&mut txhashset,
+				&mut scoped,
 				Tip::try_from_header(&selected_head).unwrap(),
-			);
+			)
+			.unwrap();
 			let progress_calls = std::cell::Cell::new(0u64);
 			let mut progress = |_, _| {
 				progress_calls.set(progress_calls.get() + 1);
@@ -7541,10 +6532,9 @@ mod tests {
 						&& msg.contains(&substituted_hash.to_string())
 			));
 			assert_eq!(progress_calls.get(), 0);
-			assert_eq!(extension.head().last_block_h, selected_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, selected_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7554,10 +6544,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/extension_rewind_rejects_same_height_fork_header";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let mut head = BlockHeader::default(0);
 		head.height = 1;
@@ -7569,16 +6556,17 @@ mod tests {
 		assert_ne!(fork.hash(0).unwrap(), head_hash);
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&head).unwrap())
+					.unwrap();
 
 			let err = extension.rewind(&fork, &batch, None).unwrap_err();
 			assert_rewind_target_error(err);
-			assert_eq!(extension.head().last_block_h, head_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, head_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7588,10 +6576,8 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/extension_rewind_rejects_same_hash_altered_header_fields";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let mut head = BlockHeader::default(0);
 		head.height = 1;
@@ -7605,9 +6591,11 @@ mod tests {
 		assert_ne!(altered, head);
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&head).unwrap())
+					.unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
@@ -7620,10 +6608,9 @@ mod tests {
 				other => panic!("expected canonical header mismatch, got {:?}", other),
 			}
 			assert_eq!(extension.output_pmmr.size(), 1);
-			assert_eq!(extension.head().last_block_h, head_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, head_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7634,10 +6621,7 @@ mod tests {
 		let chain_dir =
 			"target/extension_rewind_preflights_same_hash_block_headers_before_mutation";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let target = BlockHeader::default(0);
 		let target_hash = target.hash(0).unwrap();
@@ -7666,7 +6650,7 @@ mod tests {
 		let mut head_block = Block::default(0);
 		head_block.header = head.clone();
 		{
-			// Deliberately bypass both normal ingestion and the ChainStore write
+			// Deliberately bypass both normal ingestion and the ChainStateStore write
 			// invariant to model raw database corruption under the proof-derived key.
 			let batch = store.batch_write().unwrap();
 			for header in [&target, &intermediate, &head] {
@@ -7674,8 +6658,9 @@ mod tests {
 			}
 			batch
 				.db
-				.put_ser(
-					&mwc_store::to_key(b'b', intermediate_hash),
+				.set(
+					mwc_store::Table::BLOCKS,
+					intermediate_hash.as_bytes(),
 					&altered_intermediate_block,
 				)
 				.unwrap();
@@ -7684,9 +6669,11 @@ mod tests {
 		}
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&head).unwrap())
+					.unwrap();
 			let progress_calls = std::cell::Cell::new(0u64);
 			let mut progress = |_, _| {
 				progress_calls.set(progress_calls.get() + 1);
@@ -7703,10 +6690,9 @@ mod tests {
 						&& msg.contains("does not exactly match persisted ancestry header")
 			));
 			assert_eq!(progress_calls.get(), 0);
-			assert_eq!(extension.head().last_block_h, head_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, head_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7717,19 +6703,8 @@ mod tests {
 		let chain_dir =
 			"target/rewind_and_apply_fork_rejects_same_hash_block_header_before_body_rewind";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
 
 		let fork_point = BlockHeader::default(0);
 		let fork_point_tip = Tip::try_from_header(&fork_point).unwrap();
@@ -7738,12 +6713,18 @@ mod tests {
 		fork_header.prev_hash = fork_point.hash(0).unwrap();
 		fork_header.pow.proof.nonces[0] = 1;
 
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+		{
+			let batch = store.batch_write().unwrap();
+			let mut backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			backend.rewind(0, &Bitmap::new()).unwrap();
+			let mut pmmr = PMMR::new(&mut backend);
+
 			pmmr.push(&fork_point).unwrap();
 			pmmr.push(&fork_header).unwrap();
-			pmmr.size()
-		};
+
+			batch.commit().unwrap();
+		}
 
 		let mut altered_fork_block = Block::default(0);
 		altered_fork_block.header = fork_header.clone();
@@ -7755,15 +6736,16 @@ mod tests {
 		assert_ne!(altered_fork_block.header, fork_header);
 
 		{
-			// Deliberately bypass both normal ingestion and the ChainStore write
+			// Deliberately bypass both normal ingestion and the ChainStateStore write
 			// invariant to model raw database corruption under the proof-derived key.
 			let batch = store.batch_write().unwrap();
 			batch.save_block_header(&fork_point).unwrap();
 			batch.save_block_header(&fork_header).unwrap();
 			batch
 				.db
-				.put_ser(
-					&mwc_store::to_key(b'b', fork_header.hash(0).unwrap()),
+				.set(
+					mwc_store::Table::BLOCKS,
+					fork_header.hash(0).unwrap().as_bytes(),
 					&altered_fork_block,
 				)
 				.unwrap();
@@ -7775,11 +6757,14 @@ mod tests {
 		}
 
 		{
-			let batch = store.batch_read().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, fork_point_tip);
-			let pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, fork_point_tip).unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let pmmr = PMMR::at(&mut headers, n);
 			let mut header_extension =
-				HeaderExtension::new(pmmr, Tip::try_from_header(&fork_header).unwrap());
+				HeaderExtension::new_in_batch(pmmr, Tip::try_from_header(&fork_header).unwrap());
 			let mut pair = ExtensionPair {
 				header_extension: &mut header_extension,
 				extension: &mut extension,
@@ -7793,11 +6778,9 @@ mod tests {
 					if msg.contains("rewind_and_apply_fork preflight")
 						&& msg.contains("does not exactly match persisted ancestry header")
 			));
-			assert_eq!(pair.extension.head(), fork_point_tip);
+			assert_eq!(pair.extension.head_in_batch(), fork_point_tip);
 		}
 
-		drop(header_pmmr);
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7807,10 +6790,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/extension_rewind_rejects_lower_fork_header_before_applying_blocks";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		let mut ancestor = BlockHeader::default(0);
 		ancestor.height = 1;
@@ -7830,16 +6810,17 @@ mod tests {
 		save_block_headers(&store, &[&ancestor, &head]);
 
 		{
-			let batch = store.batch_read().unwrap();
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let mut extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&head).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&head).unwrap())
+					.unwrap();
 
 			let err = extension.rewind(&fork, &batch, None).unwrap_err();
 			assert_rewind_target_error(err);
-			assert_eq!(extension.head().last_block_h, head_hash);
+			assert_eq!(extension.head_in_batch().last_block_h, head_hash);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7850,10 +6831,8 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/rewind_preflight_rejects_spent_cache_count_mismatch";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let prev = BlockHeader::default(0);
 		let prev_hash = prev.hash(0).unwrap();
@@ -7883,8 +6862,10 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
 			let extension =
-				Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+				Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+					.unwrap();
 			let err = extension
 				.prepare_authenticated_rewind_block(block, prev, &batch)
 				.unwrap_err();
@@ -7896,7 +6877,6 @@ mod tests {
 			));
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -7907,38 +6887,40 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/rewind_preflight_authenticates_spent_index_position_and_height";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let spent_commit = secp.commit_value(1).unwrap();
 		let other_commit = secp.commit_value(2).unwrap();
 		let spent_output = OutputIdentifier::new(OutputFeatures::Plain, &spent_commit);
 		let other_output = OutputIdentifier::new(OutputFeatures::Plain, &other_commit);
 		let output_size = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&spent_output).unwrap(), 0);
 			assert_eq!(output_pmmr.push(&other_output).unwrap(), 1);
-			output_pmmr.size()
+			let result = output_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.output_pmmr_h.size = output_size;
+
 		let rproof_size = {
-			let mut rproof_pmmr = PMMR::at(
-				&mut txhashset.rproof_pmmr_h.backend,
-				txhashset.rproof_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::RangeProof).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut rproof_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 1);
-			rproof_pmmr.size()
+			let result = rproof_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.rproof_pmmr_h.size = rproof_size;
+
 		assert_eq!(output_size, rproof_size);
-		txhashset.output_pmmr_h.backend.sync().unwrap();
-		txhashset.rproof_pmmr_h.backend.sync().unwrap();
 
 		let genesis = BlockHeader::default(0);
 		let genesis_hash = genesis.hash(0).unwrap();
@@ -7969,7 +6951,10 @@ mod tests {
 		save_block_headers(&store, &[&previous_header]);
 
 		let batch = store.batch_write().unwrap();
-		let extension = Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+		let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let extension =
+			Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+				.unwrap();
 		batch
 			.set_spent_commitment_record_index_complete(true)
 			.unwrap();
@@ -8046,7 +7031,6 @@ mod tests {
 			plan.spent_outputs,
 			vec![spent_cache_entry(spent_commit, 1, 1)]
 		);
-		assert!(!plan.persist_spent_index);
 
 		block.body.inputs = Inputs::FeaturesAndCommit(vec![
 			Input::new(OutputFeatures::Plain, spent_commit),
@@ -8074,7 +7058,7 @@ mod tests {
 
 		drop(extension);
 		drop(batch);
-		drop(txhashset);
+
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8085,36 +7069,38 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/rewind_preflight_rejects_older_reused_commitment_occurrence";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let reused_commit = secp.commit_value(1).unwrap();
 		let reused_output = OutputIdentifier::new(OutputFeatures::Plain, &reused_commit);
 		let output_size = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&reused_output).unwrap(), 0);
 			assert_eq!(output_pmmr.push(&reused_output).unwrap(), 1);
-			output_pmmr.size()
+			let result = output_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.output_pmmr_h.size = output_size;
+
 		let rproof_size = {
-			let mut rproof_pmmr = PMMR::at(
-				&mut txhashset.rproof_pmmr_h.backend,
-				txhashset.rproof_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::RangeProof).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut rproof_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 1);
-			rproof_pmmr.size()
+			let result = rproof_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.rproof_pmmr_h.size = rproof_size;
+
 		assert_eq!(output_size, rproof_size);
-		txhashset.output_pmmr_h.backend.sync().unwrap();
-		txhashset.rproof_pmmr_h.backend.sync().unwrap();
 
 		let genesis = BlockHeader::default(0);
 		let genesis_hash = genesis.hash(0).unwrap();
@@ -8137,7 +7123,10 @@ mod tests {
 		save_block_headers(&store, &[&genesis, &previous_header]);
 
 		let batch = store.batch_write().unwrap();
-		let extension = Extension::new(0, &mut txhashset, Tip::try_from_header(&header).unwrap());
+		let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let extension =
+			Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
+				.unwrap();
 		batch
 			.set_spent_commitment_record_index_complete(true)
 			.unwrap();
@@ -8180,7 +7169,7 @@ mod tests {
 
 		drop(extension);
 		drop(batch);
-		drop(txhashset);
+
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8190,17 +7179,18 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/header_hash_by_height_rejects_height_above_leaf_count";
 		let _ = fs::remove_dir_all(chain_dir);
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
-
-		header_pmmr.size = pmmr::insertion_to_pmmr_index(4).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
+		let header_pmmr = HeaderPMMR::new(&store);
+		let batch = store.batch_write().unwrap();
+		batch
+			.db
+			.set(
+				mwc_store::Table::META,
+				b"header_size",
+				&pmmr::insertion_to_pmmr_index(4).unwrap(),
+			)
+			.unwrap();
+		batch.commit().unwrap();
 		let err = header_pmmr.get_header_hash_by_height(4).unwrap_err();
 
 		assert!(matches!(err, Error::InvalidHeaderHeight(4)));
@@ -8231,38 +7221,41 @@ mod tests {
 		let chain_dir =
 			"target/compact_rejects_incomplete_or_incorrect_spent_index_before_rewriting_pmmrs";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let mut txhashset = TxHashSet::open(store.clone());
 
 		let spent_commit = secp.commit_value(1).unwrap();
 		let other_commit = secp.commit_value(2).unwrap();
 		let spent_output = OutputIdentifier::new(OutputFeatures::Plain, &spent_commit);
 		let other_output = OutputIdentifier::new(OutputFeatures::Plain, &other_commit);
 		let output_size = {
-			let mut output_pmmr = PMMR::at(
-				&mut txhashset.output_pmmr_h.backend,
-				txhashset.output_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::Output).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut output_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(output_pmmr.push(&spent_output).unwrap(), 0);
 			assert_eq!(output_pmmr.push(&other_output).unwrap(), 1);
-			output_pmmr.size()
+			let result = output_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.output_pmmr_h.size = output_size;
+
 		let rproof_size = {
-			let mut rproof_pmmr = PMMR::at(
-				&mut txhashset.rproof_pmmr_h.backend,
-				txhashset.rproof_pmmr_h.size,
-			);
+			let write = store.batch_write().unwrap();
+			let mut backend = PMMRBackend::from_batch(&write.db, Tree::RangeProof).unwrap();
+			let size = backend.unpruned_size().unwrap();
+			let mut rproof_pmmr = PMMR::at(&mut backend, size);
+
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 0);
 			assert_eq!(rproof_pmmr.push(&RangeProof::zero()).unwrap(), 1);
-			rproof_pmmr.size()
+			let result = rproof_pmmr.size();
+			write.commit().unwrap();
+			result
 		};
-		txhashset.rproof_pmmr_h.size = rproof_size;
+
 		assert_eq!(output_size, rproof_size);
-		txhashset.output_pmmr_h.backend.sync().unwrap();
-		txhashset.rproof_pmmr_h.backend.sync().unwrap();
 
 		let mut horizon = BlockHeader::default(0);
 		horizon.output_mmr_size = output_size;
@@ -8306,8 +7299,20 @@ mod tests {
 			batch.commit().unwrap();
 		}
 
-		let output_data_size = txhashset.output_pmmr_h.backend.data_size().unwrap();
-		let rproof_data_size = txhashset.rproof_pmmr_h.backend.data_size().unwrap();
+		let output_data_size = store
+			.batch_read()
+			.unwrap()
+			.db
+			.rows(mwc_store::Table::OUTPUT_DATA, &[])
+			.unwrap()
+			.count();
+		let rproof_data_size = store
+			.batch_read()
+			.unwrap()
+			.db
+			.rows(mwc_store::Table::PROOF_DATA, &[])
+			.unwrap()
+			.count();
 		let batch = store.batch_read().unwrap();
 		let err = txhashset.compact(&horizon, &batch).unwrap_err();
 		assert!(matches!(
@@ -8316,11 +7321,23 @@ mod tests {
 				if msg.contains("contains 0 positions for 1 inputs")
 		));
 		assert_eq!(
-			txhashset.output_pmmr_h.backend.data_size().unwrap(),
+			store
+				.batch_read()
+				.unwrap()
+				.db
+				.rows(mwc_store::Table::OUTPUT_DATA, &[])
+				.unwrap()
+				.count(),
 			output_data_size
 		);
 		assert_eq!(
-			txhashset.rproof_pmmr_h.backend.data_size().unwrap(),
+			store
+				.batch_read()
+				.unwrap()
+				.db
+				.rows(mwc_store::Table::PROOF_DATA, &[])
+				.unwrap()
+				.count(),
 			rproof_data_size
 		);
 
@@ -8342,11 +7359,23 @@ mod tests {
 				if msg.contains("has no output matching input")
 		));
 		assert_eq!(
-			txhashset.output_pmmr_h.backend.data_size().unwrap(),
+			store
+				.batch_read()
+				.unwrap()
+				.db
+				.rows(mwc_store::Table::OUTPUT_DATA, &[])
+				.unwrap()
+				.count(),
 			output_data_size
 		);
 		assert_eq!(
-			txhashset.rproof_pmmr_h.backend.data_size().unwrap(),
+			store
+				.batch_read()
+				.unwrap()
+				.db
+				.rows(mwc_store::Table::PROOF_DATA, &[])
+				.unwrap()
+				.count(),
 			rproof_data_size
 		);
 
@@ -8361,7 +7390,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/input_pos_to_rewind_errors_if_block_input_bitmap_missing";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let horizon = BlockHeader::default(0);
 		let mut head = BlockHeader::default(0);
@@ -8388,7 +7417,7 @@ mod tests {
 		let chain_dir =
 			"target/input_pos_to_rewind_errors_if_previous_header_height_does_not_decrease";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let horizon = BlockHeader::default(0);
 		let mut prev = BlockHeader::default(0);
@@ -8431,7 +7460,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/input_pos_to_rewind_errors_if_target_hash_not_on_body_chain";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let mut horizon = BlockHeader::default(0);
 		horizon.height = 42;
@@ -8457,7 +7486,7 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/input_pos_to_rewind_errors_if_target_height_above_head";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let mut head = BlockHeader::default(0);
 		head.height = 1;
@@ -8484,7 +7513,7 @@ mod tests {
 		let chain_dir =
 			"target/input_pos_to_rewind_errors_if_same_hash_target_header_fields_differ";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let mut head = BlockHeader::default(0);
 		head.height = 1;
@@ -8514,9 +7543,8 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/find_kernel_rejects_zero_min_and_clamps_max_bound";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let txhashset = TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
 		let excess = secp_static::commit_to_zero_value();
 
 		assert_data_overflow(txhashset.find_kernel(&excess, Some(0), Some(1)));
@@ -8535,13 +7563,13 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/update_leaf_sets_prunes_leaves_absent_from_bitmap";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 			let proof = RangeProof::zero();
@@ -8553,7 +7581,7 @@ mod tests {
 
 			let mut bitmap = Bitmap::new();
 			bitmap.add(0);
-			extension.update_leaf_sets(&bitmap).unwrap();
+			extension.update_leaf_sets_in_batch(&bitmap).unwrap();
 
 			assert!(extension.output_pmmr.get_data(0).unwrap().is_some());
 			assert!(extension.rproof_pmmr.get_data(0).unwrap().is_some());
@@ -8563,7 +7591,6 @@ mod tests {
 			assert_eq!(extension.rproof_pmmr.n_unpruned_leaves().unwrap(), 1);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8573,13 +7600,13 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/verify_rangeproofs_returns_stopped_at_batch_boundary";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 			let proof = RangeProof::zero();
@@ -8589,12 +7616,11 @@ mod tests {
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
 			assert_eq!(extension.rproof_pmmr.push(&proof).unwrap(), 0);
 			assert!(matches!(
-				extension.verify_rangeproofs(None, Some(1), Some(stop_state)),
+				extension.verify_rangeproofs_in_batch(None, Some(1), Some(stop_state)),
 				Err(Error::Stopped)
 			));
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8605,7 +7631,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/genesis_validation_skip_requires_empty_extension_mmrs";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let keychain = ExtKeychain::from_seed(&secp, &[0; 32], false).unwrap();
 		let proof_builder = ProofBuilder::new(&secp, &keychain).unwrap();
@@ -8629,37 +7655,33 @@ mod tests {
 		assert_eq!(genesis.header.range_proof_root, ZERO_HASH);
 		assert_eq!(genesis.header.kernel_root, ZERO_HASH);
 
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		{
 			let batch = store.batch_write().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
-			let pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			let header_ext = HeaderExtension::new(pmmr, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let pmmr = PMMR::at(&mut headers, n);
+			let header_ext = HeaderExtension::new_in_batch(pmmr, Tip::default());
 
 			let mut non_zero_root_header = genesis.header.clone();
 			non_zero_root_header.output_root = Hash::from_vec(&[1]);
 			assert!(matches!(
-				extension.validate_roots(&non_zero_root_header),
+				extension.validate_roots_in_batch(&non_zero_root_header),
 				Err(Error::InvalidRoot(_))
 			));
 
 			extension
-				.rebuild_genesis(&genesis, &header_ext, &batch)
+				.apply_block(&genesis, &header_ext, &batch)
 				.unwrap();
-			assert_eq!(extension.sizes(), (1, 1, 1));
+			assert_eq!(extension.sizes_in_batch(), (1, 1, 1));
 
-			match extension.validate_roots(&genesis.header).unwrap_err() {
+			match extension
+				.validate_roots_in_batch(&genesis.header)
+				.unwrap_err()
+			{
 				Error::InvalidRoot(msg) => {
 					assert!(msg.contains("empty genesis header"), "{}", msg);
 					assert!(msg.contains("non-empty txhashset MMRs"), "{}", msg);
@@ -8667,12 +7689,11 @@ mod tests {
 				other => panic!("expected invalid genesis MMR root, got {:?}", other),
 			}
 			assert!(matches!(
-				extension.validate_sizes(&genesis.header),
+				extension.validate_sizes_in_batch(&genesis.header),
 				Err(Error::InvalidMMRSize)
 			));
 		}
 
-		drop(header_pmmr);
 		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
@@ -8683,23 +7704,24 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_empty_genesis_shortcut_requires_zero_kernel_offset";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let header = BlockHeader::default(0);
-		let extension = Extension::new(0, &mut txhashset, Tip::default());
+		let batch = store.batch_write().unwrap();
+		let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 		let zero_commit = secp_static::commit_to_zero_value();
 		assert_eq!(
 			extension
-				.validate(&header, true, None, &header, None, &secp)
+				.validate_in_batch(&header, true, None, &header, None, &secp)
 				.unwrap(),
 			Some((zero_commit, zero_commit))
 		);
 
 		drop(extension);
-		drop(txhashset);
+
+		drop(batch);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8709,10 +7731,8 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_empty_genesis_rejects_nonzero_kernel_offset";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		let mut header = BlockHeader::default(0);
 		header.total_kernel_offset = mwc_keychain::BlindingFactor::from_hex(
@@ -8720,9 +7740,11 @@ mod tests {
 		)
 		.unwrap();
 
-		let extension = Extension::new(0, &mut txhashset, Tip::default());
+		let batch = store.batch_write().unwrap();
+		let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 		match extension
-			.validate(&header, true, None, &header, None, &secp)
+			.validate_in_batch(&header, true, None, &header, None, &secp)
 			.unwrap_err()
 		{
 			Error::Committed(_) => {}
@@ -8730,7 +7752,8 @@ mod tests {
 		}
 
 		drop(extension);
-		drop(txhashset);
+
+		drop(batch);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8741,7 +7764,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let chain_dir = "target/validate_populated_genesis_runs_kernel_sum_validation";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let keychain = ExtKeychain::from_seed(&secp, &[0; 32], false).unwrap();
 		let proof_builder = ProofBuilder::new(&secp, &keychain).unwrap();
@@ -8759,28 +7782,20 @@ mod tests {
 		)
 		.unwrap();
 		let mut genesis = Block::default(0).with_reward(output, kernel).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
 
 		{
 			let batch = store.batch_write().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
-			let pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			let header_ext = HeaderExtension::new(pmmr, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let pmmr = PMMR::at(&mut headers, n);
+			let header_ext = HeaderExtension::new_in_batch(pmmr, Tip::default());
 			extension
 				.apply_block(&genesis, &header_ext, &batch)
 				.unwrap();
-			let roots = extension.roots().unwrap();
-			let sizes = extension.sizes();
+			let roots = extension.roots_in_batch().unwrap();
+			let sizes = extension.sizes_in_batch();
 			genesis.header.output_mmr_size = sizes.0;
 			genesis.header.kernel_mmr_size = sizes.2;
 			genesis.header.output_root = roots.output_root;
@@ -8788,37 +7803,32 @@ mod tests {
 			genesis.header.kernel_root = roots.kernel_root;
 
 			let (output_sum, kernel_sum) = extension
-				.validate(&genesis.header, true, None, &genesis.header, None, &secp)
+				.validate_in_batch(&genesis.header, true, None, &genesis.header, None, &secp)
 				.unwrap()
 				.unwrap();
 			let flags = validation::get(0);
 			assert!(flags.output_mmr && flags.rangeproof_mmr && flags.kernel_mmr);
-			assert!(
-				flags.roots
-					&& flags.sizes
-					&& flags.output_rangeproof_leaf_sets
-					&& flags.kernel_sums
-			);
+			assert!(flags.roots && flags.sizes && flags.kernel_sums);
 			assert!(!flags.rangeproofs && !flags.kernel_signatures);
 			let full_sums = extension
-				.validate(&genesis.header, false, None, &genesis.header, None, &secp)
+				.validate_in_batch(&genesis.header, false, None, &genesis.header, None, &secp)
 				.unwrap();
 			assert_eq!(full_sums, None);
 			assert!(validation::get(0).rangeproofs && validation::get(0).kernel_signatures);
 			assert_eq!(
 				extension
-					.validate(&genesis.header, false, None, &genesis.header, None, &secp)
+					.validate_in_batch(&genesis.header, false, None, &genesis.header, None, &secp)
 					.unwrap(),
 				None
 			);
 			assert!(matches!(
 				batch.get_block_sums(&genesis.hash(0).unwrap()),
-				Err(NotFoundErr(_))
+				Err(mwc_store::Error::NotFoundErr(_))
 			));
 			let stopped = Arc::new(StopState::new());
 			stopped.stop();
 			assert!(matches!(
-				extension.validate(
+				extension.validate_in_batch(
 					&genesis.header,
 					false,
 					None,
@@ -8833,32 +7843,30 @@ mod tests {
 			assert_ne!(kernel_sum, zero_commit);
 		}
 
-		drop(header_pmmr);
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
 
 	#[test]
-	fn validate_rejects_output_rangeproof_leaf_set_divergence() {
+	fn validate_rejects_missing_rangeproof_data() {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
-		let chain_dir = "target/validate_rejects_output_rangeproof_leaf_set_divergence";
+		let chain_dir = "target/validate_rejects_missing_rangeproof_data";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(OutputFeatures::Plain, &commit);
 			let proof = RangeProof::zero();
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
 			assert_eq!(extension.rproof_pmmr.push(&proof).unwrap(), 0);
 
-			let roots = extension.roots().unwrap();
+			let roots = extension.roots_in_batch().unwrap();
 			let mut header = BlockHeader::default(0);
 			header.output_mmr_size = roots.output_mmr_size;
 			header.kernel_mmr_size = roots.kernel_mmr_size;
@@ -8866,32 +7874,30 @@ mod tests {
 			header.range_proof_root = roots.rproof_root;
 			header.kernel_root = roots.kernel_root;
 
-			assert!(extension.rproof_pmmr.prune(0).unwrap());
-			assert!(extension.validate_roots(&header).is_ok());
-			assert!(extension.validate_sizes(&header).is_ok());
+			batch
+				.db
+				.remove(mwc_store::Table::PROOF_DATA, &0u64.to_be_bytes())
+				.unwrap();
+			assert!(extension.validate_roots_in_batch(&header).is_ok());
+			assert!(extension.validate_sizes_in_batch(&header).is_ok());
 
 			let err = extension
-				.validate(&header, true, None, &header, None, &secp)
+				.validate_in_batch(&header, true, None, &header, None, &secp)
 				.unwrap_err();
-			assert!(matches!(
-				err,
-				Error::InvalidPersistedChainState(msg)
-					if msg.contains("no matching rangeproof leaf")
-			));
+			assert!(err.to_string().contains("missing RangeProof data"), "{err}");
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
 
 	#[test]
-	fn validate_kernel_sums_rejects_matching_missing_utxo_leaves() {
+	fn validate_kernel_sums_rejects_missing_utxo_leaves() {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
-		let chain_dir = "target/validate_kernel_sums_rejects_matching_missing_utxo_leaves";
+		let chain_dir = "target/validate_kernel_sums_rejects_missing_utxo_leaves";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let keychain = ExtKeychain::from_seed(&secp, &[0; 32], false).unwrap();
 		let proof_builder = ProofBuilder::new(&secp, &keychain).unwrap();
@@ -8909,28 +7915,20 @@ mod tests {
 		)
 		.unwrap();
 		let mut genesis = Block::default(0).with_reward(output, kernel).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
 
 		{
 			let batch = store.batch_write().unwrap();
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
-			let pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			let header_ext = HeaderExtension::new(pmmr, Tip::default());
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let pmmr = PMMR::at(&mut headers, n);
+			let header_ext = HeaderExtension::new_in_batch(pmmr, Tip::default());
 			extension
 				.apply_block(&genesis, &header_ext, &batch)
 				.unwrap();
-			let roots = extension.roots().unwrap();
-			let sizes = extension.sizes();
+			let roots = extension.roots_in_batch().unwrap();
+			let sizes = extension.sizes_in_batch();
 			genesis.header.output_mmr_size = sizes.0;
 			genesis.header.kernel_mmr_size = sizes.2;
 			genesis.header.output_root = roots.output_root;
@@ -8938,23 +7936,21 @@ mod tests {
 			genesis.header.kernel_root = roots.kernel_root;
 
 			extension
-				.validate(&genesis.header, true, None, &genesis.header, None, &secp)
+				.validate_in_batch(&genesis.header, true, None, &genesis.header, None, &secp)
 				.unwrap();
 			// Simulate a fresh integrity check after corrupting the retained state.
 			validation::reset(0);
 			assert!(extension.output_pmmr.prune(0).unwrap());
-			assert!(extension.rproof_pmmr.prune(0).unwrap());
-			assert!(extension.validate_roots(&genesis.header).is_ok());
-			assert!(extension.validate_sizes(&genesis.header).is_ok());
+
+			assert!(extension.validate_roots_in_batch(&genesis.header).is_ok());
+			assert!(extension.validate_sizes_in_batch(&genesis.header).is_ok());
 
 			let err = extension
-				.validate(&genesis.header, true, None, &genesis.header, None, &secp)
+				.validate_in_batch(&genesis.header, true, None, &genesis.header, None, &secp)
 				.unwrap_err();
 			assert!(matches!(err, Error::Committed(_)));
 		}
 
-		drop(header_pmmr);
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -8964,13 +7960,13 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_segments_reject_non_leaf_positions";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
 			let output_segment = Segment::from_parts(
@@ -8984,7 +7980,7 @@ mod tests {
 			.unwrap();
 
 			let output_err = extension
-				.apply_validated_output_segments(vec![output_segment], &Bitmap::new())
+				.apply_validated_output_segments_in_batch(vec![output_segment], &Bitmap::new())
 				.unwrap_err();
 			match output_err {
 				Error::InvalidSegment(msg) => {
@@ -9004,7 +8000,7 @@ mod tests {
 			.unwrap();
 
 			let rproof_err = extension
-				.apply_validated_rangeproof_segments(vec![rproof_segment], &Bitmap::new())
+				.apply_validated_rangeproof_segments_in_batch(vec![rproof_segment], &Bitmap::new())
 				.unwrap_err();
 			match rproof_err {
 				Error::InvalidSegment(msg) => {
@@ -9018,7 +8014,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -9083,13 +8078,13 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_output_segments_rejects_future_leaf_position";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let future_leaf = 1;
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
@@ -9108,7 +8103,7 @@ mod tests {
 			);
 
 			let err = extension
-				.apply_validated_output_segments(vec![segment], &bitmap)
+				.apply_validated_output_segments_in_batch(vec![segment], &bitmap)
 				.unwrap_err();
 			match err {
 				Error::InvalidSegment(msg) => {
@@ -9120,7 +8115,6 @@ mod tests {
 			assert_eq!(extension.output_pmmr.size(), 0);
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -9130,13 +8124,12 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_rangeproof_segments_rejects_future_leaf_position";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let future_leaf = 1;
 			let segment = Segment::from_parts(
 				SegmentIdentifier::new(0, 0),
@@ -9153,7 +8146,7 @@ mod tests {
 			);
 
 			let err = extension
-				.apply_validated_rangeproof_segments(vec![segment], &bitmap)
+				.apply_validated_rangeproof_segments_in_batch(vec![segment], &bitmap)
 				.unwrap_err();
 			match err {
 				Error::InvalidSegment(msg) => {
@@ -9164,7 +8157,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -9174,13 +8166,12 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_validated_kernel_segments_rejects_hash_data";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let kernel_segment: Segment<TxKernel> = Segment::from_parts(
 				SegmentIdentifier::new(0, 0),
 				vec![0],
@@ -9192,7 +8183,7 @@ mod tests {
 			.unwrap();
 
 			let err = extension
-				.apply_validated_kernel_segments(vec![kernel_segment])
+				.apply_validated_kernel_segments_in_batch(vec![kernel_segment])
 				.unwrap_err();
 			match err {
 				Error::InvalidSegment(msg) => {
@@ -9203,7 +8194,6 @@ mod tests {
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -9237,56 +8227,41 @@ mod tests {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		let chain_dir = "target/apply_input_rejects_missing_rangeproof_leaf";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
 
 		{
-			let mut extension = Extension::new(0, &mut txhashset, Tip::default());
+			let batch = store.batch_write().unwrap();
+			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+			let mut extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 			let commit = secp.commit_value(1).unwrap();
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
-			let proof = RangeProof::zero();
-
 			assert_eq!(extension.output_pmmr.push(&output).unwrap(), 0);
-			assert_eq!(extension.rproof_pmmr.push(&proof).unwrap(), 0);
-			assert!(extension.rproof_pmmr.prune(0).unwrap());
 
 			let err = extension
-				.apply_input(commit, CommitPos { pos: 1, height: 0 })
+				.apply_input_in_batch(commit, CommitPos { pos: 1, height: 0 })
 				.unwrap_err();
 			match err {
 				Error::TxHashSetErr(msg) => {
-					assert!(msg.contains("rangeproof leaf"), "{}", msg);
-					assert!(msg.contains("already pruned or absent"), "{}", msg);
+					assert!(msg.contains("missing rangeproof"), "{}", msg);
 				}
 				other => panic!("expected rangeproof prune error, got {:?}", other),
 			}
 		}
 
-		drop(txhashset);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
 
 	#[test]
-	fn extending_propagates_rangeproof_prune_error_and_discards() {
+	fn extending_discards_changes_if_rangeproof_is_missing() {
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
-		let chain_dir = "target/extending_propagates_rangeproof_prune_error_and_discards";
+		let chain_dir = "target/extending_discards_changes_if_rangeproof_is_missing";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
+		let mut txhashset = TxHashSet::open(store.clone());
+		let mut header_pmmr = HeaderPMMR::new(&store);
 		let tip = Tip::default();
 		{
 			let batch = store.batch_write().unwrap();
@@ -9299,29 +8274,24 @@ mod tests {
 		let mut batch = store.batch_write().unwrap();
 		let err = extending(&mut header_pmmr, &mut txhashset, &mut batch, |ext, _| {
 			let output = OutputIdentifier::new(mwc_core::core::OutputFeatures::Plain, &commit);
-			let proof = RangeProof::zero();
-
 			assert_eq!(ext.extension.output_pmmr.push(&output).unwrap(), 0);
-			assert_eq!(ext.extension.rproof_pmmr.push(&proof).unwrap(), 0);
-			assert!(ext.extension.rproof_pmmr.prune(0).unwrap());
 
 			ext.extension
-				.apply_input(commit, CommitPos { pos: 1, height: 0 })
+				.apply_input_in_batch(commit, CommitPos { pos: 1, height: 0 })
 		})
 		.unwrap_err();
 
 		match err {
 			Error::TxHashSetErr(msg) => {
-				assert!(msg.contains("rangeproof leaf"), "{}", msg);
-				assert!(msg.contains("already pruned or absent"), "{}", msg);
+				assert!(msg.contains("missing rangeproof"), "{}", msg);
 			}
 			other => panic!(
 				"expected propagated rangeproof prune error, got {:?}",
 				other
 			),
 		}
-		assert_eq!(txhashset.output_pmmr_h.size, 0);
-		assert_eq!(txhashset.rproof_pmmr_h.size, 0);
+		assert_eq!(txhashset.output_mmr_size().unwrap(), 0);
+		assert_eq!(txhashset.rangeproof_mmr_size().unwrap(), 0);
 
 		drop(batch);
 		drop(txhashset);
@@ -9336,19 +8306,9 @@ mod tests {
 		let chain_dir =
 			"target/extending_with_head_rewinds_to_archive_header_when_body_head_is_genesis";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
-		let mut header_pmmr = PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
+		let mut txhashset = TxHashSet::open(store.clone());
+		let mut header_pmmr = HeaderPMMR::new(&store);
 
 		let genesis_tip = Tip::default();
 		let mut archive_header = BlockHeader::default(0);
@@ -9369,8 +8329,11 @@ mod tests {
 			&mut batch,
 			archive_tip.clone(),
 			|ext, batch| {
-				assert_eq!(ext.extension.head().height, archive_tip.height);
-				assert_eq!(ext.extension.head().last_block_h, archive_tip.last_block_h);
+				assert_eq!(ext.extension.head_in_batch().height, archive_tip.height);
+				assert_eq!(
+					ext.extension.head_in_batch().last_block_h,
+					archive_tip.last_block_h
+				);
 				ext.extension.rewind(&archive_header, batch, None)
 			},
 		)
@@ -9389,10 +8352,9 @@ mod tests {
 		let chain_dir =
 			"target/validate_non_genesis_header_does_not_shortcut_on_zero_extension_head";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = Arc::new(ChainStore::new(0, chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, chain_dir).unwrap());
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut txhashset =
-			TxHashSet::open(chain_dir.to_string(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 
 		let roots = txhashset.roots().unwrap();
 		let genesis = BlockHeader::default(0);
@@ -9404,13 +8366,16 @@ mod tests {
 		header.output_mmr_size = roots.output_mmr_size;
 		header.kernel_mmr_size = roots.kernel_mmr_size;
 
-		let extension = Extension::new(0, &mut txhashset, Tip::default());
+		let batch = store.batch_write().unwrap();
+		let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let extension = Extension::new_in_batch(0, &mut scoped, Tip::default()).unwrap();
 		extension
-			.validate(&genesis, true, None, &header, None, &secp)
+			.validate_in_batch(&genesis, true, None, &header, None, &secp)
 			.unwrap_err();
 
 		drop(extension);
 		drop(txhashset);
+		drop(batch);
 		drop(store);
 		let _ = fs::remove_dir_all(chain_dir);
 	}
@@ -9423,6 +8388,7 @@ mod coinbase_binding_tests {
 	use mwc_core::libtx::proof::ProofBuilder;
 	use mwc_core::libtx::{aggsig, reward};
 	use mwc_core::pow::{Difficulty, Proof};
+	use mwc_core::ser::ProtocolVersion;
 	use mwc_crates::secp::{ContextFlag, SecretKey};
 	use mwc_keychain::{ExtKeychain, Keychain};
 
@@ -9441,17 +8407,17 @@ mod coinbase_binding_tests {
 		Output::new(OutputFeatures::Plain, commitment, proof)
 	}
 
-	struct Fixture {
+	struct TxHashSetFixture {
 		_dir: mwc_crates::tempfile::TempDir,
-		store: Arc<ChainStore>,
+		store: Arc<ChainStateStore>,
 		trees: TxHashSet,
-		headers: PMMRHandle<BlockHeader>,
+		headers: HeaderPMMR<'static>,
 		parent: BlockHeader,
 		outputs: Vec<Output>,
 		parent_bitmap_hash: Hash,
 	}
 
-	impl Fixture {
+	impl TxHashSetFixture {
 		fn new(context_id: u32, secp: &mut Secp256k1, parent_height: u64) -> Self {
 			let outputs = vec![
 				output(secp, 4, 11),
@@ -9471,57 +8437,40 @@ mod coinbase_binding_tests {
 				)
 				.unwrap()
 			);
-			Self::with_outputs(context_id, secp, outputs, parent_height)
+			Self::with_outputs(context_id, outputs, parent_height)
 		}
 
-		fn with_outputs(
-			context_id: u32,
-			secp: &mut Secp256k1,
-			outputs: Vec<Output>,
-			parent_height: u64,
-		) -> Self {
+		fn with_outputs(context_id: u32, outputs: Vec<Output>, parent_height: u64) -> Self {
 			global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 			global::set_local_nrd_enabled(false);
 			let dir = mwc_crates::tempfile::tempdir().unwrap();
 			let path = dir.path().to_str().unwrap().to_string();
-			let store = Arc::new(ChainStore::new(context_id, &path).unwrap());
-			let mut trees = TxHashSet::open(path, store.clone(), None, secp).unwrap();
-			let mut headers = PMMRHandle::<BlockHeader>::new(
-				dir.path().join("headers"),
-				false,
-				ProtocolVersion(1),
-				context_id,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let store = Arc::new(ChainStateStore::new(context_id, &path).unwrap());
+			let trees = TxHashSet::open(store.clone());
+			let headers = HeaderPMMR::new(&store);
 			let mut parent = BlockHeader::default(context_id);
 			let batch = store.batch_write().unwrap();
-			let sizes;
 			{
-				let mut extension = Extension::new(context_id, &mut trees, Tip::default());
+				let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+				let mut extension =
+					Extension::new_in_batch(context_id, &mut scoped, Tip::default()).unwrap();
 				for output in &outputs {
 					let pos = extension.apply_output(output, &batch).unwrap();
 					batch
 						.save_output_pos_height(&output.commitment(), CommitPos { pos, height: 0 })
 						.unwrap();
 				}
-				let roots = extension.roots().unwrap();
+				let roots = extension.roots_in_batch().unwrap();
 				parent.output_root = roots.output_root;
 				parent.range_proof_root = roots.rproof_root;
 				parent.kernel_root = roots.kernel_root;
 				parent.output_mmr_size = roots.output_mmr_size;
 				parent.kernel_mmr_size = roots.kernel_mmr_size;
-				sizes = extension.sizes();
 			}
-			trees.output_pmmr_h.size = sizes.0;
-			trees.rproof_pmmr_h.size = sizes.1;
-			trees.kernel_pmmr_h.size = sizes.2;
-			trees.output_pmmr_h.backend.sync().unwrap();
-			trees.rproof_pmmr_h.backend.sync().unwrap();
-			trees.kernel_pmmr_h.backend.sync().unwrap();
 			{
-				let mut pmmr = PMMR::at(&mut headers.backend, 0);
+				let mut backend =
+					PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+				let mut pmmr = PMMR::new(&mut backend);
 				for height in 0..=parent_height {
 					if height > 0 {
 						parent.prev_hash = parent.hash(context_id).unwrap();
@@ -9531,7 +8480,6 @@ mod coinbase_binding_tests {
 					batch.save_block_header(&parent).unwrap();
 					pmmr.push(&parent).unwrap();
 				}
-				headers.size = pmmr.size();
 			}
 			let tip = Tip::try_from_header(&parent).unwrap();
 			batch.save_body_head(&tip).unwrap();
@@ -9540,7 +8488,6 @@ mod coinbase_binding_tests {
 				.set_spent_commitment_record_index_complete(true)
 				.unwrap();
 			batch.commit().unwrap();
-			headers.backend.sync().unwrap();
 			let parent_bitmap_hash = bitmap_hash(0..outputs.len() as u64, outputs.len() as u64);
 			Self {
 				_dir: dir,
@@ -9559,7 +8506,7 @@ mod coinbase_binding_tests {
 	}
 
 	fn current_bitmap_hash(trees: &TxHashSet) -> Hash {
-		let pmmr = ReadonlyPMMR::at(&trees.output_pmmr_h.backend, trees.output_pmmr_h.size);
+		let pmmr = ReadonlyPMMR::at(&trees.output_backend, trees.output_mmr_size().unwrap());
 		unspent_bitmap_hash(
 			pmmr.leaf_idx_iter(0).unwrap(),
 			pmmr::n_leaves(pmmr.unpruned_size()).unwrap(),
@@ -9641,7 +8588,7 @@ mod coinbase_binding_tests {
 	fn coinbase_binding_rejects_equal_sum_substitution_and_rewinds_branch_state() {
 		let context_id = 940_001;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 3);
+		let f = TxHashSetFixture::new(context_id, &mut secp, 3);
 
 		let tx_a = transaction(context_id, &mut secp, &f.outputs[..2]);
 		let tx_b = Transaction::new(
@@ -9658,13 +8605,17 @@ mod coinbase_binding_tests {
 		)
 		.unwrap();
 		let batch = f.store.batch_write().unwrap();
-		let mut ext = Extension::new(
+		let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+		let mut ext = Extension::new_in_batch(
 			context_id,
-			&mut f.trees,
+			&mut scoped,
 			Tip::try_from_header(&f.parent).unwrap(),
-		);
-		let header_ext = HeaderExtension::new(
-			PMMR::at(&mut f.headers.backend, f.headers.size),
+		)
+		.unwrap();
+		let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+		let n = headers.unpruned_size().unwrap();
+		let header_ext = HeaderExtension::new_in_batch(
+			PMMR::at(&mut headers, n),
 			Tip::try_from_header(&f.parent).unwrap(),
 		);
 		let binding_a = ext
@@ -9699,13 +8650,13 @@ mod coinbase_binding_tests {
 		changed
 			.validate(context_id, &f.parent.total_kernel_offset, &mut secp)
 			.unwrap();
-		let initial_sizes = ext.sizes();
+		let initial_sizes = ext.sizes_in_batch();
 		assert!(matches!(
 			ext.apply_block(&changed, &header_ext, &batch),
 			Err(Error::InvalidCoinbaseBinding(_))
 		));
-		assert_eq!(initial_sizes, ext.sizes());
-		assert_eq!(ext.bitmap_hash().unwrap(), f.parent_bitmap_hash);
+		assert_eq!(initial_sizes, ext.sizes_in_batch());
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), f.parent_bitmap_hash);
 		ext.apply_block(&block, &header_ext, &batch).unwrap();
 		// Normal application updates the existing cache; no subsequent scan is
 		// needed to represent both newly created outputs and the spent inputs.
@@ -9713,7 +8664,7 @@ mod coinbase_binding_tests {
 			ext.bitmap_cache.read().as_ref().unwrap().hash(),
 			bitmap_hash(2..6, 6)
 		);
-		let roots = ext.roots().unwrap();
+		let roots = ext.roots_in_batch().unwrap();
 		block.header.output_root = roots.output_root;
 		block.header.range_proof_root = roots.rproof_root;
 		block.header.kernel_root = roots.kernel_root;
@@ -9723,29 +8674,36 @@ mod coinbase_binding_tests {
 		batch.save_block(&block).unwrap();
 		ext.rewind(&f.parent, &batch, None).unwrap();
 		assert!(ext.bitmap_cache.read().is_none());
-		assert_eq!(ext.bitmap_hash().unwrap(), f.parent_bitmap_hash);
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), f.parent_bitmap_hash);
 		assert_eq!(pmmr::n_leaves(ext.output_pmmr.unpruned_size()).unwrap(), 4);
 		let other = bound_block(context_id, &mut secp, &f.parent, &tx_b, &binding_b, 2);
 		ext.apply_block(&other, &header_ext, &batch).unwrap();
-		assert_eq!(ext.bitmap_hash().unwrap(), bitmap_hash([0, 1, 4, 5], 6));
+		assert_eq!(
+			ext.bitmap_hash_in_batch().unwrap(),
+			bitmap_hash([0, 1, 4, 5], 6)
+		);
 	}
 
 	#[test]
 	fn coinbase_binding_extension_rollback_preserves_parent_bitmap_hash() {
 		let context_id = 940_003;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 3);
+		let mut f = TxHashSetFixture::new(context_id, &mut secp, 3);
 
 		let tx = transaction(context_id, &mut secp, &f.outputs[..2]);
 		let binding = {
 			let batch = f.store.batch_read().unwrap();
-			let extension = Extension::new(
+			let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+			let extension = Extension::new_in_batch(
 				context_id,
-				&mut f.trees,
+				&mut scoped,
 				Tip::try_from_header(&f.parent).unwrap(),
-			);
-			let header_ext = HeaderExtension::new(
-				PMMR::at(&mut f.headers.backend, f.headers.size),
+			)
+			.unwrap();
+			let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+			let n = headers.unpruned_size().unwrap();
+			let header_ext = HeaderExtension::new_in_batch(
+				PMMR::at(&mut headers, n),
 				Tip::try_from_header(&f.parent).unwrap(),
 			);
 			extension
@@ -9757,7 +8715,7 @@ mod coinbase_binding_tests {
 		let result = extending(&mut f.headers, &mut f.trees, &mut batch, |pair, batch| {
 			pair.extension
 				.apply_block(&block, pair.header_extension, batch)?;
-			assert_eq!(pair.extension.bitmap_hash()?, bitmap_hash(2..6, 6));
+			assert_eq!(pair.extension.bitmap_hash_in_batch()?, bitmap_hash(2..6, 6));
 			Err::<(), _>(Error::Other(
 				"injected failure after block application".into(),
 			))
@@ -9773,7 +8731,7 @@ mod coinbase_binding_tests {
 		extending(&mut f.headers, &mut f.trees, &mut batch, |pair, batch| {
 			pair.extension
 				.apply_block(&block, pair.header_extension, batch)?;
-			pair.extension.force_rollback();
+			pair.extension.force_rollback_in_batch();
 			Ok(())
 		})
 		.unwrap();
@@ -9784,16 +8742,20 @@ mod coinbase_binding_tests {
 	fn coinbase_binding_activation_uses_candidate_parent_without_checkpoint() {
 		let context_id = 940_002;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 2);
+		let f = TxHashSetFixture::new(context_id, &mut secp, 2);
 
 		let batch = f.store.batch_write().unwrap();
-		let mut ext = Extension::new(
+		let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+		let mut ext = Extension::new_in_batch(
 			context_id,
-			&mut f.trees,
+			&mut scoped,
 			Tip::try_from_header(&f.parent).unwrap(),
-		);
-		let header_ext = HeaderExtension::new(
-			PMMR::at(&mut f.headers.backend, f.headers.size),
+		)
+		.unwrap();
+		let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+		let n = headers.unpruned_size().unwrap();
+		let header_ext = HeaderExtension::new_in_batch(
+			PMMR::at(&mut headers, n),
 			Tip::try_from_header(&f.parent).unwrap(),
 		);
 		let keychain = ExtKeychain::from_seed(&secp, &[19; 32], false).unwrap();
@@ -9844,11 +8806,13 @@ mod coinbase_binding_tests {
 		.unwrap();
 		before.header.pow.proof = Proof::new(context_id, vec![4; global::proofsize(context_id)]);
 		assert!(before.coinbase_opening.is_none());
-		let encoded = ser::ser_vec(context_id, &before, ProtocolVersion::local(), true).unwrap();
+		let encoded =
+			ser::serialize_network_vec(context_id, &before, ProtocolVersion::local(), true)
+				.unwrap();
 		let mut legacy_encoded = Vec::new();
-		ser::Writeable::write(
+		ser::NetworkWriteable::write_network(
 			&before,
-			&mut ser::BinWriter::new(
+			&mut ser::BinNetworkWriter::new(
 				&mut legacy_encoded,
 				ProtocolVersion::local(),
 				context_id,
@@ -9858,13 +8822,13 @@ mod coinbase_binding_tests {
 		.unwrap();
 		assert_eq!(encoded, legacy_encoded);
 		let decoded: Block =
-			ser::deserialize_default(context_id, &mut encoded.as_slice(), true).unwrap();
+			ser::deserialize_network_default(context_id, &mut encoded.as_slice(), true).unwrap();
 		assert!(decoded.coinbase_opening.is_none());
 		before
 			.validate(context_id, &f.parent.total_kernel_offset, &mut secp)
 			.unwrap();
 		ext.apply_block(&before, &header_ext, &batch).unwrap();
-		let roots = ext.roots().unwrap();
+		let roots = ext.roots_in_batch().unwrap();
 		before.header.output_root = roots.output_root;
 		before.header.range_proof_root = roots.rproof_root;
 		before.header.kernel_root = roots.kernel_root;
@@ -9916,12 +8880,12 @@ mod coinbase_binding_tests {
 		missing_opening
 			.validate(context_id, &before.header.total_kernel_offset, &mut secp)
 			.unwrap();
-		let sizes = ext.sizes();
+		let sizes = ext.sizes_in_batch();
 		assert!(matches!(
 			ext.apply_block(&missing_opening, &header_ext, &batch),
 			Err(Error::BlockMissCoinbaseOpening)
 		));
-		assert_eq!(ext.sizes(), sizes);
+		assert_eq!(ext.sizes_in_batch(), sizes);
 		let mut active = bound_block(
 			context_id,
 			&mut secp,
@@ -9934,7 +8898,7 @@ mod coinbase_binding_tests {
 			.validate(context_id, &before.header.total_kernel_offset, &mut secp)
 			.unwrap();
 		ext.apply_block(&active, &header_ext, &batch).unwrap();
-		let roots = ext.roots().unwrap();
+		let roots = ext.roots_in_batch().unwrap();
 		active.header.output_root = roots.output_root;
 		active.header.range_proof_root = roots.rproof_root;
 		active.header.kernel_root = roots.kernel_root;
@@ -9942,13 +8906,13 @@ mod coinbase_binding_tests {
 		active.header.kernel_mmr_size = roots.kernel_mmr_size;
 		batch.save_block_header(&active.header).unwrap();
 		batch.save_block(&active).unwrap();
-		assert_eq!(ext.bitmap_hash().unwrap(), bitmap_hash(0..6, 6));
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), bitmap_hash(0..6, 6));
 		assert_eq!(pmmr::n_leaves(ext.output_pmmr.unpruned_size()).unwrap(), 6);
 
 		// Crossing the boundary in reverse restores branch state, without a
 		// remembered first-seen H-1 hash preventing an alternative legacy branch.
 		ext.rewind(&f.parent, &batch, None).unwrap();
-		assert_eq!(ext.bitmap_hash().unwrap(), f.parent_bitmap_hash);
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), f.parent_bitmap_hash);
 		let tx = transaction(context_id, &mut secp, &f.outputs[..2]);
 		let key = ExtKeychain::derive_key_id(1, 3, 0, 0, 0).unwrap();
 		let alternative_binding = ext
@@ -9981,7 +8945,7 @@ mod coinbase_binding_tests {
 			.validate(context_id, &f.parent.total_kernel_offset, &mut secp)
 			.unwrap();
 		ext.apply_block(&alternative, &header_ext, &batch).unwrap();
-		let roots = ext.roots().unwrap();
+		let roots = ext.roots_in_batch().unwrap();
 		alternative.header.output_root = roots.output_root;
 		alternative.header.range_proof_root = roots.rproof_root;
 		alternative.header.kernel_root = roots.kernel_root;
@@ -10009,7 +8973,7 @@ mod coinbase_binding_tests {
 		);
 		ext.apply_block(&active_other, &header_ext, &batch).unwrap();
 		assert_eq!(other.output_leaf_count, 6);
-		assert_eq!(ext.bitmap_hash().unwrap(), bitmap_hash(2..7, 7));
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), bitmap_hash(2..7, 7));
 		assert_eq!(pmmr::n_leaves(ext.output_pmmr.unpruned_size()).unwrap(), 7);
 	}
 
@@ -10017,7 +8981,7 @@ mod coinbase_binding_tests {
 	fn coinbase_binding_repeated_templates_and_commit_hash_correct_state() {
 		let context_id = 940_004;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 3);
+		let mut f = TxHashSetFixture::new(context_id, &mut secp, 3);
 
 		let tx = transaction(context_id, &mut secp, &f.outputs[..2]);
 		let parent = f.parent.clone();
@@ -10044,10 +9008,12 @@ mod coinbase_binding_tests {
 		let hash = extending(&mut f.headers, &mut f.trees, &mut batch, |pair, batch| {
 			pair.extension
 				.apply_block(&block, pair.header_extension, batch)?;
-			pair.extension.bitmap_hash()
+			pair.extension.bitmap_hash_in_batch()
 		})
 		.unwrap();
 		assert_eq!(hash, bitmap_hash(2..6, 6));
+		assert_eq!(current_bitmap_hash(&f.trees), f.parent_bitmap_hash);
+		batch.commit().unwrap();
 		assert_eq!(current_bitmap_hash(&f.trees), hash);
 	}
 
@@ -10055,13 +9021,13 @@ mod coinbase_binding_tests {
 	fn coinbase_bitmap_hash_excludes_leaves_beyond_the_pmmr_view() {
 		let context_id = 940_007;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 3);
+		let f = TxHashSetFixture::new(context_id, &mut secp, 3);
 		assert_eq!(current_bitmap_hash(&f.trees), bitmap_hash(0..4, 4));
 
 		// Keep the later output in the backend leaf set. The smaller view must
 		// exclude it, even though its bit occupies the same byte as earlier leaves.
 		let size = pmmr::insertion_to_pmmr_index(3).unwrap();
-		let view = ReadonlyPMMR::at(&f.trees.output_pmmr_h.backend, size);
+		let view = ReadonlyPMMR::at(&f.trees.output_backend, size);
 		let hash = unspent_bitmap_hash(
 			view.leaf_idx_iter(0).unwrap(),
 			pmmr::n_leaves(view.unpruned_size()).unwrap(),
@@ -10069,30 +9035,40 @@ mod coinbase_binding_tests {
 		.unwrap();
 		assert_eq!(hash, bitmap_hash(0..3, 3));
 		assert_ne!(hash, f.parent_bitmap_hash);
-		f.trees.output_pmmr_h.size = size;
-		let ext = Extension::new(
+		let batch = f.store.batch_write().unwrap();
+		batch
+			.db
+			.set(mwc_store::Table::STATE, b"output_size", &size)
+			.unwrap();
+		let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+		let ext = Extension::new_in_batch(
 			context_id,
-			&mut f.trees,
+			&mut scoped,
 			Tip::try_from_header(&f.parent).unwrap(),
-		);
-		assert_eq!(ext.bitmap_hash().unwrap(), hash);
+		)
+		.unwrap();
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), hash);
 	}
 
 	#[test]
 	fn coinbase_binding_rejects_changed_parent_bitmap_with_same_header_and_inputs() {
 		let context_id = 940_005;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::new(context_id, &mut secp, 3);
+		let f = TxHashSetFixture::new(context_id, &mut secp, 3);
 
 		let tx = transaction(context_id, &mut secp, &f.outputs[..2]);
 		let batch = f.store.batch_write().unwrap();
-		let mut ext = Extension::new(
+		let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+		let mut ext = Extension::new_in_batch(
 			context_id,
-			&mut f.trees,
+			&mut scoped,
 			Tip::try_from_header(&f.parent).unwrap(),
-		);
-		let header_ext = HeaderExtension::new(
-			PMMR::at(&mut f.headers.backend, f.headers.size),
+		)
+		.unwrap();
+		let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+		let n = headers.unpruned_size().unwrap();
+		let header_ext = HeaderExtension::new_in_batch(
+			PMMR::at(&mut headers, n),
 			Tip::try_from_header(&f.parent).unwrap(),
 		);
 		let binding = ext
@@ -10101,7 +9077,7 @@ mod coinbase_binding_tests {
 		let block = bound_block(context_id, &mut secp, &f.parent, &tx, &binding, 10);
 		// Simulate an incorrect PIBD bitmap: keep the candidate's two inputs
 		// live, but mark a different parent output spent. Header roots stay equal.
-		ext.update_leaf_sets(&[0, 1, 3].into_iter().collect())
+		ext.update_leaf_sets_in_batch(&[0, 1, 3].into_iter().collect())
 			.unwrap();
 		let changed = ext
 			.coinbase_binding_for_template(&f.parent, &tx.body, &header_ext, &batch)
@@ -10110,29 +9086,36 @@ mod coinbase_binding_tests {
 		assert_eq!(binding.prev_hash, changed.prev_hash);
 		assert_eq!(binding.output_leaf_count, changed.output_leaf_count);
 		assert_ne!(binding.bitmap_hash, changed.bitmap_hash);
-		assert_eq!(ext.roots().unwrap().output_root, f.parent.output_root);
-		let sizes = ext.sizes();
+		assert_eq!(
+			ext.roots_in_batch().unwrap().output_root,
+			f.parent.output_root
+		);
+		let sizes = ext.sizes_in_batch();
 		assert!(matches!(
 			ext.apply_block(&block, &header_ext, &batch),
 			Err(Error::InvalidCoinbaseBinding(_))
 		));
-		assert_eq!(ext.sizes(), sizes);
+		assert_eq!(ext.sizes_in_batch(), sizes);
 	}
 
 	#[test]
 	fn coinbase_binding_accepts_empty_parent_and_excludes_candidate_reward() {
 		let context_id = 940_006;
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut f = Fixture::with_outputs(context_id, &mut secp, vec![], 3);
+		let f = TxHashSetFixture::with_outputs(context_id, vec![], 3);
 
 		let batch = f.store.batch_write().unwrap();
-		let mut ext = Extension::new(
+		let mut scoped = TxHashSetTrees::from_batch(&batch, f.store.clone()).unwrap();
+		let mut ext = Extension::new_in_batch(
 			context_id,
-			&mut f.trees,
+			&mut scoped,
 			Tip::try_from_header(&f.parent).unwrap(),
-		);
-		let header_ext = HeaderExtension::new(
-			PMMR::at(&mut f.headers.backend, f.headers.size),
+		)
+		.unwrap();
+		let mut headers = PMMRBackend::temporary_headers(&batch.db).unwrap();
+		let n = headers.unpruned_size().unwrap();
+		let header_ext = HeaderExtension::new_in_batch(
+			PMMR::at(&mut headers, n),
 			Tip::try_from_header(&f.parent).unwrap(),
 		);
 		let binding = ext
@@ -10158,6 +9141,6 @@ mod coinbase_binding_tests {
 			.unwrap();
 		ext.apply_block(&block, &header_ext, &batch).unwrap();
 		assert_eq!(pmmr::n_leaves(ext.output_pmmr.unpruned_size()).unwrap(), 1);
-		assert_eq!(ext.bitmap_hash().unwrap(), bitmap_hash([0], 1));
+		assert_eq!(ext.bitmap_hash_in_batch().unwrap(), bitmap_hash([0], 1));
 	}
 }

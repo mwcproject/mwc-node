@@ -51,7 +51,7 @@ The current message IDs in `p2p/src/msg.rs::Type` are below. Gaps are intentiona
 | 37 | `GetHeadersHashesSegment` |
 | 38 | `OutputHeadersHashesSegment` |
 
-The layouts for message IDs 19, 20 and 23–38, and their shared segment structures, follow the current serializers in [p2p/src/msg.rs](../../p2p/src/msg.rs). The older message layouts remain an early protocol draft and omit some current capability/version-dependent fields, including onion proofs and coinbase-binding openings. Use the Rust `Writeable`/`Readable` implementations and negotiated protocol version for wire compatibility.
+The layouts for message IDs 19, 20 and 23–38, and their shared segment structures, follow the current serializers in [p2p/src/msg.rs](../../p2p/src/msg.rs). The older message layouts remain an early protocol draft and omit some current capability/version-dependent fields, including onion proofs and coinbase-binding openings. Use the Rust `NetworkWriteable`/`NetworkReadable` implementations and negotiated protocol version for wire compatibility.
 
 ### Message structure
 

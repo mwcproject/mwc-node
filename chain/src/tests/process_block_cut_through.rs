@@ -15,7 +15,7 @@
 
 use super::chain_test_helper::build;
 use super::chain_test_helper::{clean_output_dir, genesis_block, init_chain};
-use mwc_chain::{pipe, store::PendingChainOperation, Chain, Options};
+use mwc_chain::{pipe, Chain, Options};
 use mwc_core::core::hash::Hash;
 use mwc_core::core::{block, pmmr, transaction};
 use mwc_core::core::{Block, FeeFields, KernelFeatures, OutputFeatures, Transaction, Weighting};
@@ -135,14 +135,7 @@ fn missing_predecessor_header_returns_orphan() -> Result<(), mwc_chain::Error> {
 		let batch = store.batch_write()?;
 
 		let mut ctx = chain.new_ctx(Options::SKIP_POW, batch, &mut header_pmmr, &mut txhashset)?;
-		let mut state_may_have_changed = false;
-		let res = pipe::process_blocks_series(
-			0,
-			&vec![block],
-			&mut ctx,
-			&mut state_may_have_changed,
-			&mut secp,
-		);
+		let res = pipe::process_blocks_series_in_batch(0, &vec![block], &mut ctx, &mut secp);
 		assert!(matches!(res, Err(mwc_chain::Error::Orphan(_))));
 	}
 
@@ -151,8 +144,8 @@ fn missing_predecessor_header_returns_orphan() -> Result<(), mwc_chain::Error> {
 }
 
 #[test]
-fn state_invalid_block_clears_pending_operation_marker() -> Result<(), mwc_chain::Error> {
-	let chain_dir = ".mwc.state_invalid_block_marker";
+fn state_invalid_block_leaves_chain_unchanged() -> Result<(), mwc_chain::Error> {
+	let chain_dir = ".mwc.state_invalid_block";
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
 	mwc_util::init_test_logger().unwrap();
@@ -164,10 +157,8 @@ fn state_invalid_block_clears_pending_operation_marker() -> Result<(), mwc_chain
 	let genesis = genesis_block(&mut secp, &keychain);
 	let chain = init_chain(&secp, chain_dir, genesis);
 
-	// The header is valid and accepted independently, but the body roots are
-	// deliberately left invalid. This ensures body processing reaches the
-	// stateful txhashset extension without committing a new header extension in
-	// the same pending operation.
+	// Accept the header first so the invalid roots exercise body rollback
+	// independently of the header transaction.
 	let block = build_block(&mut secp, &chain, &keychain, &[], true)?;
 	chain.process_block_header(&block.header, Options::SKIP_POW)?;
 	let old_head = chain.head()?;
@@ -182,14 +173,7 @@ fn state_invalid_block_clears_pending_operation_marker() -> Result<(), mwc_chain
 		.unwrap_err();
 	assert!(matches!(err, mwc_chain::Error::InvalidRoot(_)));
 
-	// extending() discarded the provisional PMMR and child-batch changes, so
-	// this ordinary validation error must neither move HEAD nor retain a marker
-	// that would force full chain reconciliation before the next operation.
 	assert_eq!(chain.head()?, old_head);
-	assert!(chain
-		.get_store_for_tests()
-		.pending_chain_operation()?
-		.is_none());
 
 	clean_output_dir(chain_dir);
 	Ok(())
@@ -332,14 +316,7 @@ fn process_block_cut_through() -> Result<(), mwc_chain::Error> {
 		let batch = store.batch_write()?;
 
 		let mut ctx = chain.new_ctx(Options::NONE, batch, &mut header_pmmr, &mut txhashset)?;
-		let mut state_may_have_changed = false;
-		let res = pipe::process_blocks_series(
-			0,
-			&vec![block],
-			&mut ctx,
-			&mut state_may_have_changed,
-			&mut secp,
-		);
+		let res = pipe::process_blocks_series_in_batch(0, &vec![block], &mut ctx, &mut secp);
 		assert!(matches!(
 			res,
 			Err(mwc_chain::Error::Block(block::Error::Transaction(
@@ -347,47 +324,6 @@ fn process_block_cut_through() -> Result<(), mwc_chain::Error> {
 			)))
 		));
 	}
-
-	clean_output_dir(chain_dir);
-	Ok(())
-}
-
-#[test]
-fn readonly_pmmr_operation_rejects_existing_pending_marker() -> Result<(), mwc_chain::Error> {
-	let chain_dir = ".mwc.readonly_pmmr_existing_marker";
-	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-	global::set_local_nrd_enabled(false);
-	mwc_util::init_test_logger().unwrap();
-	clean_output_dir(chain_dir);
-	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-
-	let keychain =
-		ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)?;
-	let genesis = genesis_block(&mut secp, &keychain);
-	let chain = init_chain(&secp, chain_dir, genesis.clone());
-	let marker = PendingChainOperation::ResetToGenesis;
-
-	chain
-		.get_store_for_tests()
-		.set_pending_chain_operation(&marker)?;
-	let err = build_block(&mut secp, &chain, &keychain, &[], false).unwrap_err();
-	assert!(matches!(
-		err,
-		mwc_chain::Error::Other(ref msg)
-			if msg == "pending chain operation requires chain init recovery"
-	));
-
-	// A non-owner must neither run the readonly PMMR operation nor clear the
-	// existing marker. The next guarded chain access performs recovery.
-	assert_eq!(
-		chain.get_store_for_tests().pending_chain_operation()?,
-		Some(marker)
-	);
-	chain.head()?;
-	assert!(chain
-		.get_store_for_tests()
-		.pending_chain_operation()?
-		.is_none());
 
 	clean_output_dir(chain_dir);
 	Ok(())

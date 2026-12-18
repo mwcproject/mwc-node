@@ -15,27 +15,19 @@
 
 //! Common test functions
 
-use mwc_chain::types::{NoopAdapter, Options};
-use mwc_chain::Chain;
-use mwc_core::consensus;
-use mwc_core::core::hash::Hash;
-use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
-use mwc_core::core::{
-	Block, BlockHeader, BlockSums, Inputs, KernelFeatures, Output, OutputFeatures,
-	OutputIdentifier, Transaction, TxKernel,
+#[path = "common/chain.rs"]
+mod chain;
+pub use self::chain::{
+	add_block, add_some_blocks, init_chain, init_transaction_pool, PoolTestChainAdapter,
 };
-use mwc_core::global;
-use mwc_core::libtx::{reward, ProofBuilder};
-use mwc_core::pow;
-use mwc_crates::chrono::Duration;
+use mwc_core::consensus;
+use mwc_core::core::{Block, BlockHeader, KernelFeatures, OutputFeatures, Transaction, TxKernel};
+use mwc_core::libtx::ProofBuilder;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
-use mwc_keychain::{BlindingFactor, ExtKeychain, ExtKeychainPath, Keychain};
-use mwc_pool::types::*;
-use mwc_pool::TransactionPool;
-use std::collections::HashSet;
+use mwc_keychain::{BlindingFactor, ExtKeychain, Keychain};
+use mwc_pool::types::{PoolError, TxSource};
 use std::convert::TryInto;
 use std::fs;
-use std::sync::Arc;
 
 #[allow(unused_macros)]
 macro_rules! submit_to_pool {
@@ -59,263 +51,13 @@ pub(crate) use submit_to_pool;
 #[allow(unused_imports)]
 pub use mwc_core::libtx::build;
 
-/// Build genesis block with reward (non-empty, like we have in mainnet).
-pub fn genesis_block<K>(keychain: &K) -> Block
-where
-	K: Keychain,
-{
-	let key_id = ExtKeychain::derive_key_id(1, 0, 0, 0, 0).unwrap();
+fn lock_height_error(_: mwc_chain::Error) -> PoolError {
+	PoolError::ImmatureTransaction
+}
+
+pub fn genesis_block<K: Keychain>(keychain: &K) -> Block {
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-	// Genesis has no parent binding context and does not include an opening.
-	let (output, kernel, _) = reward::output_s2c(
-		0,
-		keychain,
-		&ProofBuilder::new(&secp, keychain).unwrap(),
-		&key_id,
-		0,
-		0,
-		&mut secp,
-		Hash::default(),
-	)
-	.unwrap();
-
-	let mut genesis = global::get_genesis_block(&secp, 0)
-		.expect("testing genesis must be available")
-		.with_reward(output, kernel)
-		.expect("genesis block body must be empty before reward");
-	set_genesis_mmr_roots(&mut genesis);
-
-	let context_id = genesis.header.pow.proof.context_id;
-	let difficulty = genesis.header.pow.total_difficulty;
-	pow::pow_size(
-		context_id,
-		&mut genesis.header,
-		difficulty,
-		global::proofsize(context_id),
-		global::min_edge_bits(context_id),
-	)
-	.expect("testing genesis PoW must be mineable");
-
-	genesis
-}
-
-fn set_genesis_mmr_roots(genesis: &mut Block) {
-	let context_id = genesis.header.pow.proof.context_id;
-
-	let mut output_backend = VecBackend::new(context_id);
-	let mut output_pmmr = PMMR::new(&mut output_backend);
-	for output in genesis.outputs() {
-		output_pmmr.push(&output.identifier()).unwrap();
-	}
-	genesis.header.output_mmr_size = output_pmmr.size();
-	genesis.header.output_root = output_pmmr.root().unwrap();
-
-	let mut rproof_backend = VecBackend::new(context_id);
-	let mut rproof_pmmr = PMMR::new(&mut rproof_backend);
-	for output in genesis.outputs() {
-		rproof_pmmr.push(&output.proof()).unwrap();
-	}
-	genesis.header.range_proof_root = rproof_pmmr.root().unwrap();
-
-	let mut kernel_backend = VecBackend::new(context_id);
-	let mut kernel_pmmr = PMMR::new(&mut kernel_backend);
-	for kernel in genesis.kernels() {
-		kernel_pmmr.push(kernel).unwrap();
-	}
-	genesis.header.kernel_mmr_size = kernel_pmmr.size();
-	genesis.header.kernel_root = kernel_pmmr.root().unwrap();
-}
-
-pub fn init_chain(secp: &Secp256k1, dir_name: &str, genesis: Block) -> Chain {
-	Chain::init(
-		secp,
-		0,
-		dir_name.to_string(),
-		Arc::new(NoopAdapter {}),
-		genesis,
-		pow::verify_size,
-		false,
-		HashSet::new(),
-		None,
-		None,
-		false,
-	)
-	.unwrap()
-}
-
-pub fn add_some_blocks<K>(secp: &mut Secp256k1, chain: &Chain, count: u64, keychain: &K)
-where
-	K: Keychain,
-{
-	for _ in 0..count {
-		add_block(secp, chain, &[], keychain);
-	}
-}
-
-pub fn add_block<K>(secp: &mut Secp256k1, chain: &Chain, txs: &[Transaction], keychain: &K)
-where
-	K: Keychain,
-{
-	let prev = chain.head_header().unwrap();
-	let height = prev.height + 1;
-	let mut cache_values = consensus::DifficultyCache::new();
-	let next_header_info = consensus::next_difficulty(
-		0,
-		height,
-		chain.difficulty_iter().unwrap(),
-		&mut cache_values,
-	)
-	.unwrap();
-	let fee = txs.iter().map(|x| x.fee().unwrap()).sum();
-	let key_id = ExtKeychainPath::new(1, height as u32, 0, 0, 0)
-		.unwrap()
-		.to_identifier()
-		.unwrap();
-	let aggregate = mwc_core::core::transaction::aggregate(0, txs, secp).unwrap();
-	let binding = chain
-		.coinbase_binding_for_template(secp, &prev, &aggregate.body)
-		.unwrap();
-	let builder = ProofBuilder::new(secp, keychain).unwrap();
-	let (output, kernel, opening) = reward::output_s2c(
-		0,
-		keychain,
-		&builder,
-		&key_id,
-		fee,
-		height,
-		secp,
-		binding.digest().unwrap(),
-	)
-	.unwrap();
-	let reward = (output, kernel);
-
-	let mut block = Block::new(
-		0,
-		&prev,
-		txs,
-		next_header_info.clone().difficulty,
-		reward,
-		secp,
-	)
-	.unwrap();
-
-	block.coinbase_opening = consensus::is_coinbase_binding_enabled(0, height).then_some(opening);
-
-	block.header.timestamp = prev.timestamp + Duration::seconds(60);
-	block.header.pow.secondary_scaling = next_header_info.secondary_scaling;
-
-	chain.set_txhashset_roots(secp, &mut block).unwrap();
-
-	let edge_bits = global::min_edge_bits(0);
-	block.header.pow.proof.edge_bits = edge_bits;
-	pow::pow_size(
-		0,
-		&mut block.header,
-		next_header_info.difficulty,
-		global::proofsize(0),
-		edge_bits,
-	)
-	.unwrap();
-
-	chain
-		.process_block(secp, block, Options::NONE, std::collections::HashSet::new())
-		.unwrap();
-}
-
-#[derive(Clone)]
-pub struct ChainAdapter {
-	pub chain: Arc<Chain>,
-}
-
-impl BlockChain for ChainAdapter {
-	fn verify_tx_not_confirmed(&self, tx: &Transaction) -> Result<(), PoolError> {
-		if self
-			.chain
-			.has_mined_kernel(tx)
-			.map_err(|e| PoolError::Other(format!("failed to check mined kernels, {}", e)))?
-		{
-			return Err(PoolError::TransactionAlreadyConfirmed);
-		}
-		Ok(())
-	}
-
-	fn chain_head(&self) -> Result<BlockHeader, PoolError> {
-		self.chain
-			.head_header()
-			.map_err(|e| PoolError::Other(format!("failed to get chain head, {}", e)))
-	}
-
-	fn get_block_header(&self, hash: &Hash) -> Result<BlockHeader, PoolError> {
-		self.chain
-			.get_block_header(hash)
-			.map_err(|e| PoolError::Other(format!("failed to get block header, {}", e)))
-	}
-
-	fn get_block_sums(&self, hash: &Hash) -> Result<BlockSums, PoolError> {
-		self.chain
-			.get_block_sums(hash)
-			.map_err(|e| PoolError::Other(format!("failed to get block sums, {}", e)))
-	}
-
-	fn validate_tx(&self, tx: &Transaction) -> Result<(), PoolError> {
-		self.chain.validate_tx(tx).map_err(|e| match e {
-			mwc_chain::Error::Transaction(txe) => txe.into(),
-			mwc_chain::Error::NRDRelativeHeight => PoolError::NRDKernelRelativeHeight,
-			_ => PoolError::Other("failed to validate tx".into()),
-		})
-	}
-
-	fn validate_outputs(&self, outputs: &[Output]) -> Result<(), PoolError> {
-		self.chain.validate_outputs(outputs).map_err(|e| match e {
-			mwc_chain::Error::DuplicateCommitment(_) => PoolError::DuplicateCommitment,
-			_ => PoolError::Other(format!("failed to validate outputs, {}", e)),
-		})
-	}
-
-	fn validate_inputs(&self, inputs: &Inputs) -> Result<Vec<OutputIdentifier>, PoolError> {
-		self.chain
-			.validate_inputs(inputs)
-			.map(|outputs| outputs.into_iter().map(|(out, _)| out).collect::<Vec<_>>())
-			.map_err(|_| PoolError::Other("failed to validate inputs".into()))
-	}
-
-	fn verify_coinbase_maturity(&self, inputs: &Inputs) -> Result<(), PoolError> {
-		self.chain
-			.verify_coinbase_maturity(inputs)
-			.map_err(|e| match e {
-				mwc_chain::Error::ImmatureCoinbase => PoolError::ImmatureCoinbase,
-				_ => PoolError::Other(format!("failed to verify coinbase maturity, {}", e)),
-			})
-	}
-
-	fn verify_tx_lock_height(&self, tx: &Transaction) -> Result<(), PoolError> {
-		self.chain
-			.verify_tx_lock_height(tx)
-			.map_err(|_| PoolError::ImmatureTransaction)
-	}
-	fn replay_attack_check(&self, tx: &Transaction) -> Result<(), PoolError> {
-		self.chain.replay_attack_check(tx).map_err(|e| {
-			PoolError::DuplicateKernelOrDuplicateSpent(format!("Replay attack detected, {}", e))
-		})
-	}
-}
-
-pub fn init_transaction_pool<B>(chain: Arc<B>) -> TransactionPool<B, NoopPoolAdapter>
-where
-	B: BlockChain,
-{
-	TransactionPool::new(
-		0,
-		PoolConfig {
-			tx_fee_base: default_tx_fee_base(),
-			reorg_cache_timeout: 1_440,
-			max_pool_size: 50,
-			max_stempool_size: 50,
-			mineable_max_weight: 10_000,
-		},
-		chain.clone(),
-		Arc::new(NoopPoolAdapter {}),
-	)
+	chain::pool_genesis(&mut secp, keychain)
 }
 
 pub fn test_transaction_spending_coinbase<K>(

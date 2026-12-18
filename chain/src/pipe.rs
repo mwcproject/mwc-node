@@ -36,7 +36,6 @@ use mwc_crates::num_cpus;
 use mwc_crates::parking_lot::{RecursiveRwLock, RecursiveRwLockWriteGuard};
 use mwc_crates::secp::pedersen::Commitment;
 use mwc_crates::secp::Secp256k1;
-use mwc_store::Error::NotFoundErr;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::iter::FromIterator;
@@ -53,7 +52,7 @@ pub struct BlockContext<'a> {
 	/// The active txhashset (rewindable MMRs) to use for block processing.
 	pub txhashset: &'a mut txhashset::TxHashSet,
 	/// The active header MMR handle.
-	pub header_pmmr: &'a mut txhashset::PMMRHandle<BlockHeader>,
+	pub header_pmmr: &'a mut txhashset::HeaderPMMR<'static>,
 	/// The active batch to use for block processing.
 	pub batch: store::Batch<'a>,
 	pub(crate) difficulty_cache: RecursiveRwLockWriteGuard<'a, DifficultyCache>,
@@ -140,18 +139,18 @@ pub fn validate_header_hash(context_id: u32, hash: &Hash) -> Result<(), Error> {
 // If this block has greater total difficulty than treat as unknown in current context.
 // If it matches current chain head (latest or previous hash) then we know about it.
 // If it exists in the local db then we know about it.
-fn check_known(
+fn check_known_in_batch(
 	context_id: u32,
 	header: &BlockHeader,
 	head: &Tip,
 	ctx: &BlockContext<'_>,
 ) -> Result<KnownStatus, Error> {
 	if header.total_difficulty() <= head.total_difficulty {
-		let status = check_known_head(context_id, header, head, ctx)?;
+		let status = check_known_head_in_batch(context_id, header, head, ctx)?;
 		if status.is_known() {
 			return Ok(status);
 		}
-		return check_known_store(context_id, header, head, ctx);
+		return check_known_store_in_batch(context_id, header, head, ctx);
 	}
 	Ok(KnownStatus::Unknown)
 }
@@ -162,7 +161,7 @@ fn check_known(
 /// Hash equality alone is insufficient before PoW validation because header
 /// hash mode serializes only the proof. An exact stored header with more work
 /// than `header_head` is deliberately reported as unknown so it can be
-/// reapplied after a reset or recovery.
+/// reapplied after a reset.
 pub(crate) fn is_exact_known_header(
 	context_id: u32,
 	header: &BlockHeader,
@@ -187,12 +186,12 @@ fn matches_stored_header(
 			}
 			Ok(true)
 		}
-		Err(NotFoundErr(_)) => Ok(false),
+		Err(mwc_store::Error::NotFoundErr(_)) => Ok(false),
 		Err(e) => Err(Error::StoreErr(e, "pipe get exact known header".to_owned())),
 	}
 }
 
-/// Check the outputs of this block against spent outputs in the LMDB within the
+/// Check the outputs of this block against spent outputs in the MDBX within the
 /// replay window (half the cut-through horizon). Older duplicates are accepted
 /// consistently, including by archive nodes that still retain their historical
 /// spent-commitment entries.
@@ -237,7 +236,7 @@ pub fn check_against_spent_output(
 	// not promise pre-PIBD history or coverage of old retained forks. Subsequent
 	// block validation adds canonical and fork records incrementally. Missing
 	// historical coverage must not trigger chain resets because it can also occur
-	// during synchronization, recovery, and reorgs.
+	// during synchronization and reorgs.
 	if !batch.is_spent_commitment_record_index_complete()? {
 		return Err(Error::SpentCommitmentIndexIncomplete);
 	}
@@ -333,7 +332,7 @@ fn validate_pow_only(
 	Ok(())
 }
 
-fn validate_pow_batch_parallel(
+fn validate_header_pow_parallel_in_batch(
 	context_id: u32,
 	headers: &[BlockHeader],
 	ctx: &BlockContext<'_>,
@@ -470,7 +469,7 @@ fn validate_header_against_prev(
 
 	// Consensus validation only requires strict timestamp progression. The
 	// max-future timestamp check is local wall-clock based, so it belongs in
-	// UntrustedBlockHeader::read as a peer-broadcast admission rule instead of
+	// UntrustedBlockHeader::read_network as a peer-broadcast admission rule instead of
 	// here in deterministic chain validation.
 	if header.timestamp <= prev.timestamp {
 		// prevent time warp attacks and some timestamp manipulations by forcing strict
@@ -546,11 +545,10 @@ fn validate_header_difficulty(
 /// Runs the block processing pipeline, including validation and finding a
 /// place for the new block in the chain.
 /// Returns new head if chain head updated and the "fork point" rewound to when processing the new block.
-pub fn process_blocks_series(
+pub fn process_blocks_series_in_batch(
 	context_id: u32,
 	blocks: &[Block],
 	ctx: &mut BlockContext<'_>,
-	state_may_have_changed: &mut bool,
 	secp: &mut Secp256k1,
 ) -> Result<(Option<Tip>, BlockHeader), Error> {
 	debug_assert!(!blocks.is_empty());
@@ -620,11 +618,11 @@ pub fn process_blocks_series(
 		// Process the header for the block.
 		// Note: We still want to process the full block if we have seen this header before
 		// as we may have processed it "header first" and not yet processed the full block.
-		process_block_header(context_id, &b.header, ctx, state_may_have_changed)?;
+		process_block_header_in_batch(context_id, &b.header, ctx)?;
 
 		// Validate the block itself, make sure it is internally consistent.
 		// Use the verifier_cache for verifying rangeproofs and kernel signatures.
-		validate_block(context_id, b, ctx, secp)?;
+		validate_block_in_batch(context_id, b, ctx, secp)?;
 	}
 
 	// Treat a known full block as duplicate only after the incoming block has
@@ -684,7 +682,7 @@ pub fn process_blocks_series(
 			// The fork rewind left the temporary header PMMR at the first parent.
 			// Later bodies need the preceding headers for coinbase maturity checks.
 			if b.header.height < last_block.header.height {
-				ext.header_extension.apply_header(&b.header)?;
+				ext.header_extension.apply_header_in_batch(&b.header)?;
 			}
 			let block_hash = b.hash(context_id)?;
 			retained_spent_indexes.push((
@@ -706,20 +704,11 @@ pub fn process_blocks_series(
 		// same commit/rollback decision for the whole series. Intermediate fork
 		// blocks can be lower work than the old head while the last block wins.
 		if !series_has_more_work {
-			ext.extension.force_rollback();
+			ext.extension.force_rollback_in_batch();
 		}
 
 		Ok(fork_point)
 	})?;
-	// A successful higher-work extension has committed its child batch and
-	// synchronized the body PMMRs. Any later error requires reconciliation.
-	// Ordinary pre-sync extension errors have already discarded their provisional
-	// PMMR changes. Sync-stage and discard failures are explicitly classified as
-	// recovery-worthy by their error variants.
-	if series_has_more_work {
-		*state_may_have_changed = true;
-	}
-
 	// Add the validated block to the db.
 	// Note we do this in the outer batch, not the child batch from the extension
 	// as we only commit the child batch if the extension increases total work.
@@ -741,7 +730,7 @@ pub fn process_blocks_series(
 	// If we have no "tail" then set it now.
 	match ctx.batch.tail() {
 		Ok(_) => {}
-		Err(NotFoundErr(_)) => {
+		Err(mwc_store::Error::NotFoundErr(_)) => {
 			update_body_tail(&first_block.header, &ctx.batch)?;
 		}
 		Err(e) => return Err(Error::StoreErr(e, "pipe read body tail".to_owned())),
@@ -773,7 +762,7 @@ pub fn replay_attack_check(
 	};
 
 	if b.header.height > height_limit && global::is_replay_protection_enabled() {
-		let replay_tip_height = ext.extension.head().height;
+		let replay_tip_height = ext.extension.head_in_batch().height;
 		if replay_tip_height.checked_add(1) != Some(b.header.height) {
 			return Err(Error::InvalidBlockHeight);
 		}
@@ -791,10 +780,10 @@ pub fn replay_attack_check(
 
 /// Check for a duplicate batch under the header PMMR read lock. The caller
 /// validates all context IDs before we hash any headers.
-pub(crate) fn is_known_header_batch(
+pub(crate) fn are_headers_known(
 	context_id: u32,
 	headers: &[BlockHeader],
-	header_pmmr: &txhashset::PMMRHandle<BlockHeader>,
+	header_pmmr: &txhashset::HeaderPMMR<'_>,
 	batch: &store::Batch<'_>,
 ) -> Result<bool, Error> {
 	let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
@@ -830,7 +819,7 @@ pub(crate) fn is_known_header_batch(
 /// This is only used during header sync.
 /// Will update header_head locally if this batch of headers increases total work.
 /// Returns true if at least one header was newly stored, including on a losing fork.
-pub fn process_block_headers(
+pub fn process_block_headers_in_batch(
 	context_id: u32,
 	headers: &[BlockHeader],
 	ctx: &mut BlockContext<'_>,
@@ -899,7 +888,7 @@ pub fn process_block_headers(
 			})?;
 			// Keep the just-validated header in the rolling cache so the next
 			// header in this contiguous batch does not re-read the same
-			// previous-header window from LMDB.
+			// previous-header window from MDBX.
 			batch_difficulty_cache
 				.push_rolling_header(HeaderDifficultyInfo::new(
 					header.height,
@@ -915,7 +904,7 @@ pub fn process_block_headers(
 		prev = header.clone();
 	}
 
-	validate_pow_batch_parallel(context_id, headers, ctx)?;
+	validate_header_pow_parallel_in_batch(context_id, headers, ctx)?;
 
 	for header in headers {
 		add_block_header(header, &ctx.batch)?;
@@ -931,7 +920,7 @@ pub fn process_block_headers(
 			let last_tip = Tip::try_from_header(last_header)?;
 			update_header_head(&last_tip, &batch)?;
 		} else {
-			ext.force_rollback();
+			ext.force_rollback_in_batch();
 		}
 		Ok(has_new_headers)
 	})
@@ -967,11 +956,10 @@ fn validate_header_batch_contiguous(context_id: u32, headers: &[BlockHeader]) ->
 /// increases the total work relative to header_head.
 /// Note: In contrast to processing a full block we treat "already known" as success
 /// to allow processing to continue (for header itself).
-pub fn process_block_header(
+pub fn process_block_header_in_batch(
 	context_id: u32,
 	header: &BlockHeader,
 	ctx: &mut BlockContext<'_>,
-	state_may_have_changed: &mut bool,
 ) -> Result<(), Error> {
 	validate_header_context_id(context_id, header)?;
 
@@ -984,7 +972,7 @@ pub fn process_block_header(
 	// Note: "already known" in this context is success so subsequent processing can continue.
 	let head = ctx.batch.head()?;
 	let header_head = ctx.batch.header_head()?;
-	if check_known(context_id, header, &head, ctx)?.is_known()
+	if check_known_in_batch(context_id, header, &head, ctx)?.is_known()
 		&& !has_more_work(header, &header_head)
 	{
 		return Ok(());
@@ -1017,29 +1005,20 @@ pub fn process_block_header(
 	}
 
 	// We want to validate this individual header before applying it to our header PMMR.
-	validate_header(context_id, header, ctx)?;
+	validate_header_in_batch(context_id, header, ctx)?;
 
 	// Apply the header to the header PMMR, making sure we put the extension in the correct state
 	// based on previous header first.
 	let improves_header_head = has_more_work(header, &header_head);
 	txhashset::header_extending(&mut ctx.header_pmmr, &mut ctx.batch, |ext, batch| {
 		rewind_and_apply_header_fork(context_id, &prev_header, ext, batch)?;
-		ext.validate_root(header)?;
-		ext.apply_header(header)?;
+		ext.validate_root_in_batch(header)?;
+		ext.apply_header_in_batch(header)?;
 		if !improves_header_head {
-			ext.force_rollback();
+			ext.force_rollback_in_batch();
 		}
 		Ok(())
 	})?;
-	// A successful higher-work extension has committed its child batch and
-	// synchronized the header PMMR. Any later error requires reconciliation.
-	// Ordinary pre-sync extension errors have already discarded their provisional
-	// PMMR changes. Sync-stage and discard failures are explicitly classified as
-	// recovery-worthy by their error variants.
-	if improves_header_head {
-		*state_may_have_changed = true;
-	}
-
 	// Add this new block header to the db.
 	add_block_header(header, &ctx.batch)?;
 
@@ -1052,7 +1031,7 @@ pub fn process_block_header(
 
 /// Quick check to reject recently handled blocks.
 /// Checks against last_block_h and prev_block_h of the chain head.
-fn check_known_head(
+fn check_known_head_in_batch(
 	context_id: u32,
 	header: &BlockHeader,
 	head: &Tip,
@@ -1076,7 +1055,7 @@ fn check_known_head(
 }
 
 // Check if this block is in the store already.
-fn check_known_store(
+fn check_known_store_in_batch(
 	context_id: u32,
 	header: &BlockHeader,
 	head: &Tip,
@@ -1121,7 +1100,7 @@ fn check_known_exact_full_block(
 	let bh = block.hash(context_id)?;
 	let existing = match batch.get_block(&bh) {
 		Ok(existing) => existing,
-		Err(NotFoundErr(_)) => return Ok(KnownStatus::Unknown),
+		Err(mwc_store::Error::NotFoundErr(_)) => return Ok(KnownStatus::Unknown),
 		Err(e) => return Err(Error::StoreErr(e, "pipe get known full block".to_owned())),
 	};
 	if existing.header != block.header {
@@ -1192,7 +1171,7 @@ fn check_known_full_blocks(
 fn prev_header_store(header: &BlockHeader, batch: &store::Batch<'_>) -> Result<BlockHeader, Error> {
 	match batch.get_previous_header(header) {
 		Ok(prev) => Ok(prev),
-		Err(NotFoundErr(_)) => Err(Error::Orphan(format!(
+		Err(mwc_store::Error::NotFoundErr(_)) => Err(Error::Orphan(format!(
 			"previous header {} not found",
 			header.prev_hash
 		))),
@@ -1203,7 +1182,7 @@ fn prev_header_store(header: &BlockHeader, batch: &store::Batch<'_>) -> Result<B
 /// First level of block validation that only needs to act on the block header
 /// to make it as cheap as possible. The different validations are also
 /// arranged by order of cost to have as little DoS surface as possible.
-fn validate_header(
+fn validate_header_in_batch(
 	context_id: u32,
 	header: &BlockHeader,
 	ctx: &mut BlockContext<'_>,
@@ -1251,7 +1230,7 @@ fn validate_header(
 	Ok(())
 }
 
-fn validate_block(
+fn validate_block_in_batch(
 	context_id: u32,
 	block: &Block,
 	ctx: &mut BlockContext<'_>,
@@ -1280,7 +1259,7 @@ fn verify_coinbase_maturity(
 	let extension = &ext.extension;
 	let header_extension = &ext.header_extension;
 	extension
-		.utxo_view(header_extension)
+		.utxo_view_in_batch(header_extension)
 		.verify_coinbase_maturity(context_id, &block.inputs(), block.header.height, batch)
 }
 
@@ -1322,8 +1301,8 @@ fn apply_block_to_txhashset(
 	let spent_records = ext
 		.extension
 		.apply_block(block, ext.header_extension, batch)?;
-	ext.extension.validate_roots(&block.header)?;
-	ext.extension.validate_sizes(&block.header)?;
+	ext.extension.validate_roots_in_batch(&block.header)?;
+	ext.extension.validate_sizes_in_batch(&block.header)?;
 	Ok(spent_records)
 }
 
@@ -1387,54 +1366,14 @@ pub fn rewind_and_apply_header_fork(
 	ext: &mut txhashset::HeaderExtension<'_>,
 	batch: &store::Batch<'_>,
 ) -> Result<(), Error> {
-	rewind_and_apply_header_fork_impl(context_id, header, ext, batch, None)
-}
-
-/// Rewind the header PMMR to an authoritative persisted header during
-/// incomplete-operation recovery.
-///
-/// Unlike the normal path, membership is compared directly against PMMR data
-/// after `authenticate_header` binds every complete persisted header to its
-/// proof. The speculative PMMR suffix being discarded may have no BlockHeader
-/// records because its enclosing DB transaction never committed. Persisted
-/// ancestry is also not re-evaluated against the mutable denylist during this
-/// durability repair.
-pub(crate) fn rewind_and_apply_header_fork_for_recovery(
-	context_id: u32,
-	header: &BlockHeader,
-	ext: &mut txhashset::HeaderExtension<'_>,
-	batch: &store::Batch<'_>,
-	authenticate_header: &dyn Fn(&BlockHeader) -> Result<(), Error>,
-) -> Result<(), Error> {
-	rewind_and_apply_header_fork_impl(context_id, header, ext, batch, Some(authenticate_header))
-}
-
-fn rewind_and_apply_header_fork_impl(
-	context_id: u32,
-	header: &BlockHeader,
-	ext: &mut txhashset::HeaderExtension<'_>,
-	batch: &store::Batch<'_>,
-	recovery_authenticator: Option<&dyn Fn(&BlockHeader) -> Result<(), Error>>,
-) -> Result<(), Error> {
 	let mut fork_headers = vec![];
 	let mut current = header.clone();
 	let mut visited = HashSet::new();
 	loop {
-		// HeaderEntry and the indexed PMMR leaf hash do not commit to every
-		// BlockHeader field. Recovery must therefore cryptographically bind the
-		// complete persisted header to its proof before trusting a PMMR match.
-		if let Some(authenticate_header) = recovery_authenticator {
-			authenticate_header(&current)?;
-		}
-
 		// A header already represented by the current PMMR was accepted earlier
 		// and is the fork point. Do not re-evaluate it or its ancestors against the
 		// mutable denylist; only fork headers appended below use the current list.
-		let on_current_chain = if recovery_authenticator.is_some() {
-			ext.is_persisted_header_on_current_chain(&current)?
-		} else {
-			ext.is_header_on_current_chain(&current, batch)?
-		};
+		let on_current_chain = ext.is_header_on_current_chain(&current, batch)?;
 		if on_current_chain {
 			break;
 		}
@@ -1458,11 +1397,9 @@ fn rewind_and_apply_header_fork_impl(
 	let forked_header = current;
 
 	// Rewind the txhashset state back to the block where we forked from the most work chain.
-	ext.rewind(&forked_header)?;
+	ext.rewind_in_batch(&forked_header)?;
 
-	let invalid_block_hashes = if recovery_authenticator.is_some() {
-		HashSet::new()
-	} else {
+	let invalid_block_hashes = {
 		let invalid_hashes = INVALID_BLOCK_HASHES.read();
 		if let Some(blocked_hashes) = invalid_hashes.get(&context_id) {
 			blocked_hashes.clone()
@@ -1473,9 +1410,6 @@ fn rewind_and_apply_header_fork_impl(
 
 	// Re-apply all headers on this fork.
 	for header in fork_headers {
-		// Recheck the denylist and header-MMR linkage while reapplying. Normal
-		// operation relies on admission-time PoW validation; recovery repeated PoW
-		// authentication above before adding this header to fork_headers.
 		let header_hash = header.hash(context_id)?;
 		if invalid_block_hashes.contains(&header_hash) {
 			return Err(Error::Block(block::Error::Other(
@@ -1483,8 +1417,8 @@ fn rewind_and_apply_header_fork_impl(
 			)));
 		}
 
-		ext.validate_root(&header)?;
-		ext.apply_header(&header)?;
+		ext.validate_root_in_batch(&header)?;
+		ext.apply_header_in_batch(&header)?;
 	}
 
 	Ok(())
@@ -1502,56 +1436,11 @@ pub fn rewind_and_apply_fork(
 	batch: &store::Batch<'_>,
 	secp: &Secp256k1,
 ) -> Result<(BlockHeader, Vec<Hash>), Error> {
-	rewind_and_apply_fork_impl(context_id, header, ext, batch, secp, None)
-}
-
-/// Reconcile body PMMR state to an authoritative durable body head.
-///
-/// The header traversal used as a temporary body-fork index authenticates
-/// persisted ancestry but deliberately ignores the mutable denylist. This must
-/// remain restricted to incomplete-operation recovery; peer admission and
-/// explicit bad-block rewinds use [`rewind_and_apply_fork`].
-pub(crate) fn rewind_and_apply_fork_for_recovery(
-	context_id: u32,
-	header: &BlockHeader,
-	ext: &mut txhashset::ExtensionPair<'_>,
-	batch: &store::Batch<'_>,
-	secp: &Secp256k1,
-	authenticate_header: &dyn Fn(&BlockHeader) -> Result<(), Error>,
-) -> Result<(BlockHeader, Vec<Hash>), Error> {
-	rewind_and_apply_fork_impl(
-		context_id,
-		header,
-		ext,
-		batch,
-		secp,
-		Some(authenticate_header),
-	)
-}
-
-fn rewind_and_apply_fork_impl(
-	context_id: u32,
-	header: &BlockHeader,
-	ext: &mut txhashset::ExtensionPair<'_>,
-	batch: &store::Batch<'_>,
-	secp: &Secp256k1,
-	recovery_authenticator: Option<&dyn Fn(&BlockHeader) -> Result<(), Error>>,
-) -> Result<(BlockHeader, Vec<Hash>), Error> {
 	let extension = &mut ext.extension;
 	let header_extension = &mut ext.header_extension;
 
 	// Prepare the header MMR.
-	if let Some(authenticate_header) = recovery_authenticator {
-		rewind_and_apply_header_fork_for_recovery(
-			context_id,
-			header,
-			header_extension,
-			batch,
-			authenticate_header,
-		)?;
-	} else {
-		rewind_and_apply_header_fork(context_id, header, header_extension, batch)?;
-	}
+	rewind_and_apply_header_fork(context_id, header, header_extension, batch)?;
 
 	// Rewind the txhashset extension back to common ancestor based on header MMR.
 	let mut current = batch.head_header()?;
@@ -1648,7 +1537,7 @@ fn validate_utxo(
 	let extension = &ext.extension;
 	let header_extension = &ext.header_extension;
 	extension
-		.utxo_view(header_extension)
+		.utxo_view_in_batch(header_extension)
 		.validate_block(block, batch)
 }
 
@@ -1737,9 +1626,7 @@ mod tests {
 
 	#[test]
 	fn incomplete_coinbase_block_is_bad_data() {
-		use mwc_core::ser::ProtocolVersion;
 		use mwc_crates::secp::s2c::Opening;
-		use mwc_store::types::VariableSizeMetadataValidation;
 
 		const CONTEXT: u32 = 2_984_100;
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
@@ -1747,18 +1634,10 @@ mod tests {
 
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
 		let path = dir.path().to_str().unwrap().to_owned();
-		let store = Arc::new(store::ChainStore::new(CONTEXT, &path).unwrap());
+		let store = Arc::new(store::ChainStateStore::new(CONTEXT, &path).unwrap());
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let mut trees = txhashset::TxHashSet::open(path, store.clone(), None, &secp).unwrap();
-		let mut headers = txhashset::PMMRHandle::<BlockHeader>::new(
-			dir.path().join("headers"),
-			false,
-			ProtocolVersion(1),
-			CONTEXT,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
+		let mut trees = txhashset::TxHashSet::open(store.clone());
+		let mut headers = txhashset::HeaderPMMR::new(&store);
 		let difficulty = RecursiveRwLock::new(DifficultyCache::new());
 		let batch = store.batch_write().unwrap();
 		let mut parent = BlockHeader::default(CONTEXT);
@@ -1777,7 +1656,7 @@ mod tests {
 		incomplete.header.prev_hash = parent.hash(CONTEXT).unwrap();
 		// This body also fails ordinary coinbase validation. Report the missing
 		// opening first; both errors are bad block data.
-		let err = validate_block(CONTEXT, &incomplete, &mut ctx, &mut secp).unwrap_err();
+		let err = validate_block_in_batch(CONTEXT, &incomplete, &mut ctx, &mut secp).unwrap_err();
 		assert!(matches!(err, Error::BlockMissCoinbaseOpening));
 		assert!(err.is_bad_data());
 		let bytes = mwc_util::from_hex(
@@ -1785,7 +1664,7 @@ mod tests {
 		)
 		.unwrap();
 		incomplete.coinbase_opening = Some(Opening::from_slice(&secp, &bytes).unwrap());
-		let err = validate_block(CONTEXT, &incomplete, &mut ctx, &mut secp).unwrap_err();
+		let err = validate_block_in_batch(CONTEXT, &incomplete, &mut ctx, &mut secp).unwrap_err();
 		assert!(matches!(err, Error::Block(_)));
 		assert!(err.is_bad_data());
 	}
@@ -1798,7 +1677,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let chain_store = store::ChainStore::new(0, &chain_dir).unwrap();
+		let chain_store = store::ChainStateStore::new(0, &chain_dir).unwrap();
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 
 		let mut first = Block::default(0);

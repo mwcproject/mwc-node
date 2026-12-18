@@ -8,15 +8,15 @@ mod fuzz_global;
 
 use mwc_core::core::block::{BlockHeader, UntrustedBlockHeader};
 use mwc_core::ser;
-use mwc_core::ser::{ProtocolVersion, Readable, Reader};
+use mwc_core::ser::{NetworkReadable, NetworkReader, ProtocolVersion};
 use mwc_p2p::MAX_BLOCK_HEADERS;
 
 struct FuzzHeaders {
 	_headers: Vec<BlockHeader>,
 }
 
-impl Readable for FuzzHeaders {
-	fn read<R: Reader>(reader: &mut R) -> Result<FuzzHeaders, ser::Error> {
+impl NetworkReadable for FuzzHeaders {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<FuzzHeaders, ser::Error> {
 		let len = reader.read_u16()?;
 		if (len as u32) > MAX_BLOCK_HEADERS {
 			return Err(ser::Error::TooLargeReadErr(format!(
@@ -27,7 +27,7 @@ impl Readable for FuzzHeaders {
 
 		let mut headers = Vec::with_capacity(len as usize);
 		for _ in 0..len {
-			let header = UntrustedBlockHeader::read(reader)?;
+			let header = UntrustedBlockHeader::read_network(reader)?;
 			headers.push(header.into());
 		}
 
@@ -40,5 +40,5 @@ fuzz_target!(|data: &[u8]| {
 	let mut d = data;
 	// it is fuzz test, no error handling expected
 	let _t: Result<FuzzHeaders, ser::Error> =
-		ser::deserialize_strict(&mut d, ProtocolVersion::local_db(), 0, true);
+		ser::deserialize_network_strict(&mut d, ProtocolVersion(1), 0, true);
 });

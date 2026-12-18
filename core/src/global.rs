@@ -46,8 +46,7 @@ use std::collections::HashMap;
 
 /// The default "local" protocol version for this node.
 /// We negotiate compatible versions with each peer via Hand/Shake.
-/// Note: We also use a specific (possible different) protocol version
-/// for both the backend database and MMR data files.
+/// Each structured database record defines its own format version.
 /// NOTE, mwc bump the protocol version to 1000, but in any case so far 1,2,3 are supported.
 /// 3 -> 4 Added extra param (base_fee) for handshake, bumping protocol version for that
 /// 4 -> 5 Added onion identity proof to Hand messages
@@ -652,12 +651,12 @@ mod test {
 	use super::*;
 	use crate::core::Block;
 	use crate::genesis::*;
-	use crate::ser::{BinWriter, Writeable};
+	use crate::ser::{BinNetworkWriter, NetworkWriteable};
 
 	fn test_header_len(genesis: Block) {
 		let mut raw = Vec::<u8>::with_capacity(1_024);
-		let mut writer = BinWriter::new(&mut raw, ProtocolVersion::local(), 0, true);
-		genesis.header.write(&mut writer).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut raw, ProtocolVersion::local(), 0, true);
+		genesis.header.write_network(&mut writer).unwrap();
 		assert_eq!(
 			raw.len(),
 			header_size_bytes(0, genesis.header.pow.edge_bits())

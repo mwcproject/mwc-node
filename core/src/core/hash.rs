@@ -18,7 +18,10 @@
 //! Primary hash function used in the protocol
 //!
 
-use crate::ser::{self, Error, PMMRable, ProtocolVersion, Readable, Reader, Writeable, Writer};
+use crate::ser::{
+	self, DBReadable, DBReader, DBWriteable, DBWriter, Error, NetworkReadable, NetworkReader,
+	NetworkWriteable, NetworkWriter, PMMRable, ProtocolVersion, Reader,
+};
 use mwc_crates::blake2_rfc::blake2b::Blake2b;
 use mwc_crates::byteorder::{BigEndian, ByteOrder};
 use mwc_crates::secp;
@@ -61,10 +64,6 @@ impl PMMRable for Hash {
 
 	fn as_elmt(&self) -> Result<Hash, Error> {
 		Ok(self.clone())
-	}
-
-	fn elmt_size() -> Option<u16> {
-		Some(Hash::LEN as u16)
 	}
 }
 
@@ -164,8 +163,8 @@ impl AsRef<[u8]> for Hash {
 	}
 }
 
-impl Readable for Hash {
-	fn read<R: Reader>(reader: &mut R) -> Result<Hash, ser::Error> {
+impl Hash {
+	pub(super) fn read_fields<R: Reader>(reader: &mut R) -> Result<Hash, ser::Error> {
 		let v = reader.read_fixed_bytes(32)?;
 		let mut a = [0; 32];
 		a.copy_from_slice(&v[..]);
@@ -173,8 +172,26 @@ impl Readable for Hash {
 	}
 }
 
-impl Writeable for Hash {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkReadable for Hash {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Hash, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
+impl DBReadable for Hash {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Hash, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
+impl NetworkWriteable for Hash {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		writer.write_fixed_bytes(&self.0)
+	}
+}
+
+impl DBWriteable for Hash {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_fixed_bytes(&self.0)
 	}
 }
@@ -186,29 +203,29 @@ impl Default for Hash {
 }
 
 /// Serializer that outputs a hash of the serialized object
-pub struct HashWriter {
+pub struct HashNetworkWriter {
 	state: Blake2b,
 	context_id: u32,
 	block_extra: bool,
 }
 
-impl HashWriter {
+impl HashNetworkWriter {
 	/// Build a hash writer for this consensus context.
-	pub fn new(context_id: u32, block_extra: bool) -> HashWriter {
-		HashWriter {
+	pub fn new(context_id: u32, block_extra: bool) -> HashNetworkWriter {
+		HashNetworkWriter {
 			state: Blake2b::new(32),
 			context_id,
 			block_extra,
 		}
 	}
 
-	/// Consume the `HashWriter`, outputting its current hash into a 32-byte
+	/// Consume the `HashNetworkWriter`, outputting its current hash into a 32-byte
 	/// array
 	pub fn finalize(self, output: &mut [u8]) {
 		output.copy_from_slice(self.state.finalize().as_bytes());
 	}
 
-	/// Consume the `HashWriter`, outputting a `Hash` corresponding to its
+	/// Consume the `HashNetworkWriter`, outputting a `Hash` corresponding to its
 	/// current state
 	pub fn into_hash(self) -> Hash {
 		let mut res = [0; 32];
@@ -217,11 +234,17 @@ impl HashWriter {
 	}
 }
 
-impl ser::Writer for HashWriter {
+impl ser::NetworkWriter for HashNetworkWriter {
+	fn protocol_version(&self) -> ProtocolVersion {
+		ProtocolVersion::local()
+	}
+
 	fn block_extra(&self) -> bool {
 		self.block_extra
 	}
+}
 
+impl ser::Writer for HashNetworkWriter {
 	fn serialization_mode(&self) -> ser::SerializationMode {
 		ser::SerializationMode::Hash
 	}
@@ -229,10 +252,6 @@ impl ser::Writer for HashWriter {
 	fn write_fixed_bytes<T: AsRef<[u8]>>(&mut self, bytes: T) -> Result<(), ser::Error> {
 		self.state.update(bytes.as_ref());
 		Ok(())
-	}
-
-	fn protocol_version(&self) -> ProtocolVersion {
-		ProtocolVersion::local()
 	}
 
 	fn get_context_id(&self) -> u32 {
@@ -248,17 +267,17 @@ pub trait Hashed {
 
 /// Implementing this trait enables the default
 /// hash implementation
-pub trait DefaultHashable: Writeable {}
+pub trait DefaultHashable: NetworkWriteable {}
 
-// Consensus hashes are the BLAKE2b digest of the legacy Writeable byte stream.
-// Some Writeable encodings, such as Vec<T> and tuples, are intentionally
+// Consensus hashes are the BLAKE2b digest of the legacy NetworkWriteable byte stream.
+// Some NetworkWriteable encodings, such as Vec<T> and tuples, are intentionally
 // unframed here because changing this would change existing consensus hashes.
 // New variable-length compound data should use an explicit tagged or
 // length-delimited hash format instead of relying on this blanket implementation.
 impl<D: DefaultHashable> Hashed for D {
 	fn hash(&self, context_id: u32) -> Result<Hash, std::io::Error> {
-		let mut hasher = HashWriter::new(context_id, true);
-		Writeable::write(self, &mut hasher).map_err(|e| {
+		let mut hasher = HashNetworkWriter::new(context_id, true);
+		NetworkWriteable::write_network(self, &mut hasher).map_err(|e| {
 			std::io::Error::new(ErrorKind::Other, format!("Unable to build hash, {}", e))
 		})?;
 		let mut ret = [0; 32];

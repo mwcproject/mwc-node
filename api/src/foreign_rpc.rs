@@ -20,8 +20,8 @@ use crate::handlers::chain_api::OutputHandler;
 use crate::json_rpc::{IntoRpcResult, RpcResult};
 use crate::rest::Error;
 use crate::types::{
-	BlockHeaderPrintable, BlockListing, BlockPrintable, LocatedTxKernel, OutputListing,
-	OutputPrintable, Tip, Version,
+	ApiTip, BlockHeaderPrintable, BlockListing, BlockPrintable, LocatedTxKernel, OutputListing,
+	OutputPrintable, Version,
 };
 use mwc_core::core::hash::Hash;
 use mwc_core::core::transaction::Transaction;
@@ -687,7 +687,7 @@ pub trait ForeignRpc: Sync + Send {
 	# );
 	```
 	 */
-	fn get_tip(&self) -> RpcResult<Tip>;
+	fn get_tip(&self) -> RpcResult<ApiTip>;
 
 	/**
 	Networked version of [Foreign::get_kernel](struct.Foreign.html#method.get_kernel).
@@ -1504,11 +1504,10 @@ fn parse_transaction_hex_arg(
 		InvalidArgs::invalid_arg_structure("tx", 0, "parsing error".to_string()).into()
 	})?;
 	let tx: Transaction =
-		ser::deserialize_strict(&mut &tx_bin[..], ProtocolVersion(1), context_id, true).map_err(
-			|_| -> easy_jsonrpc_mwc::Error {
+		ser::deserialize_network_strict(&mut &tx_bin[..], ProtocolVersion(1), context_id, true)
+			.map_err(|_| -> easy_jsonrpc_mwc::Error {
 				InvalidArgs::invalid_arg_structure("tx", 0, "parsing error".to_string()).into()
-			},
-		)?;
+			})?;
 	Ok(Some(tx))
 }
 
@@ -2129,7 +2128,7 @@ where
 		Foreign::get_version(self).into_rpc_result()
 	}
 
-	fn get_tip(&self) -> RpcResult<Tip> {
+	fn get_tip(&self) -> RpcResult<ApiTip> {
 		Foreign::get_tip(self).into_rpc_result()
 	}
 

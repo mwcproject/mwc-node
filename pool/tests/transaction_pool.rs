@@ -105,7 +105,7 @@ fn fluff_relay_runs_after_pool_write_lock_is_released() {
 			max_stempool_size: 50,
 			mineable_max_weight: 10_000,
 		},
-		Arc::new(ChainAdapter {
+		Arc::new(PoolTestChainAdapter {
 			chain: chain.clone(),
 		}),
 		adapter.clone(),
@@ -185,7 +185,7 @@ fn failed_dependent_stem_fallback_removes_child_from_stempool() {
 			max_stempool_size: 50,
 			mineable_max_weight: 10_000,
 		},
-		Arc::new(ChainAdapter {
+		Arc::new(PoolTestChainAdapter {
 			chain: chain.clone(),
 		}),
 		adapter,
@@ -239,7 +239,7 @@ fn test_the_transaction_pool() {
 	let chain = Arc::new(init_chain(&secp, db_root, genesis));
 
 	// Initialize a new pool with our chain adapter.
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 
@@ -464,7 +464,7 @@ fn test_stempool_remove_tx_by_transaction() {
 	let header = chain.head_header().unwrap();
 	let header_1 = chain.get_header_by_height(1).unwrap();
 
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 	let initial_tx =
@@ -512,7 +512,7 @@ fn test_reconcile_reorg_cache_retains_valid_entries() {
 	let header = chain.head_header().unwrap();
 	let header_1 = chain.get_header_by_height(1).unwrap();
 
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 	let tx = test_transaction_spending_coinbase(&mut secp, &keychain, &header_1, vec![500, 600]);
@@ -560,7 +560,7 @@ fn test_transaction_pool_capacity_limits() {
 	let header_3 = chain.get_header_by_height(3).unwrap();
 
 	{
-		let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+		let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 			chain: chain.clone(),
 		}));
 		pool.config.max_pool_size = 1;
@@ -598,7 +598,7 @@ fn test_transaction_pool_capacity_limits() {
 	}
 
 	{
-		let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+		let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 			chain: chain.clone(),
 		}));
 		pool.config.max_pool_size = 0;
@@ -610,7 +610,7 @@ fn test_transaction_pool_capacity_limits() {
 	}
 
 	{
-		let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+		let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 			chain: chain.clone(),
 		}));
 		pool.config.max_stempool_size = 1;
@@ -651,7 +651,7 @@ fn mined_transactions_are_rejected_across_admission_paths() {
 	let before = chain.head_header().unwrap();
 	let funding = chain.get_header_by_height(1).unwrap();
 	let tx = test_transaction_spending_coinbase(&mut secp, &keychain, &funding, vec![500, 600]);
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 	assert!(!chain.has_mined_kernel(&tx).unwrap());

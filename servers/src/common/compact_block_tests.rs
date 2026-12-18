@@ -18,9 +18,9 @@ use mwc_crates::secp::{ContextFlag, SecretKey};
 use mwc_crates::tempfile::TempDir;
 use mwc_keychain::{ExtKeychain, Keychain, SwitchCommitmentType};
 use mwc_p2p::msg::{Msg, Type};
-use mwc_p2p::store::PeerStore;
+use mwc_p2p::store::PeerDataStore;
 use mwc_p2p::types::{Direction, PeerLiveInfo};
-use mwc_p2p::{Capabilities, ChainAdapter as _, P2PConfig, Peers};
+use mwc_p2p::{Capabilities, P2PChainAdapter as _, P2PConfig, Peers};
 use mwc_pool::types::{NoopPoolAdapter, PoolConfig};
 use mwc_pool::{TransactionPool, TxSource};
 use mwc_util::StopState;
@@ -37,9 +37,9 @@ fn assert_messages(receiver: &Receiver<Msg>, expected: &[Type]) {
 
 // Each fixture has its own context and temporary chain/peer stores. It starts
 // at height 3, with the height-1 coinbase mature enough to spend. Using the real
-// chain adapter and PeerStore exposes bans from both chain rejection callbacks
+// chain adapter and PeerDataStore exposes bans from both chain rejection callbacks
 // and the Peers wrapper's handling of a false receive result.
-struct Fixture {
+struct CompactBlockFixture {
 	context: u32,
 	secp: Secp256k1,
 	keychain: ExtKeychain,
@@ -55,7 +55,7 @@ struct Fixture {
 	_peer_dir: TempDir,
 }
 
-impl Fixture {
+impl CompactBlockFixture {
 	fn new(context: u32) -> Self {
 		global::init_global_chain_type(context, global::ChainTypes::AutomatedTesting).unwrap();
 		global::init_global_nrd_enabled(context, false).unwrap();
@@ -113,7 +113,7 @@ impl Fixture {
 			.unwrap(),
 		);
 		let peers = Arc::new(Peers::new(
-			PeerStore::new(context, peer_dir.path().to_str().unwrap()).unwrap(),
+			PeerDataStore::new(context, peer_dir.path().to_str().unwrap()).unwrap(),
 			adapter.clone(),
 			&P2PConfig::default(),
 			sync_state,
@@ -268,7 +268,7 @@ impl Fixture {
 	}
 }
 
-impl Drop for Fixture {
+impl Drop for CompactBlockFixture {
 	fn drop(&mut self) {
 		// Match server shutdown: drain Peers -> Peer -> Peers before removing
 		// the temporary stores, so completed tests cannot retain open files.
@@ -284,7 +284,7 @@ impl Drop for Fixture {
 #[test]
 fn dropping_fixture_releases_connected_peers_and_chain() {
 	let (peers, adapter, manager, chain) = {
-		let fixture = Fixture::new(970_019);
+		let fixture = CompactBlockFixture::new(970_019);
 		fixture.peers.add_connected(fixture.peer.clone()).unwrap();
 		(
 			Arc::downgrade(&fixture.peers),
@@ -387,7 +387,7 @@ fn next_block(
 
 #[test]
 fn peer_head_follows_body_progress_at_activation() {
-	let mut f = Fixture::new(1_934_005);
+	let mut f = CompactBlockFixture::new(1_934_005);
 	let block = f.block(&[]);
 	let activation = consensus::coinbase_binding_activation_height(f.context);
 	assert_eq!(block.header.height, activation);
@@ -409,7 +409,7 @@ fn peer_head_follows_body_progress_at_activation() {
 
 #[test]
 fn peer_head_stays_current_while_liveness_checks_are_deferred() {
-	let mut f = Fixture::new(1_934_032);
+	let mut f = CompactBlockFixture::new(1_934_032);
 	let block = f.block(&[]);
 	f.chain
 		.process_block(&mut f.secp, block.clone(), Options::NONE, HashSet::new())
@@ -443,7 +443,7 @@ fn peer_head_stays_current_while_liveness_checks_are_deferred() {
 
 #[test]
 fn pong_updates_tip_and_sync_loop_starts_header_download_during_body_sync() {
-	let f = Fixture::new(1_934_023);
+	let f = CompactBlockFixture::new(1_934_023);
 	let head = f.chain.header_head().unwrap();
 	let difficulty = (head.total_difficulty + Difficulty::from_num(100)).unwrap();
 	let mut info = f.peer.get_info().clone();
@@ -497,7 +497,7 @@ fn pong_updates_tip_and_sync_loop_starts_header_download_during_body_sync() {
 
 #[test]
 fn sync_loop_selects_all_ahead_peers_after_pong_updates() {
-	let f = Fixture::new(1_934_027);
+	let f = CompactBlockFixture::new(1_934_027);
 	let head = f.chain.header_head().unwrap();
 	let mut suppliers = Vec::new();
 	for (index, extra_work) in [0, 100, 200, 200].into_iter().enumerate() {
@@ -544,7 +544,7 @@ fn sync_loop_selects_all_ahead_peers_after_pong_updates() {
 // the old body requests, and advance onto the survivor's branch.
 #[test]
 fn unsupported_headers_switch_to_the_remaining_peers_branch() {
-	let mut f = Fixture::new(1_934_040);
+	let mut f = CompactBlockFixture::new(1_934_040);
 	let body = f.chain.head().unwrap();
 	let strong_dir = TempDir::new().unwrap();
 	let strong = init_chain(f.context, &f.secp, &strong_dir, Arc::new(NoopAdapter {}));
@@ -674,7 +674,7 @@ fn unsupported_headers_fall_back_to_body_only_after_snapshot_validation() {
 		(1_934_042, true, false),
 		(1_934_043, false, true),
 	] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let dir = TempDir::new().unwrap();
 		let fork = init_chain(f.context, &f.secp, &dir, Arc::new(NoopAdapter {}));
 		let keys = ExtKeychain::from_seed(&f.secp, &[44; 32], false).unwrap();
@@ -749,7 +749,7 @@ fn unsupported_headers_fall_back_to_body_only_after_snapshot_validation() {
 
 #[test]
 fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
-	let mut f = Fixture::new(1_934_044);
+	let mut f = CompactBlockFixture::new(1_934_044);
 	let body = f.chain.head().unwrap();
 	let block = f.block(&[]);
 	f.chain
@@ -807,7 +807,7 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		(1_934_046, true, false),
 		(1_934_093, false, true),
 	] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let block = f.block(&[]);
 		f.chain
 			.process_block_header(&block.header, Options::NONE)
@@ -880,7 +880,7 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 #[test]
 fn missing_ancestry_is_fetched_while_the_announced_body_is_pending() {
 	for (context, full_block) in [(1_934_028, false), (1_934_029, true)] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let producer_dir = TempDir::new().unwrap();
 		let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
 		for block in &f.history {
@@ -950,7 +950,7 @@ fn missing_ancestry_is_fetched_while_the_announced_body_is_pending() {
 #[test]
 fn validated_header_triggers_body_request_even_when_advertised_height_differs() {
 	for (context, advertised_height) in [(1_934_050, 1), (1_934_051, 5)] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let body = f.chain.head().unwrap();
 		let block = f.block(&[]);
 		f.chain
@@ -990,7 +990,7 @@ fn validated_header_triggers_body_request_even_when_advertised_height_differs() 
 		assert!(peer.is_connected());
 		assert_eq!(
 			f.peers.get_peer(&peer.get_info().addr).unwrap().flags,
-			mwc_p2p::State::Healthy
+			mwc_p2p::PeerState::Healthy
 		);
 		assert_eq!(f.chain.header_head().unwrap(), tip);
 
@@ -1008,7 +1008,7 @@ fn validated_header_triggers_body_request_even_when_advertised_height_differs() 
 #[test]
 fn zero_height_peers_cannot_pin_unsupported_headers() {
 	for (context, higher_work) in [(1_934_053, false), (1_934_054, true)] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let body = f.chain.head().unwrap();
 		let block = f.block(&[]);
 		f.chain
@@ -1052,7 +1052,7 @@ fn zero_height_peers_cannot_pin_unsupported_headers() {
 
 #[test]
 fn runtime_header_fallback_requires_two_known_outbound_tips() {
-	let mut f = Fixture::new(1_934_055);
+	let mut f = CompactBlockFixture::new(1_934_055);
 	let body = f.chain.head().unwrap();
 	let block = f.block(&[]);
 	f.chain
@@ -1095,7 +1095,7 @@ fn runtime_header_fallback_requires_two_known_outbound_tips() {
 
 #[test]
 fn zero_height_peer_waits_for_advertisement_before_header_download() {
-	let mut f = Fixture::new(1_934_052);
+	let mut f = CompactBlockFixture::new(1_934_052);
 	let block = f.block(&[]);
 	let tip = mwc_chain::Tip::try_from_header(&block.header).unwrap();
 	let info = PeerInfo {
@@ -1132,7 +1132,7 @@ fn zero_height_peer_waits_for_advertisement_before_header_download() {
 
 #[test]
 fn header_progress_accepts_short_batches_and_known_duplicate_goals() {
-	let mut f = Fixture::new(1_934_020);
+	let mut f = CompactBlockFixture::new(1_934_020);
 	let block = f.block(&[]);
 	let mut headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	headers.push(block.header.clone());
@@ -1200,7 +1200,7 @@ fn header_progress_accepts_short_batches_and_known_duplicate_goals() {
 
 #[test]
 fn header_download_restarts_after_local_work_overtakes_its_target() {
-	let mut f = Fixture::new(1_934_026);
+	let mut f = CompactBlockFixture::new(1_934_026);
 	let known: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	let fourth = f.block(&[]);
 	let promised = fourth.header.total_difficulty();
@@ -1276,7 +1276,7 @@ fn header_download_restarts_after_local_work_overtakes_its_target() {
 #[test]
 fn header_continuation_handles_disconnect_and_failed_send_on_the_sync_poll() {
 	for (context, disconnected) in [(1_934_024, false), (1_934_025, true)] {
-		let f = Fixture::new(context);
+		let f = CompactBlockFixture::new(context);
 		let headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 		let last = headers.last().unwrap();
 		let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
@@ -1308,7 +1308,7 @@ fn header_continuation_handles_disconnect_and_failed_send_on_the_sync_poll() {
 
 #[test]
 fn header_progress_advances_on_a_fork_before_it_becomes_head() {
-	let mut f = Fixture::new(1_934_022);
+	let mut f = CompactBlockFixture::new(1_934_022);
 	let source_dir = TempDir::new().unwrap();
 	let source = init_chain(f.context, &f.secp, &source_dir, Arc::new(NoopAdapter {}));
 	let keychain = ExtKeychain::from_seed(&f.secp, &[43; 32], false).unwrap();
@@ -1413,7 +1413,7 @@ fn header_progress_advances_on_a_fork_before_it_becomes_head() {
 
 #[test]
 fn reconnect_retires_old_header_requests_and_timeouts_through_the_adapter() {
-	let f = Fixture::new(1_934_080);
+	let f = CompactBlockFixture::new(1_934_080);
 	let headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	let last = headers.last().unwrap();
 	let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
@@ -1468,7 +1468,7 @@ fn reconnect_retires_old_header_requests_and_timeouts_through_the_adapter() {
 
 #[test]
 fn replies_ending_at_our_header_head_delay_the_next_request_without_a_fine() {
-	let f = Fixture::new(1_934_021);
+	let f = CompactBlockFixture::new(1_934_021);
 	let headers: Vec<_> = f.history.iter().map(|block| block.header.clone()).collect();
 	let last = headers.last().unwrap();
 	let promised = (last.total_difficulty() + Difficulty::from_num(100)).unwrap();
@@ -1495,7 +1495,7 @@ fn replies_ending_at_our_header_head_delay_the_next_request_without_a_fine() {
 		f.peers.apply_tracker_cleanup();
 		assert_eq!(
 			f.peers.get_peer(&peer.get_info().addr).unwrap().flags,
-			mwc_p2p::State::Healthy
+			mwc_p2p::PeerState::Healthy
 		);
 		assert!(peer.is_connected());
 	}
@@ -1510,7 +1510,7 @@ fn replies_ending_at_our_header_head_delay_the_next_request_without_a_fine() {
 // response advances the chain from height 3 to 4.
 #[test]
 fn compact_proof_variant_requests_full_block_without_banning_sender() {
-	let mut f = Fixture::new(1_934_001);
+	let mut f = CompactBlockFixture::new(1_934_001);
 	let (mined, local) = f.proof_variants();
 	let block = f.block(&[mined]);
 	let compact = CompactBlock::from(block.clone()).unwrap();
@@ -1571,7 +1571,7 @@ fn compact_proof_variant_requests_full_block_without_banning_sender() {
 // request nor bans the sender. A duplicate must not produce another relay.
 #[test]
 fn compact_matching_transaction_is_accepted_without_full_block_request() {
-	let mut f = Fixture::new(1_934_002);
+	let mut f = CompactBlockFixture::new(1_934_002);
 	let (tx, _) = f.proof_variants();
 	let block = f.block(&[tx.clone()]);
 	let compact = CompactBlock::from(block).unwrap();
@@ -1601,7 +1601,7 @@ fn a_batch_relays_only_its_final_body_head() {
 	// Learn two headers before their bodies, then receive the child first.
 	// Buffering sends nothing. Applying both blocks in one commit announces
 	// only the child.
-	let mut f = Fixture::new(1_934_033);
+	let mut f = CompactBlockFixture::new(1_934_033);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
 	for block in &f.history {
@@ -1645,7 +1645,7 @@ fn a_batch_relays_only_its_final_body_head() {
 fn initial_body_sync_suppresses_broadcasts_until_following_the_tip() {
 	// Apply a historical block during catch-up. Its body must advance the
 	// chain silently. Once running, the next commit should be announced.
-	let mut f = Fixture::new(1_934_092);
+	let mut f = CompactBlockFixture::new(1_934_092);
 	let head = f.chain.head().unwrap();
 	let (_observer, messages) = f.connect_peer_at(3594, Direction::Outbound, head);
 	f.adapter
@@ -1681,7 +1681,7 @@ fn initial_body_sync_suppresses_broadcasts_until_following_the_tip() {
 #[test]
 fn higher_work_announcement_requests_the_body_before_pong() {
 	for (context, ahead) in [(1_934_081, false), (1_934_082, true)] {
-		let mut f = Fixture::new(context);
+		let mut f = CompactBlockFixture::new(context);
 		let block = f.block(&[]);
 		let handshake_work = if ahead {
 			(block.header.total_difficulty() + Difficulty::from_num(100)).unwrap()
@@ -1722,7 +1722,7 @@ fn higher_work_announcement_requests_the_body_before_pong() {
 fn request_the_missing_block_from_each_announcing_peer() {
 	// The first peer withholds the body. Its duplicate announcement should
 	// not prevent a second peer from supplying the same block.
-	let mut f = Fixture::new(1_934_091);
+	let mut f = CompactBlockFixture::new(1_934_091);
 	let block = f.block(&[]);
 	let head = f.chain.head().unwrap();
 	let (first, first_messages) = f.connect_peer_at(3591, Direction::Outbound, head);
@@ -1761,7 +1761,7 @@ fn request_the_missing_block_from_each_announcing_peer() {
 fn abandoned_header_fork_does_not_block_body_tip_announcements() {
 	// Select a stronger fork without its bodies. A peer on our body branch
 	// announces the next block twice. Request it once and relay it on acceptance.
-	let mut f = Fixture::new(1_934_090);
+	let mut f = CompactBlockFixture::new(1_934_090);
 	let block = f.block(&[]);
 	let dir = TempDir::new().unwrap();
 	let fork = init_chain(f.context, &f.secp, &dir, Arc::new(NoopAdapter {}));
@@ -1795,7 +1795,7 @@ fn abandoned_header_fork_does_not_block_body_tip_announcements() {
 fn consecutive_header_announcements_request_both_bodies_before_the_parent_arrives() {
 	// The parent body is still pending when the second peer announces the
 	// child. Both peers should receive a request without waiting for PeerSync.
-	let mut f = Fixture::new(1_934_035);
+	let mut f = CompactBlockFixture::new(1_934_035);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
 	for block in &f.history {
@@ -1857,7 +1857,7 @@ fn consecutive_header_announcements_request_both_bodies_before_the_parent_arrive
 fn reorg_bodies_relay_only_when_the_new_branch_wins_by_work() {
 	// Select a four-block fork while the body head stays on the old three-block
 	// branch. Only the fourth block wins by work and triggers a relay.
-	let mut f = Fixture::new(1_934_036);
+	let mut f = CompactBlockFixture::new(1_934_036);
 	let old_head = f.chain.head().unwrap();
 	let source_dir = TempDir::new().unwrap();
 	let source = init_chain(f.context, &f.secp, &source_dir, Arc::new(NoopAdapter {}));
@@ -1901,7 +1901,7 @@ fn unsolicited_headers_and_blocks_wait_for_snapshot_validation() {
 	// Deliver both header message formats and a full/compact body while snapshot
 	// validation is active. None may move either head or send a body request.
 	// After validation, the same header must schedule its body normally.
-	let mut f = Fixture::new(1_934_037);
+	let mut f = CompactBlockFixture::new(1_934_037);
 	let block = f.block(&[]);
 	let old_head = f.chain.header_head().unwrap();
 	let (peer, messages) =
@@ -1954,7 +1954,7 @@ fn accepted_fork_does_not_relay_while_existing_heads_match() {
 	// Mine two competing children of the same parent. Relay the winning child,
 	// then accept the equal-work fork: unchanged matching heads must not cause
 	// that unrelated fork block to be announced.
-	let mut f = Fixture::new(1_934_034);
+	let mut f = CompactBlockFixture::new(1_934_034);
 	let block = f.block(&[]);
 	let fork_keychain = ExtKeychain::from_seed(&f.secp, &[43; 32], false).unwrap();
 	let fork = next_block(&f.chain, &mut f.secp, &fork_keychain, &[]);
@@ -2010,7 +2010,7 @@ fn accepted_fork_does_not_relay_while_existing_heads_match() {
 // both bodies explicitly and buffers the full child until the parent arrives.
 #[test]
 fn compact_missing_parent_waits_for_requested_bodies() {
-	let mut f = Fixture::new(1_934_003);
+	let mut f = CompactBlockFixture::new(1_934_003);
 	let (mined, local) = f.proof_variants();
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
@@ -2060,7 +2060,7 @@ fn compact_missing_parent_waits_for_requested_bodies() {
 fn compact_announcement_cannot_replace_requested_full_body() {
 	// The compact child uses a different local proof. Only the requested
 	// full body may enter the sync task, even if the child arrives first.
-	let mut f = Fixture::new(1_934_038);
+	let mut f = CompactBlockFixture::new(1_934_038);
 	let (mined, local) = f.proof_variants();
 	let source_dir = TempDir::new().unwrap();
 	let source = init_chain(f.context, &f.secp, &source_dir, Arc::new(NoopAdapter {}));
@@ -2114,7 +2114,7 @@ fn compact_announcement_cannot_replace_requested_full_body() {
 // Once the parent is applied, a bad direct extension implicates only its sender.
 #[test]
 fn unrelated_child_cannot_replace_a_sync_response() {
-	let mut f = Fixture::new(1_934_031);
+	let mut f = CompactBlockFixture::new(1_934_031);
 	let producer_dir = TempDir::new().unwrap();
 	let producer = init_chain(f.context, &f.secp, &producer_dir, Arc::new(NoopAdapter {}));
 	for block in &f.history {
@@ -2182,7 +2182,7 @@ fn unrelated_child_cannot_replace_a_sync_response() {
 // must leave the stronger tip intact.
 #[test]
 fn full_blocks_preserve_best_peer_tip() {
-	let mut f = Fixture::new(1_934_030);
+	let mut f = CompactBlockFixture::new(1_934_030);
 	let known = f.history.last().unwrap().clone();
 	assert!(f
 		.peers
@@ -2219,7 +2219,7 @@ fn full_blocks_preserve_best_peer_tip() {
 // penalties for invalid data that the sender actually supplied.
 #[test]
 fn compact_invalid_header_still_bans_sender() {
-	let mut f = Fixture::new(1_934_004);
+	let mut f = CompactBlockFixture::new(1_934_004);
 	let (tx, _) = f.proof_variants();
 	let block = f.block(&[tx]);
 	let mut compact = CompactBlock::from(block).unwrap();
@@ -2239,7 +2239,7 @@ fn compact_invalid_header_still_bans_sender() {
 fn peer_cleanup_counts_incompatible_and_lagging_tips_independently() {
 	// Exercise matching, lagging, incompatible and recovering peer advertisements.
 	// Cleanup must count the two policies independently and preserve useful peers.
-	let mut f = Fixture::new(943_810);
+	let mut f = CompactBlockFixture::new(943_810);
 	let blocks = f.history.clone();
 	let header_only = f.block(&[]).header;
 	f.chain

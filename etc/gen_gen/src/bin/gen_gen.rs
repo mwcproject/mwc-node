@@ -176,7 +176,9 @@ fn main() {
 	gen.validate(&BlindingFactor::zero()).unwrap();
 
 	println!("\nFinal genesis cyclehash: {}", gen.hash().to_hex());
-	let gen_bin = core::ser::ser_vec(0, &gen, core::ser::ProtocolVersion::local(), true).unwrap();
+	let gen_bin =
+		core::ser::serialize_network_vec(0, &gen, core::ser::ProtocolVersion::local(), true)
+			.unwrap();
 	println!("Final genesis full hash: {}\n", gen_bin.hash().to_hex());
 
 	update_genesis_rs(&gen);

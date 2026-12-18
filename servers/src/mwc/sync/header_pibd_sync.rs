@@ -897,7 +897,7 @@ mod tests {
 	// not reset the retry or ban the peer, and a fresh response must still complete.
 	#[test]
 	fn late_pages_after_same_peer_retry_do_not_ban_peer() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let _receiver = f.peer(1, 512);
 		let headers = dummy_headers(0, hash(1));
 		let mut download = download_for(&headers, 512);
@@ -1188,7 +1188,7 @@ mod tests {
 	#[test]
 	fn checkpoint_validation_rejects_bad_ranges_and_conflicting_duplicates() {
 		let headers = dummy_headers(0, hash(1));
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		for defect in 0..6 {
 			let id = addr(defect + 1);
 			let mut download = download_for(&headers, 512);
@@ -1249,14 +1249,14 @@ mod tests {
 		));
 	}
 
-	struct Fixture {
+	struct HeaderSyncFixture {
 		sync: HeaderPibdSync,
 		peers: Arc<Peers>,
 		_chain_dir: TempDir,
 		_peer_dir: TempDir,
 	}
 
-	impl Fixture {
+	impl HeaderSyncFixture {
 		fn new() -> Self {
 			Self::with_context(0)
 		}
@@ -1289,7 +1289,7 @@ mod tests {
 			);
 			let peer_dir = TempDir::new().unwrap();
 			let store =
-				mwc_p2p::store::PeerStore::new(context_id, peer_dir.path().to_str().unwrap())
+				mwc_p2p::store::PeerDataStore::new(context_id, peer_dir.path().to_str().unwrap())
 					.unwrap();
 			Self {
 				sync: HeaderPibdSync::new(chain),
@@ -1326,7 +1326,7 @@ mod tests {
 		}
 	}
 
-	impl Drop for Fixture {
+	impl Drop for HeaderSyncFixture {
 		fn drop(&mut self) {
 			let context_id = self.sync.chain.get_context_id();
 			pipe::release_context_data(context_id);
@@ -1341,7 +1341,7 @@ mod tests {
 	// Repeated scheduling sends nothing extra; expiry frees one request allowance.
 	#[test]
 	fn scheduler_uses_agreed_peers_and_existing_limits_without_duplicate_sends() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let target = 51200;
 		let first = f.peer(1, target);
 		let second = f.peer(2, target);
@@ -1446,7 +1446,7 @@ mod tests {
 
 	#[test]
 	fn timed_out_peer_moves_to_the_last_queued_task() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
 		let task_count = per_peer + 1;
 		let interval = global::txhashset_archive_interval(0);
@@ -1496,7 +1496,7 @@ mod tests {
 
 	#[test]
 	fn scheduler_starts_slower_peers_at_their_latency_ratio_index() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let target = HEADERS_PER_BATCH as u64 * 100;
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
 		let slow_index = per_peer + 2;
@@ -1542,7 +1542,7 @@ mod tests {
 	// request limit, and leave all later tasks unassigned.
 	#[test]
 	fn scheduler_uses_the_header_buffer_limit_for_outstanding_requests() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let target = HEADERS_PER_BATCH as u64 * 500;
 		let task_limit = f.sync.pibd_params.get_headers_buffer_len();
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
@@ -1585,7 +1585,7 @@ mod tests {
 	#[test]
 	fn requests_outside_current_window_occupy_slots_until_they_expire() {
 		for expired in [false, true] {
-			let f = Fixture::new();
+			let f = HeaderSyncFixture::new();
 			let target = HEADERS_PER_BATCH as u64 * 500;
 			let receiver = f.peer(1, target);
 			let task_limit = f.sync.pibd_params.get_headers_buffer_len();
@@ -1644,7 +1644,7 @@ mod tests {
 	#[test]
 	fn empty_and_incomplete_tasks_are_fined_once_and_eventually_defunct() {
 		for partial in [false, true] {
-			let f = Fixture::new();
+			let f = HeaderSyncFixture::new();
 			let _receiver = f.peer(1, 10);
 			let headers = dummy_headers(0, f.sync.chain.genesis().hash(0).unwrap());
 			let mut download = download_for(&headers, 1);
@@ -1679,7 +1679,7 @@ mod tests {
 				f.peers.apply_tracker_cleanup();
 				assert!(!f.peers.is_banned(&addr(1)).unwrap());
 				assert_eq!(
-					f.peers.get_peer(&addr(1)).unwrap().flags == mwc_p2p::State::Defunct,
+					f.peers.get_peer(&addr(1)).unwrap().flags == mwc_p2p::PeerState::Defunct,
 					attempt == 4
 				);
 				assert_eq!(f.peers.get_connected_peer(&addr(1)).is_some(), attempt < 4);
@@ -1689,7 +1689,7 @@ mod tests {
 
 	#[test]
 	fn disconnected_header_requests_do_not_add_timeout_penalties() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let _receiver = f.peer(1, 512);
 		let headers = dummy_headers(0, hash(1));
 		let mut download = download_for(&headers, 512);
@@ -1726,13 +1726,13 @@ mod tests {
 		assert!(!f.peers.is_banned(&addr(1)).unwrap());
 		assert_eq!(
 			f.peers.get_peer(&addr(1)).unwrap().flags,
-			mwc_p2p::State::Healthy
+			mwc_p2p::PeerState::Healthy
 		);
 	}
 
 	#[test]
 	fn reconnect_preserves_complete_header_batches_and_other_suppliers() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let first = dummy_headers(0, hash(1));
 		let second = dummy_headers(512, first.last().unwrap().hash(0).unwrap());
 		let third = dummy_headers(1024, second.last().unwrap().hash(0).unwrap());
@@ -1775,7 +1775,7 @@ mod tests {
 	// the peer for this local inconsistency.
 	#[test]
 	fn invalid_request_deadline_returns_error_without_fining_peer() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let _receiver = f.peer(1, 512);
 		let headers = dummy_headers(0, hash(1));
 		let now = Instant::now();
@@ -1805,7 +1805,7 @@ mod tests {
 	// task stays buffered, and the chain must remain at genesis.
 	#[test]
 	fn bad_front_task_is_retried_without_dropping_later_ready_tasks() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let first = dummy_headers(0, f.sync.chain.genesis().hash(0).unwrap());
 		let second = dummy_headers(512, first.last().unwrap().hash(0).unwrap());
 		let headers = [first, second].concat();
@@ -1845,7 +1845,7 @@ mod tests {
 	// complete buffer and leaving the chain head unchanged.
 	#[test]
 	fn inconsistent_ready_task_returns_error_and_preserves_headers() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let headers = dummy_headers(0, f.sync.chain.genesis().hash(0).unwrap());
 		for defect in 0..2 {
 			let mut download = download_for(&headers, 1);
@@ -1880,7 +1880,7 @@ mod tests {
 	// and retain the ready task so its headers are not lost.
 	#[test]
 	fn local_apply_failure_retains_the_complete_task() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let headers = dummy_headers(0, hash(99));
 		let mut download = download_for(&headers, 1);
 		let hashes = checkpoint_hashes(&[hash(99)], 1);
@@ -1941,7 +1941,7 @@ mod tests {
 			HeadersPibdHashResponseStatus, HeadersPibdHashSync,
 		};
 
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let target = global::txhashset_archive_interval(0);
 		let best_height = target + u64::from(global::state_sync_threshold(0));
 		let first = f.peer(1, target);
@@ -2078,7 +2078,7 @@ mod tests {
 	// ignores responses tied to the old root, and creates tasks for the new target.
 	#[test]
 	fn new_root_or_target_replaces_tasks_but_peer_updates_preserve_progress() {
-		let f = Fixture::new();
+		let f = HeaderSyncFixture::new();
 		let genesis = f.sync.chain.genesis().hash(0).unwrap();
 		let first = checkpoint_hashes(&[genesis, hash(1)], 512);
 		let second = checkpoint_hashes(&[genesis, hash(2)], 512);
@@ -2135,7 +2135,7 @@ mod tests {
 	#[test]
 	fn prepare_download_checks_all_checkpoints_and_resets_on_any_mismatch() {
 		let context_id = 971_202;
-		let f = Fixture::with_context(context_id);
+		let f = HeaderSyncFixture::with_context(context_id);
 		let body_hash = mine_first_body(&f.sync.chain);
 		let genesis = f.sync.chain.genesis();
 		let genesis_hash = genesis.hash(context_id).unwrap();
@@ -2326,7 +2326,7 @@ mod tests {
 
 	#[test]
 	fn resumed_header_progress_excludes_existing_headers() {
-		let f = Fixture::with_context(971_203);
+		let f = HeaderSyncFixture::with_context(971_203);
 		let genesis = f.sync.chain.genesis();
 		let headers = mine_headers(genesis.clone(), 8);
 		let snapshot = HeadersPibdHashSyncSnapshot {
@@ -2363,7 +2363,7 @@ mod tests {
 	#[test]
 	fn completed_tasks_commit_in_order_and_ignore_terminal_padding() {
 		let context_id = 971_201;
-		let f = Fixture::with_context(context_id);
+		let f = HeaderSyncFixture::with_context(context_id);
 		let valid = mine_headers(f.sync.chain.genesis(), 513);
 		let mut wire = valid[..512].to_vec();
 		let mut last = dummy_headers(512, valid[511].hash(context_id).unwrap());

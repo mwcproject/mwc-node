@@ -14,8 +14,7 @@
 // limitations under the License.
 
 use crate::core::hash::Hash;
-use crate::core::BlockHeader;
-use crate::ser::PMMRable;
+use crate::ser::{self, PMMRable};
 use mwc_crates::croaring::Bitmap;
 
 /// Errors for Backend and derivatives
@@ -44,6 +43,27 @@ pub enum Error {
 	NotSupported(String),
 }
 
+impl From<ser::Error> for Error {
+	fn from(e: ser::Error) -> Self {
+		Self::SerializationError(e.to_string())
+	}
+}
+
+/// Lets PMMR classify storage failures without depending on the database crate.
+pub trait BackendError: std::error::Error {
+	/// The serialization error wrapped by the storage layer, if any.
+	fn serialization_error(&self) -> Option<&ser::Error>;
+}
+
+impl<E: BackendError> From<E> for Error {
+	fn from(e: E) -> Self {
+		match e.serialization_error() {
+			Some(err) => Self::DataCorruption(err.to_string()),
+			None => Self::InternalError(e.to_string()),
+		}
+	}
+}
+
 /// Storage backend for the MMR, just needs to be indexed by order of insertion.
 /// The PMMR itself does not need the Backend to be accurate on the existence
 /// of an element (i.e. remove could be a no-op) but layers above can
@@ -52,10 +72,7 @@ pub trait Backend<T: PMMRable> {
 	/// Consensus context used for PMMR hash serialization.
 	fn get_context_id(&self) -> u32;
 
-	/// Append the provided Hashes to the backend storage, and optionally an
-	/// associated data element to flatfile storage (for leaf nodes only). The
-	/// position of the first element of the Vec in the MMR is provided to
-	/// help the implementation.
+	/// Append a leaf and the hashes of the leaf and its new ancestors.
 	fn append(&mut self, data: &T, hashes: &[Hash]) -> Result<(), Error>;
 
 	/// Rebuilding a PMMR locally from PIBD segments requires pruned subtree support.
@@ -86,8 +103,7 @@ pub trait Backend<T: PMMRable> {
 	/// Get underlying data by insertion position.
 	fn get_data(&self, pos0: u64) -> Result<Option<T::E>, Error>;
 
-	/// Get a Hash  by original insertion position
-	/// (ignoring the remove log).
+	/// Read a stored hash even if the leaf is spent.
 	fn get_from_file(&self, pos0: u64) -> Result<Option<Hash>, Error>;
 
 	/// Returns true when a hash missing at pos0 is expected because backend
@@ -102,8 +118,7 @@ pub trait Backend<T: PMMRable> {
 	/// historical-size proof availability.
 	fn get_peak_from_file(&self, pos0: u64) -> Result<Option<Hash>, Error>;
 
-	/// Get a Data Element by original insertion position
-	/// (ignoring the remove log).
+	/// Read a stored leaf even if it is spent.
 	fn get_data_from_file(&self, pos0: u64) -> Result<Option<T::E>, Error>;
 
 	/// Iterator over current (unpruned, unremoved) leaf positions.
@@ -141,21 +156,6 @@ pub trait Backend<T: PMMRable> {
 	/// given index (practically the index is the height of a block that
 	/// triggered removal).
 	fn remove(&mut self, position: u64) -> Result<bool, Error>;
-
-	// Remove a leaf from the leaf set.
-	// DON'T USE IS, use prune instead
-	//fn remove_from_leaf_set(&mut self, pos0: u64);
-
-	/// Release underlying datafiles and locks
-	fn release_files(&mut self);
-
-	/// Reset prune list, used when PIBD is reset
-	fn reset_prune_list(&mut self) -> Result<(), Error>;
-
-	/// Saves a snapshot of the rewound utxo file with the block hash as
-	/// filename suffix. We need this when sending a txhashset zip file to a
-	/// node for fast sync.
-	fn snapshot(&self, header: &BlockHeader) -> Result<(), Error>;
 
 	/// For debugging purposes so we can see how compaction is doing.
 	fn dump_stats(&self);

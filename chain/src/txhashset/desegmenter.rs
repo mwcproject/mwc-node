@@ -17,30 +17,28 @@
 //! segmenter
 
 use crate::error::Error;
-use crate::store::{PendingChainOperation, PendingChainOperationGuard};
 use crate::txhashset;
 use crate::txhashset::{BitmapAccumulator, BitmapChunk, TxHashSet};
 use crate::types::{SyncStatusUpdateThrottle, Tip, TxHashsetStateValidationStage};
 use crate::validation;
 use crate::{pibd_params, store};
-use crate::{Chain, NodeSyncStatus, SyncStatus};
+use crate::{NodeSyncStatus, SyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::pmmr;
 use mwc_core::core::{
 	BlockHeader, BlockSums, OutputIdentifier, Segment, SegmentIdentifier, SegmentType,
 	SegmentTypeIdentifier, TxKernel,
 };
-use mwc_core::ser::PMMRable;
 use mwc_crates::num_cpus;
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::RangeProof;
 use mwc_util::StopState;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use mwc_crates::croaring::Bitmap;
-use mwc_crates::log::{debug, info, trace, warn};
+use mwc_crates::log::{debug, info, trace};
 use mwc_crates::secp::{constants, ContextFlag, Secp256k1};
 use std::convert::TryFrom;
 
@@ -51,13 +49,12 @@ const MAX_NON_PRUNABLE_SEGMENT_HEIGHT: u8 = 127;
 /// Note!!! header_pmmr, txhashset & store are from the Chain. Same locking rules are applicable
 pub struct Desegmenter {
 	txhashset: Arc<RecursiveRwLock<TxHashSet>>,
-	header_pmmr: Arc<RecursiveRwLock<txhashset::PMMRHandle<BlockHeader>>>,
+	header_pmmr: Arc<RecursiveRwLock<txhashset::HeaderPMMR<'static>>>,
 	archive_header: BlockHeader,
 	bitmap_root_hash: Hash, // bitmap root hash must come as a result of handshake process
-	store: Arc<store::ChainStore>,
+	store: Arc<store::ChainStateStore>,
 
 	genesis: BlockHeader,
-	requires_init_recovery: Arc<AtomicBool>,
 	state_generation: Arc<AtomicU64>,
 	created_at_state_generation: u64,
 
@@ -233,41 +230,28 @@ impl Desegmenter {
 
 	/// Whether this PIBD session still describes the current chain state.
 	pub fn is_current(&self) -> bool {
-		!self.requires_init_recovery.load(Ordering::SeqCst)
-			&& self.state_generation.load(Ordering::SeqCst) == self.created_at_state_generation
+		self.state_generation.load(Ordering::SeqCst) == self.created_at_state_generation
 	}
 
-	fn ensure_robust(&self) -> Result<(), Error> {
+	// Update generation, so all PIBD data will be counted as invalid until chain will be reset
+	fn invalidate(&self) {
+		let _ = self.state_generation.compare_exchange(
+			self.created_at_state_generation,
+			self.created_at_state_generation.saturating_add(1),
+			Ordering::SeqCst,
+			Ordering::SeqCst,
+		);
+	}
+	fn ensure_current(&self) -> Result<(), Error> {
 		if !self.is_current() {
 			return Err(Error::ChainRestartRequired);
 		}
 		Ok(())
 	}
 
-	fn require_init_recovery(&self, reason: impl std::fmt::Display) {
-		let was_required = self.requires_init_recovery.swap(true, Ordering::SeqCst);
-		warn!(
-			"pibd_desegmenter: init recovery required: {}; archive_header_height={}, bitmap_root_hash={}, already_required={}; subsequent PIBD desegmenter operations will return ChainRestartRequired",
-			reason, self.archive_header.height, self.bitmap_root_hash, was_required,
-		);
-	}
-
-	fn ensure_header_pmmr_locked_for_marker(&self, op_name: &str) -> Result<(), Error> {
-		// Defensive invariant check: parking_lot does not expose lock ownership,
-		// so this proves only that the lock is not currently free.
-		if let Some(header_pmmr) = self.header_pmmr.try_write() {
-			drop(header_pmmr);
-			return Err(Error::Other(format!(
-				"{} attempted to set a chain operation marker without holding header_pmmr lock",
-				op_name
-			)));
-		}
-		Ok(())
-	}
-
 	fn ensure_archive_header_canonical(
 		&self,
-		header_pmmr: &txhashset::PMMRHandle<BlockHeader>,
+		header_pmmr: &txhashset::HeaderPMMR<'_>,
 	) -> Result<(), Error> {
 		let archive_hash = self.archive_header.hash(self.store.get_context_id())?;
 		let canonical_hash = header_pmmr.get_header_hash_by_height(self.archive_header.height)?;
@@ -280,71 +264,15 @@ impl Desegmenter {
 		Ok(())
 	}
 
-	fn set_pending_operation(
-		&self,
-		op: &PendingChainOperation,
-	) -> Result<PendingChainOperationGuard, Error> {
-		self.ensure_header_pmmr_locked_for_marker("desegmenter set_pending_operation")?;
-		// Callers hold header_pmmr here, so recovery cannot advance the generation
-		// between this check and the protected PMMR mutation.
-		self.ensure_robust()?;
-		match self.store.set_pending_chain_operation(op) {
-			Ok(()) => Ok(PendingChainOperationGuard::new(
-				self.requires_init_recovery.clone(),
-			)),
-			Err(e) => {
-				self.require_init_recovery(format_args!(
-					"failed to set pending chain operation {:?}: {}",
-					op, e
-				));
-				Err(e.into())
-			}
-		}
-	}
-
-	fn finish_pending_operation(
-		&self,
-		failure_context: &str,
-		res: Result<(), Error>,
-		mut marker_guard: PendingChainOperationGuard,
-	) -> Result<(), Error> {
-		match res {
-			Ok(()) => {
-				self.clear_pending_operation_checked()?;
-				marker_guard.disarm();
-				Ok(())
-			}
-			Err(e) => {
-				self.require_init_recovery(format_args!("{}: {}", failure_context, e));
-				marker_guard.disarm();
-				Err(e)
-			}
-		}
-	}
-
-	fn clear_pending_operation_checked(&self) -> Result<(), Error> {
-		match self.store.clear_pending_chain_operation() {
-			Ok(()) => Ok(()),
-			Err(e) => {
-				self.require_init_recovery(format_args!(
-					"failed to clear pending chain operation marker: {}",
-					e
-				));
-				Err(e.into())
-			}
-		}
-	}
-
 	/// Create a desegmenter tied to the chain-state generation from which its
 	/// archive header, bitmap accumulator, and accepted-segment cursors derive.
 	pub(crate) fn new_guarded(
 		txhashset: Arc<RecursiveRwLock<TxHashSet>>,
-		header_pmmr: Arc<RecursiveRwLock<txhashset::PMMRHandle<BlockHeader>>>,
+		header_pmmr: Arc<RecursiveRwLock<txhashset::HeaderPMMR<'static>>>,
 		archive_header: BlockHeader,
 		bitmap_root_hash: Hash,
 		genesis: BlockHeader,
-		store: Arc<store::ChainStore>,
-		requires_init_recovery: Arc<AtomicBool>,
+		store: Arc<store::ChainStateStore>,
 		state_generation: Arc<AtomicU64>,
 		created_at_state_generation: u64,
 	) -> Result<Desegmenter, Error> {
@@ -353,6 +281,10 @@ impl Desegmenter {
 			bitmap_root_hash, archive_header.height
 		);
 
+		// Note, it is just an overflow test, no incremental is done
+		created_at_state_generation
+			.checked_add(1)
+			.ok_or_else(|| Error::DataOverflow("PIBD generation exhausted".into()))?;
 		let bitmap_mmr_size = Self::calc_bitmap_mmr_size(&archive_header)?;
 		let bitmap_segments = Self::generate_segments(
 			BitmapChunk::LEN_BYTES,
@@ -369,7 +301,6 @@ impl Desegmenter {
 			bitmap_root_hash,
 			store,
 			genesis,
-			requires_init_recovery,
 			state_generation,
 			created_at_state_generation,
 			outputs_bitmap_accumulator: RecursiveRwLock::new(BitmapAccumulator::new(context_id)),
@@ -423,30 +354,23 @@ impl Desegmenter {
 		}
 	}
 
-	/// Once the PIBD set is downloaded, we need to ensure that the respective leaf sets
-	/// match the bitmap (particularly in the case of outputs being spent after a PIBD catch-up)
+	/// Apply authenticated membership to the imported output and rangeproof trees.
 	pub fn check_update_leaf_set_state(&self) -> Result<(), Error> {
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		let outputs_bitmap = self.outputs_bitmap.read();
 		let outputs_bitmap = outputs_bitmap.as_ref().ok_or(Error::BitmapNotReady)?;
 
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		let marker_guard = self.set_pending_operation(&PendingChainOperation::PibdReset)?;
-		let res = (|| {
-			let mut _batch = self.store.batch_write()?;
-			txhashset::extending(&mut header_pmmr, &mut txhashset, &mut _batch, |ext, _| {
-				let extension = &mut ext.extension;
-				extension.update_leaf_sets(outputs_bitmap)?;
-				Ok(())
-			})?;
+		self.ensure_current()?;
+		let mut batch = self.store.batch_write()?;
+		txhashset::extending(&mut header_pmmr, &mut txhashset, &mut batch, |ext, _| {
+			let extension = &mut ext.extension;
+			extension.update_leaf_sets_in_batch(outputs_bitmap)?;
 			Ok(())
-		})();
-		self.finish_pending_operation(
-			"check_update_leaf_set_state failed while updating txhashset leaf sets",
-			res,
-			marker_guard,
-		)
+		})?;
+		batch.commit()?;
+		Ok(())
 	}
 
 	fn validate_kernel_history_parallel(
@@ -473,7 +397,7 @@ impl Desegmenter {
 		// Serialize the completion check and scan with other validators and resets.
 		let header_pmmr = self.header_pmmr.write();
 		self.ensure_archive_header_canonical(&header_pmmr)?;
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		if stop_state.is_stopped() {
 			return Err(Error::Stopped);
 		}
@@ -520,8 +444,8 @@ impl Desegmenter {
 								let mut start_block = start_block.clone();
 								let mut visited = HashSet::new();
 								while start_block.height > end_height {
-									view.rewind(&start_block)?;
-									view.validate_root()?;
+									view.rewind_in_batch(&start_block)?;
+									view.validate_root_in_batch()?;
 									start_block = crate::checked_previous_header(
 										context_id,
 										&start_block,
@@ -588,18 +512,20 @@ impl Desegmenter {
 		Ok(())
 	}
 
-	/// This is largely copied from chain.rs txhashset_write and related functions,
-	/// the idea being that the txhashset version will eventually be removed
+	/// Validate and index the imported body before advancing the body head.
 	pub fn validate_complete_state(
 		&self,
 		status: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
 	) -> Result<(), Error> {
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		// Quick root check first:
 		{
 			let txhashset = self.txhashset.read();
+			self.ensure_current()?;
 			txhashset.roots()?.validate(&self.archive_header)?;
+			// Genesis validation does not cover the imported PMMRs.
+			validation::reset_body(self.store.get_context_id());
 		}
 
 		// Validate full kernel history. Check the kernel MMR root for every block
@@ -614,9 +540,10 @@ impl Desegmenter {
 			)?;
 			let header_pmmr = self.header_pmmr.read();
 			self.ensure_archive_header_canonical(&header_pmmr)?;
-			self.ensure_robust()?;
+			self.ensure_current()?;
 			let txhashset = self.txhashset.read();
 			let batch = self.store.batch_write()?;
+			let headers = txhashset::HeaderPMMR::from_batch(&batch)?;
 			validation::run(
 				self.store.get_context_id(),
 				"kernel position rules",
@@ -625,7 +552,7 @@ impl Desegmenter {
 					txhashset.verify_kernel_pos_index(
 						&self.genesis,
 						&self.archive_header,
-						&header_pmmr,
+						&headers,
 						&batch,
 						Some(status.clone()),
 						Some(stop_state.clone()),
@@ -646,127 +573,109 @@ impl Desegmenter {
 		let mut header_pmmr = self.header_pmmr.write();
 		self.ensure_archive_header_canonical(&header_pmmr)?;
 		let mut txhashset = self.txhashset.write();
-		let marker_guard = self.set_pending_operation(&PendingChainOperation::PibdReset)?;
-		let res = (|| {
-			info!("desegmenter validation: rewinding a 2nd time (writeable)");
-			let mut batch = self.store.batch_write()?;
-			let archive_tip = Tip::try_from_header(&self.archive_header)?;
-			txhashset::extending_with_head(
-				&mut header_pmmr,
-				&mut txhashset,
-				&mut batch,
-				archive_tip,
-				|ext, batch| {
-					let extension = &mut ext.extension;
-					{
-						let status_throttle = SyncStatusUpdateThrottle::new();
-						let mut rewind_progress = |current: u64, total: u64| {
-							let total = total.max(1);
-							let current = current.min(total);
-							if status_throttle.should_update(current == total) {
-								status.update_status(SyncStatus::TxHashsetStateValidation {
-									stage: TxHashsetStateValidationStage::Rewind,
-									current,
-									total,
-								})?;
-							}
-							if stop_state.is_stopped() {
-								return Err(Error::Stopped);
-							}
-							Ok(())
-						};
-						extension.rewind(
-							&self.archive_header,
-							batch,
-							Some(&mut rewind_progress),
-						)?;
-					}
+		self.ensure_current()?;
 
-					let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let mut batch = self.store.batch_write()?;
+		validation::reset_txhashset(self.store.get_context_id(), false);
+		let archive_tip = Tip::try_from_header(&self.archive_header)?;
+		txhashset::extending_with_head(
+			&mut header_pmmr,
+			&mut txhashset,
+			&mut batch,
+			archive_tip,
+			|ext, batch| {
+				let extension = &mut ext.extension;
+				{
+					let status_throttle = SyncStatusUpdateThrottle::new();
+					let mut rewind_progress = |current: u64, total: u64| {
+						let total = total.max(1);
+						let current = current.min(total);
+						if status_throttle.should_update(current == total) {
+							status.update_status(SyncStatus::TxHashsetStateValidation {
+								stage: TxHashsetStateValidationStage::Rewind,
+								current,
+								total,
+							})?;
+						}
+						if stop_state.is_stopped() {
+							return Err(Error::Stopped);
+						}
+						Ok(())
+					};
+					extension.rewind(&self.archive_header, batch, Some(&mut rewind_progress))?;
+				}
 
-					// Validate the extension, generating the utxo_sum and kernel_sum.
-					// Full validation, including rangeproofs and kernel signature verification.
-					let sums = extension.validate(
-						&self.genesis,
-						false,
-						Some(status.clone()),
-						&self.archive_header,
-						Some(stop_state.clone()),
-						&secp,
+				let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+
+				// Validate the extension, generating the utxo_sum and kernel_sum.
+				// Full validation, including rangeproofs and kernel signature verification.
+				let sums = extension.validate_in_batch(
+					&self.genesis,
+					false,
+					Some(status.clone()),
+					&self.archive_header,
+					Some(stop_state.clone()),
+					&secp,
+				)?;
+
+				if stop_state.is_stopped() {
+					return Err(Error::Stopped);
+				}
+
+				if let Some((utxo_sum, kernel_sum)) = sums {
+					batch.save_block_sums(
+						&self.archive_header.hash(self.store.get_context_id())?,
+						BlockSums::new(utxo_sum, kernel_sum),
 					)?;
+				}
 
-					if stop_state.is_stopped() {
-						return Err(Error::Stopped);
-					}
+				Ok(())
+			},
+		)?;
 
-					if let Some((utxo_sum, kernel_sum)) = sums {
-						batch.save_block_sums(
-							&self.archive_header.hash(self.store.get_context_id())?,
-							BlockSums::new(utxo_sum, kernel_sum),
-						)?;
-					}
+		if stop_state.is_stopped() {
+			return Err(Error::Stopped);
+		}
 
-					Ok(())
-				},
-			)?;
+		// Keep HEAD at genesis throughout the chunked index build. Failed imports
+		// must never satisfy the sync coordinator's archive-height check.
+		batch.set_kernel_pos_index_complete(false)?;
+		batch.commit()?;
+		txhashset.build_kernel_pos_index(
+			&self.store,
+			&self.store.batch_read()?,
+			self.archive_header.clone(),
+			Some(status.clone()),
+			Some(stop_state.clone()),
+		)?;
 
-			if stop_state.is_stopped() {
-				return Err(Error::Stopped);
-			}
+		let batch = self.store.batch_write()?;
+		batch.save_body_head(&archive_tip)?;
+		// The archive has no full block. The first successor establishes BODY_TAIL.
+		batch.delete_body_tail()?;
 
-			info!("desegmenter_validation: finished validating and rebuilding");
-			{
-				// Save the new head to the db and rebuild the header by height index.
-				let tip = Tip::try_from_header(&self.archive_header)?;
+		// Rebuild our output_pos index in the db based on fresh UTXO set.
+		txhashset.init_output_pos_index(&batch, Some(status.clone()), Some(stop_state.clone()))?;
 
-				batch.save_body_head(&tip)?;
-				// PIBD restores txhashset/header state, but it does not store the
-				// archive header full block body. Keep BODY_TAIL empty until the
-				// first post-PIBD full block is downloaded and saved.
-				batch.delete_body_tail()?;
-			}
+		// Rebuild our NRD kernel_pos index based on recent kernel history.
+		txhashset.init_recent_kernel_pos_index(
+			&batch,
+			Some(status.clone()),
+			Some(stop_state.clone()),
+		)?;
 
-			// Rebuild our output_pos index in the db based on fresh UTXO set.
-			txhashset.init_output_pos_index(
-				&batch,
-				Some(status.clone()),
-				Some(stop_state.clone()),
-			)?;
-
-			// Rebuild our NRD kernel_pos index based on recent kernel history.
-			txhashset.init_recent_kernel_pos_index(
-				&batch,
-				Some(status.clone()),
-				Some(stop_state.clone()),
-			)?;
-
-			// The full kernel excess index is rebuilt after this commit in chunks.
-			batch.set_kernel_pos_index_complete(false)?;
-			batch.set_spent_commitment_record_index_complete(false)?;
-
-			// Commit all the changes to the db.
-			batch.commit()?;
-
-			info!("desegmenter_validation: finished committing the batch (head etc.)");
-			txhashset.init_kernel_pos_index_chunked(
-				&self.store,
-				Some(status.clone()),
-				Some(stop_state.clone()),
-			)?;
-			info!("desegmenter_validation: rebuilt full kernel_pos index");
-			// Replay protection is best effort after PIBD. Start with the empty
-			// retained-body index and let the following one-by-one block sync build
-			// it. Replay-index coverage must never decide whether PIBD state or a
-			// reorganized chain is reset.
-			Chain::init_empty_spent_commitment_record_index(self.store.as_ref())?;
-			info!("desegmenter_validation: initialized empty spent commitment replay index");
-			Ok(())
-		})();
-		self.finish_pending_operation(
-			"validate_complete_state failed while validating and rebuilding txhashset",
-			res,
-			marker_guard,
-		)
+		// The initial body reset cleared the spent index. Successor blocks
+		// populate it as ordinary block sync resumes.
+		batch.set_spent_commitment_record_index_complete(true)?;
+		self.ensure_current()?;
+		batch.delete_bool_flag(store::PIBD_IN_PROGRESS)?;
+		let next = self
+			.created_at_state_generation
+			.checked_add(1)
+			.ok_or_else(|| Error::DataOverflow("PIBD generation".into()))?;
+		batch.commit()?;
+		self.state_generation.store(next, Ordering::SeqCst);
+		Ok(())
 	}
 
 	/// Read the next layout entries after the committed prefix and existing tasks.
@@ -777,7 +686,7 @@ impl Desegmenter {
 		queued: usize,
 		limit: usize,
 	) -> Result<Vec<SegmentTypeIdentifier>, Error> {
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		let segments = self.segments.read();
 		let Some(plan) = segments.iter().find(|plan| &plan.kind == kind) else {
 			return Ok(Vec::new()); // The bitmap has not produced this layout yet.
@@ -802,15 +711,13 @@ impl Desegmenter {
 
 		let bitmap = self.outputs_bitmap_accumulator.read().build_bitmap()?;
 
-		let rangeproof_leaf_size = RangeProof::elmt_size()
-			.map(usize::from)
-			.ok_or_else(|| Error::Other("RangeProof size must be fixed".into()))?;
 		let rangeproof_segments = Self::generate_segments(
-			rangeproof_leaf_size,
+			pibd_params::RANGEPROOF_LEAF_SIZE,
 			pibd_params::PIBD_MESSAGE_SIZE_LIMIT,
 			self.archive_header.output_mmr_size,
 			Some(&bitmap),
 		)?;
+		// Request planning uses the commitment size. The sender also counts the feature byte.
 		let output_segments = Self::generate_segments(
 			constants::PEDERSEN_COMMITMENT_SIZE,
 			pibd_params::PIBD_MESSAGE_SIZE_LIMIT,
@@ -901,7 +808,7 @@ impl Desegmenter {
 
 	/// Authenticate outside the scheduler lock, preserving parallel proof checks.
 	pub fn validate_segment(&self, segment: StateSegment) -> Result<ValidatedStateSegment, Error> {
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		let context_id = self.store.get_context_id();
 		let segment = match segment {
 			StateSegment::Bitmap(segment) => {
@@ -947,7 +854,7 @@ impl Desegmenter {
 				)?)
 			}
 		};
-		self.ensure_robust()?;
+		self.ensure_current()?;
 		Ok(ValidatedStateSegment {
 			segment,
 			archive_hash: self.archive_header.hash(context_id)?,
@@ -964,7 +871,7 @@ impl Desegmenter {
 
 	/// Apply a bounded batch in per-stream layout order, with one storage flush.
 	/// Bitmap batches must be separate from the other streams. Cursors advance
-	/// only after the whole batch and recovery-marker cleanup succeed.
+	/// only after the transaction commits.
 	/// Errors identify the failing segment when known; storage/commit failures
 	/// have no segment index and must not be attributed to an arbitrary supplier.
 	pub fn apply_segments(
@@ -973,7 +880,7 @@ impl Desegmenter {
 	) -> Result<(), (Option<usize>, Error)> {
 		let mut failed_segment = None;
 		let result = (|| {
-			self.ensure_robust()?;
+			self.ensure_current()?;
 			let Some(first) = validated.first() else {
 				return Ok(());
 			};
@@ -1015,7 +922,7 @@ impl Desegmenter {
 			failed_segment = None;
 
 			if bitmap_batch {
-				self.ensure_robust()?;
+				self.ensure_current()?;
 				let mut bitmap = self.outputs_bitmap_accumulator.write();
 				for (offset, validated) in validated.iter().enumerate() {
 					failed_segment = Some(offset);
@@ -1025,10 +932,7 @@ impl Desegmenter {
 					let (_, _, _, _, chunks, _) = segment.clone().parts();
 					for chunk in chunks {
 						if let Err(error) = bitmap.append_chunk(chunk) {
-							self.require_init_recovery(format_args!(
-								"Failed to apply bitmap batch: {}",
-								error
-							));
+							self.invalidate();
 							return Err(error);
 						}
 					}
@@ -1039,10 +943,7 @@ impl Desegmenter {
 					plan.kind == SegmentType::Bitmap && plan.applied + count == plan.required.len()
 				}) {
 					if let Err(error) = self.finalize_bitmap(&mut segments) {
-						self.require_init_recovery(format_args!(
-							"Failed to finalize snapshot bitmap: {}",
-							error
-						));
+						self.invalidate();
 						return Err(error);
 					}
 				}
@@ -1051,38 +952,36 @@ impl Desegmenter {
 				let bitmap = bitmap.as_ref().ok_or(Error::BitmapNotReady)?;
 				let mut header_pmmr = self.header_pmmr.write();
 				let mut txhashset = self.txhashset.write();
-				let marker = self.set_pending_operation(&PendingChainOperation::PibdReset)?;
-				let result = (|| {
-					let mut batch = self.store.batch_write()?;
-					txhashset::extending(&mut header_pmmr, &mut txhashset, &mut batch, |ext, _| {
-						for (offset, validated) in validated.iter().enumerate() {
-							failed_segment = Some(offset);
-							match &validated.segment {
-								StateSegment::Output(segment) => {
-									ext.extension.apply_validated_output_segments(
-										vec![segment.clone()],
-										bitmap,
-									)?
-								}
-								StateSegment::RangeProof(segment) => {
-									ext.extension.apply_validated_rangeproof_segments(
-										vec![segment.clone()],
-										bitmap,
-									)?
-								}
-								StateSegment::Kernel(segment) => ext
-									.extension
-									.apply_validated_kernel_segments(vec![segment.clone()])?,
-								StateSegment::Bitmap(_) => return Err(Error::InvalidSegmentId),
+				self.ensure_current()?;
+				let mut batch = self.store.batch_write()?;
+				txhashset::extending(&mut header_pmmr, &mut txhashset, &mut batch, |ext, _| {
+					for (offset, validated) in validated.iter().enumerate() {
+						failed_segment = Some(offset);
+						match &validated.segment {
+							StateSegment::Output(segment) => {
+								ext.extension.apply_validated_output_segments_in_batch(
+									vec![segment.clone()],
+									bitmap,
+								)?
 							}
-							failed_segment = None;
+							StateSegment::RangeProof(segment) => {
+								ext.extension.apply_validated_rangeproof_segments_in_batch(
+									vec![segment.clone()],
+									bitmap,
+								)?
+							}
+							StateSegment::Kernel(segment) => ext
+								.extension
+								.apply_validated_kernel_segments_in_batch(vec![segment.clone()])?,
+							StateSegment::Bitmap(_) => return Err(Error::InvalidSegmentId),
 						}
-						Ok(())
-					})
-				})();
-				self.finish_pending_operation("Failed to apply snapshot batch", result, marker)?;
+						failed_segment = None;
+					}
+					Ok(())
+				})?;
+				batch.commit()?;
 			}
-			self.ensure_robust()?;
+			self.ensure_current()?;
 			for (plan, count) in segments.iter_mut().zip(counts) {
 				plan.applied += count;
 			}

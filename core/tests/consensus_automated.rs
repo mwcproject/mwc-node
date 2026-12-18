@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "common/difficulty.rs"]
+mod difficulty;
+use difficulty::{repeat, repeat_offs};
+
 use mwc_core::consensus::{
 	next_difficulty, DifficultyCache, HeaderDifficultyInfo, AR_SCALE_DAMP_FACTOR, BLOCK_TIME_SEC,
 	DIFFICULTY_ADJUST_WINDOW, MIN_DIFFICULTY,
@@ -262,44 +266,5 @@ fn difficulty_header(height: u64) -> HeaderDifficultyInfo {
 		Difficulty::from_num(height + 1),
 		AR_SCALE_DAMP_FACTOR as u32,
 		false,
-	)
-}
-
-fn repeat(
-	interval: u64,
-	diff: HeaderDifficultyInfo,
-	len: u64,
-	cur_time: Option<u64>,
-) -> Vec<HeaderDifficultyInfo> {
-	let cur_time = match cur_time {
-		Some(t) => t,
-		None => Utc::now().timestamp() as u64,
-	};
-	// watch overflow here, length shouldn't be ridiculous anyhow
-	assert!(len < usize::MAX as u64);
-	let diffs = vec![diff.difficulty; len as usize];
-	let times = (0..(len as usize)).map(|n| n * interval as usize).rev();
-	let pairs = times.zip(diffs.iter());
-	pairs
-		.enumerate()
-		.map(|(index, (t, d))| {
-			HeaderDifficultyInfo::new(
-				index as u64,
-				None,
-				cur_time + t as u64,
-				*d,
-				diff.secondary_scaling,
-				diff.is_secondary,
-			)
-		})
-		.collect::<Vec<_>>()
-}
-
-fn repeat_offs(interval: u64, diff: u64, len: u64, from: u64) -> Vec<HeaderDifficultyInfo> {
-	repeat(
-		interval,
-		HeaderDifficultyInfo::from_ts_diff(0, 1, Difficulty::from_num(diff)),
-		len,
-		Some(from),
 	)
 }

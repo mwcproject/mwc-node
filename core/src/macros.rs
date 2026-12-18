@@ -41,33 +41,3 @@ macro_rules! try_iter_map_vec {
 		$thing.map($mapfn).collect::<Result<Vec<_>, _>>()?
 	};
 }
-
-/// Eliminate some of the boilerplate of deserialization (package ser) by
-/// passing just the list of reader function (with optional single param)
-/// Example before:
-///   let foo = reader.read_u64()?;
-///   let bar = reader.read_u32()?;
-///   let fixed_byte_var = reader.read_fixed_bytes(64)?;
-/// Example after:
-/// let (foo, bar, fixed_byte_var) = ser_multiread!(reader, read_u64,
-/// read_u32,   read_fixed_bytes(64));
-#[macro_export]
-macro_rules! ser_multiread {
-  ($rdr:ident, $($read_call:ident $(($val:expr)),*),*) => {
-    ( $($rdr.$read_call($($val),*)?),* )
-  }
-}
-
-/// Eliminate some of the boilerplate of serialization (package ser) by
-/// passing directly pairs of writer function and data to write.
-/// Example before:
-///   reader.write_u64(42)?;
-///   reader.write_u32(100)?;
-/// Example after:
-///   ser_multiwrite!(writer, [write_u64, 42], [write_u32, 100]);
-#[macro_export]
-macro_rules! ser_multiwrite {
-  ($wrtr:ident, $([ $write_call:ident, $val:expr ]),* ) => {
-    $($wrtr.$write_call($val)? );*
-  }
-}

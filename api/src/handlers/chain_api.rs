@@ -37,11 +37,11 @@ pub struct ChainHandler {
 }
 
 impl ChainHandler {
-	pub fn get_tip(&self) -> Result<Tip, Error> {
+	pub fn get_tip(&self) -> Result<ApiTip, Error> {
 		let head = w(&self.chain)?
 			.head()
 			.map_err(|e| Error::Internal(format!("can't get head: {}", e)))?;
-		Ok(Tip::from_tip(head))
+		Ok(ApiTip::from_tip(head))
 	}
 }
 
@@ -187,7 +187,7 @@ impl OutputHandler {
 		chain.with_output_read_snapshot(|snapshot| {
 			let mut outputs = Vec::with_capacity(parsed_commits.len());
 			for (commit_text, commit) in &parsed_commits {
-				match snapshot.get_unspent_output(*commit, include_merkle_proof) {
+				match snapshot.get_unspent_output_in_batch(*commit, include_merkle_proof) {
 					Ok(Some((output, _, pos, merkle_proof))) => {
 						outputs.push(OutputPrintable::from_output_snapshot(
 							&output,
@@ -212,7 +212,7 @@ impl OutputHandler {
 			}
 			if let Some((start_height, end_height)) = height_range {
 				for height in (start_height..=end_height).rev() {
-					let block_outputs = self.outputs_at_height(
+					let block_outputs = self.outputs_at_height_in_batch(
 						snapshot,
 						height,
 						None,
@@ -242,7 +242,7 @@ impl OutputHandler {
 		let include_proof = include_proof.unwrap_or(false);
 		chain.with_output_read_snapshot(|snapshot| {
 			let (last_retrieved_index, highest_index, outputs) = snapshot
-				.unspent_outputs_by_pmmr_index(start_index, max, end_index)
+				.unspent_outputs_by_pmmr_index_in_batch(start_index, max, end_index)
 				.map_err(|e| {
 					let msg = format!(
 						"Unspent outputs for PMMR {}-{:?}, {}",
@@ -254,7 +254,7 @@ impl OutputHandler {
 				.iter()
 				.map(|output| {
 					let (pos, merkle_proof) =
-						snapshot.get_output_status(&output.identifier(), false)?;
+						snapshot.get_output_status_in_batch(&output.identifier(), false)?;
 					OutputPrintable::from_output_snapshot(
 						output,
 						pos,
@@ -274,7 +274,7 @@ impl OutputHandler {
 		})
 	}
 
-	fn outputs_at_height(
+	fn outputs_at_height_in_batch(
 		&self,
 		snapshot: &mwc_chain::OutputReadSnapshot<'_>,
 		block_height: u64,
@@ -283,7 +283,7 @@ impl OutputHandler {
 		include_merkle_proof: bool,
 	) -> Result<BlockOutputs, Error> {
 		let header = snapshot
-			.get_body_header_by_height(block_height)
+			.get_body_header_by_height_in_batch(block_height)
 			.map_err(|e| {
 				let msg = format!("Header at height {}, {}", block_height, e);
 				Error::chain_read_error(e, msg)
@@ -293,13 +293,15 @@ impl OutputHandler {
 		// in the period between accepting the block and refreshing the wallet
 		let context_id = snapshot.get_context_id();
 		let header_hash = header.hash(context_id)?;
-		let block = snapshot.get_block_for_header(&header).map_err(|e| {
-			let msg = format!(
-				"Block at height {} for hash {}, {}",
-				block_height, header_hash, e
-			);
-			Error::chain_read_error(e, msg)
-		})?;
+		let block = snapshot
+			.get_block_for_header_in_batch(&header)
+			.map_err(|e| {
+				let msg = format!(
+					"Block at height {} for hash {}, {}",
+					block_height, header_hash, e
+				);
+				Error::chain_read_error(e, msg)
+			})?;
 		let outputs = block
 			.outputs()
 			.iter()
@@ -309,8 +311,8 @@ impl OutputHandler {
 				})
 			})
 			.map(|output| {
-				let (pos, merkle_proof) =
-					snapshot.get_output_status(&output.identifier(), include_merkle_proof)?;
+				let (pos, merkle_proof) = snapshot
+					.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
 				OutputPrintable::from_output_snapshot(
 					output,
 					pos,
@@ -388,29 +390,13 @@ impl KernelHandler {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::handlers::utils::unique_test_dir;
 	use mwc_crates::secp::ContextFlag;
 	use mwc_util::ToHex;
 	use std::fs;
 	use std::sync::{Arc, Weak};
-	use std::time::{SystemTime, UNIX_EPOCH};
 
 	const VALID_COMMIT: &str = "083eafae5d61a85ab07b12e1a51b3918d8e6de11fc6cde641d54af53608aa77b9f";
-
-	fn unique_test_dir(test_name: &str) -> String {
-		let unique = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.unwrap()
-			.as_nanos();
-		std::env::temp_dir()
-			.join(format!(
-				"mwc_api_{}_{}_{}",
-				test_name,
-				std::process::id(),
-				unique
-			))
-			.to_string_lossy()
-			.into_owned()
-	}
 
 	#[test]
 	fn parse_kernel_excess_accepts_normalized_commitment_hex() {

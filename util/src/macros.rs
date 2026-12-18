@@ -175,8 +175,8 @@ macro_rules! impl_array_newtype_encodable {
 			{
 				use std::fmt::{self, Formatter};
 
-				struct Visitor;
-				impl<'de> serde::de::Visitor<'de> for Visitor {
+				struct ArrayVisitor;
+				impl<'de> serde::de::Visitor<'de> for ArrayVisitor {
 					type Value = $thing;
 
 					fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
@@ -204,7 +204,7 @@ macro_rules! impl_array_newtype_encodable {
 					}
 				}
 
-				deserializer.deserialize_seq(Visitor)
+				deserializer.deserialize_seq(ArrayVisitor)
 			}
 		}
 

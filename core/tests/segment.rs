@@ -13,9 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
-
-use common::TestElem;
+#[path = "../../tests/common/pmmr.rs"]
+mod test_pmmr;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr;
 use mwc_core::core::pmmr::segment::{SegmentError, SegmentProof};
@@ -24,6 +23,7 @@ use mwc_core::core::{Segment, SegmentIdentifier};
 use mwc_core::ser;
 use mwc_crates::croaring::Bitmap;
 use std::convert::TryInto;
+use test_pmmr::TestElem;
 
 #[test]
 fn segment_identifier_display_handles_invalid_values() {
@@ -263,7 +263,7 @@ fn segment_from_pmmr_accepts_sparse_h10_result_at_twice_pibd_limit() {
 	// A dense segment exceeds the 2x PIBD limit, while the sparse
 	// resulting segment remains comfortably below it.
 	let rangeproof_leaf_size = 683;
-	let twice_pibd_limit = 2 * 256 * 1034;
+	let twice_pibd_limit = 2 * 256 * 1024;
 	let mut bitmap = Bitmap::new();
 	bitmap.add(511);
 
@@ -291,9 +291,9 @@ fn prunable_builder_skips_empty_subtrees_and_stops_at_payload_limit() {
 
 	impl DefaultHashable for CountedLeaf {}
 
-	impl ser::Writeable for CountedLeaf {
-		fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-			self.0.write(writer)
+	impl ser::NetworkWriteable for CountedLeaf {
+		fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+			self.0.write_network(writer)
 		}
 	}
 
@@ -303,10 +303,6 @@ fn prunable_builder_skips_empty_subtrees_and_stops_at_payload_limit() {
 		fn as_elmt(&self) -> Result<Self::E, ser::Error> {
 			READS.fetch_add(1, Ordering::Relaxed);
 			Ok(self.0)
-		}
-
-		fn elmt_size() -> Option<u16> {
-			TestElem::elmt_size()
 		}
 	}
 
@@ -392,9 +388,9 @@ fn segment_read_rejects_oversized_counts_before_allocation() {
 	let mut bytes = vec![0];
 	bytes.extend_from_slice(&0u64.to_be_bytes());
 	bytes.extend_from_slice(&oversized_count.to_be_bytes());
-	match ser::deserialize_default::<Segment<TestElem>, _>(0, &mut &bytes[..], true) {
+	match ser::deserialize_network_default::<Segment<TestElem>, _>(0, &mut &bytes[..], true) {
 		Err(ser::Error::TooLargeReadErr(msg)) => {
-			assert!(msg.contains("Segment::read n_hashes"), "{}", msg);
+			assert!(msg.contains("Segment::read_network n_hashes"), "{}", msg);
 		}
 		other => panic!("expected oversized n_hashes rejection, got {:?}", other),
 	}
@@ -403,9 +399,9 @@ fn segment_read_rejects_oversized_counts_before_allocation() {
 	bytes.extend_from_slice(&0u64.to_be_bytes());
 	bytes.extend_from_slice(&0u64.to_be_bytes());
 	bytes.extend_from_slice(&oversized_count.to_be_bytes());
-	match ser::deserialize_default::<Segment<TestElem>, _>(0, &mut &bytes[..], true) {
+	match ser::deserialize_network_default::<Segment<TestElem>, _>(0, &mut &bytes[..], true) {
 		Err(ser::Error::TooLargeReadErr(msg)) => {
-			assert!(msg.contains("Segment::read n_leaves"), "{}", msg);
+			assert!(msg.contains("Segment::read_network n_leaves"), "{}", msg);
 		}
 		other => panic!("expected oversized n_leaves rejection, got {:?}", other),
 	}
@@ -416,9 +412,13 @@ fn segment_proof_read_rejects_protocol_oversized_hash_count_before_allocation() 
 	let protocol_limit = u64::from(u64::BITS) * 2 + 1;
 	let mut bytes = Vec::new();
 	bytes.extend_from_slice(&(protocol_limit + 1).to_be_bytes());
-	match ser::deserialize_default::<SegmentProof, _>(0, &mut &bytes[..], true) {
+	match ser::deserialize_network_default::<SegmentProof, _>(0, &mut &bytes[..], true) {
 		Err(ser::Error::TooLargeReadErr(msg)) => {
-			assert!(msg.contains("SegmentProof::read n_hashes"), "{}", msg);
+			assert!(
+				msg.contains("SegmentProof::read_network n_hashes"),
+				"{}",
+				msg
+			);
 			assert!(msg.contains("protocol limit"), "{}", msg);
 		}
 		other => panic!(
@@ -437,7 +437,8 @@ fn segment_proof_read_allows_protocol_hash_count_limit() {
 		bytes.extend_from_slice(Hash::default().as_ref());
 	}
 
-	let proof = ser::deserialize_default::<SegmentProof, _>(0, &mut &bytes[..], true).unwrap();
+	let proof =
+		ser::deserialize_network_default::<SegmentProof, _>(0, &mut &bytes[..], true).unwrap();
 
 	assert_eq!(proof.size(), protocol_limit as usize);
 }
@@ -457,12 +458,13 @@ fn segment_validate_rejects_trailing_proof_hashes() {
 	valid.clone().validate(0, mmr_size, None, &root).unwrap();
 	let (id, hash_pos, hashes, leaf_pos, leaf_data, proof) = valid.parts();
 
-	let mut proof_bytes = ser::ser_vec(0, &proof, ser::ProtocolVersion(1), true).unwrap();
+	let mut proof_bytes =
+		ser::serialize_network_vec(0, &proof, ser::ProtocolVersion(1), true).unwrap();
 	let proof_hashes = u64::from_be_bytes(proof_bytes[..8].try_into().unwrap());
 	proof_bytes[..8].copy_from_slice(&proof_hashes.checked_add(1).unwrap().to_be_bytes());
 	proof_bytes.extend_from_slice(Hash::default().as_ref());
-	let proof =
-		ser::deserialize_default::<SegmentProof, _>(0, &mut &proof_bytes[..], true).unwrap();
+	let proof = ser::deserialize_network_default::<SegmentProof, _>(0, &mut &proof_bytes[..], true)
+		.unwrap();
 	let segment = Segment::from_parts(id, hash_pos, hashes, leaf_pos, leaf_data, proof).unwrap();
 
 	assert!(matches!(
@@ -474,8 +476,8 @@ fn segment_validate_rejects_trailing_proof_hashes() {
 #[test]
 fn segment_proof_reconstruct_root_rejects_incomplete_mmr_size() {
 	let proof_bytes = 0u64.to_be_bytes();
-	let proof =
-		ser::deserialize_default::<SegmentProof, _>(0, &mut &proof_bytes[..], true).unwrap();
+	let proof = ser::deserialize_network_default::<SegmentProof, _>(0, &mut &proof_bytes[..], true)
+		.unwrap();
 
 	assert!(matches!(
 		proof.reconstruct_root(0, 5, 3, 3, Hash::default(), 3),
@@ -536,13 +538,13 @@ mod prunable_equivalence {
 	use super::*;
 	use mwc_crates::rand::{rngs::StdRng, RngExt, SeedableRng};
 
-	type Source<'a> = pmmr::ReadonlyPMMR<'a, TestElem, pmmr::VecBackend<TestElem>>;
+	type SegmentSource<'a> = pmmr::ReadonlyPMMR<'a, TestElem, pmmr::VecBackend<TestElem>>;
 	const LEAF_SIZE: usize = 16;
 
 	// Test-only reference for the previous copy, prune, compact and extract
 	// algorithm. Return the payload charged before redundant hashes were trimmed.
 	fn legacy_segment(
-		source: &Source<'_>,
+		source: &SegmentSource<'_>,
 		id: SegmentIdentifier,
 		bitmap: &Bitmap,
 	) -> (Segment<TestElem>, usize) {
@@ -617,7 +619,8 @@ mod prunable_equivalence {
 		for hash in proof {
 			bytes.extend_from_slice(hash.as_ref());
 		}
-		let proof = ser::deserialize_default::<SegmentProof, _>(0, &mut &bytes[..], true).unwrap();
+		let proof =
+			ser::deserialize_network_default::<SegmentProof, _>(0, &mut &bytes[..], true).unwrap();
 		let segment = Segment::from_parts(id, hash_pos, hashes, leaf_pos, data, proof).unwrap();
 		// Validation performs the same trimming as the old builder.
 		let segment = segment
@@ -626,13 +629,13 @@ mod prunable_equivalence {
 		(segment, charged)
 	}
 
-	fn compare(source: &Source<'_>, bitmap: &Bitmap, id: SegmentIdentifier, case: &str) {
+	fn compare(source: &SegmentSource<'_>, bitmap: &Bitmap, id: SegmentIdentifier, case: &str) {
 		let (expected, limit) = legacy_segment(source, id, bitmap);
 		let build =
 			|limit| Segment::<TestElem>::from_pmmr(id, source, Some(bitmap), LEAF_SIZE, limit);
 		let actual = build(limit).unwrap_or_else(|e| panic!("{} {} at {}: {}", case, id, limit, e));
 		let serialize = |segment: &Segment<TestElem>| {
-			ser::ser_vec(0, segment, ser::ProtocolVersion(1), true).unwrap()
+			ser::serialize_network_vec(0, segment, ser::ProtocolVersion(1), true).unwrap()
 		};
 		assert_eq!(serialize(&actual), serialize(&expected), "{} {}", case, id);
 		actual

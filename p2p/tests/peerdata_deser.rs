@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use mwc_core::global::{set_local_chain_type, ChainTypes};
-use mwc_core::ser::{self, BinWriter, BufReader, ProtocolVersion, Writeable, Writer};
-use mwc_crates::bytes::Bytes;
+use mwc_core::ser::{self, ProtocolVersion};
 use mwc_crates::tempfile::TempDir;
 use mwc_p2p::PeerAddr;
 
@@ -23,7 +22,7 @@ fn make_peer(addr: &str) -> mwc_p2p::PeerData {
 		addr: PeerAddr::from_str(addr).unwrap(),
 		capabilities: mwc_p2p::types::Capabilities::UNKNOWN,
 		user_agent: "ok".to_string(),
-		flags: mwc_p2p::State::Healthy,
+		flags: mwc_p2p::PeerState::Healthy,
 		last_banned: 0,
 		ban_reason: mwc_p2p::types::ReasonForBan::None,
 		last_connected: 0,
@@ -31,99 +30,36 @@ fn make_peer(addr: &str) -> mwc_p2p::PeerData {
 	}
 }
 
-fn serialize_peer_without_version(peer: &mwc_p2p::PeerData) -> Vec<u8> {
-	let mut bytes = Vec::new();
-	{
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion::local(), 1, true);
-		peer.addr.write(&mut writer).unwrap();
-		writer.write_u32(peer.capabilities.bits()).unwrap();
-		writer.write_bytes(&peer.user_agent).unwrap();
-		writer.write_u8(peer.flags as u8).unwrap();
-		writer.write_i64(peer.last_banned).unwrap();
-		writer.write_i32(peer.ban_reason as i32).unwrap();
-		writer.write_i64(peer.last_connected).unwrap();
-	}
-	bytes
-}
-
-fn serialize_peer_without_last_connected_and_version(peer: &mwc_p2p::PeerData) -> Vec<u8> {
-	let mut bytes = Vec::new();
-	{
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion::local(), 1, true);
-		peer.addr.write(&mut writer).unwrap();
-		writer.write_u32(peer.capabilities.bits()).unwrap();
-		writer.write_bytes(&peer.user_agent).unwrap();
-		writer.write_u8(peer.flags as u8).unwrap();
-		writer.write_i64(peer.last_banned).unwrap();
-		writer.write_i32(peer.ban_reason as i32).unwrap();
-	}
-	bytes
-}
-
-fn assert_buf_reader_rejects_unexpected_eof(bytes: Vec<u8>) {
-	let mut bytes = Bytes::from(bytes);
-	let mut reader = BufReader::new(&mut bytes, ProtocolVersion::local(), 1, true);
-
-	match reader.body::<mwc_p2p::PeerData>() {
-		Err(ser::Error::IOErr(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
-		Ok(_) => panic!("expected truncated PeerData rejection"),
-		Err(err) => panic!("expected unexpected EOF, got {:?}", err),
-	}
-}
-
+// The first byte identifies the record layout. The last field still
+// records the protocol negotiated with this particular peer.
 #[test]
-fn peer_data_read_defaults_missing_last_connected_to_zero() {
-	let mut peer = make_peer("127.0.0.1:3414");
-	peer.last_connected = 42;
-	let mut bytes = serialize_peer_without_version(&peer);
-	bytes.truncate(bytes.len() - std::mem::size_of::<i64>());
-
-	let decoded: mwc_p2p::PeerData =
-		ser::deserialize_strict(&mut &bytes[..], ProtocolVersion::local(), 1, true).unwrap();
-
-	assert_eq!(decoded.last_connected, 0);
-	assert_eq!(decoded.version, ProtocolVersion(1));
-}
-
-#[test]
-fn peer_data_read_rejects_partial_last_connected_with_buffered_reader() {
-	let peer = make_peer("127.0.0.1:3414");
-	let mut bytes = serialize_peer_without_last_connected_and_version(&peer);
-	bytes.extend_from_slice(&[1, 2, 3]);
-
-	assert_buf_reader_rejects_unexpected_eof(bytes);
-}
-
-#[test]
-fn peer_data_read_defaults_missing_version_to_protocol_1() {
-	let peer = make_peer("127.0.0.1:3414");
-	let bytes = serialize_peer_without_version(&peer);
-
-	let decoded: mwc_p2p::PeerData =
-		ser::deserialize_strict(&mut &bytes[..], ProtocolVersion::local(), 1, true).unwrap();
-
-	assert_eq!(decoded.version, ProtocolVersion(1));
-}
-
-#[test]
-fn peer_data_read_rejects_partial_version_with_buffered_reader() {
-	let peer = make_peer("127.0.0.1:3414");
-	let mut bytes = serialize_peer_without_version(&peer);
-	bytes.extend_from_slice(&[1, 2]);
-
-	assert_buf_reader_rejects_unexpected_eof(bytes);
-}
-
-#[test]
-fn peer_data_roundtrips_protocol_version() {
+fn peer_record_version_is_independent_of_the_peer_protocol() {
 	let mut peer = make_peer("127.0.0.1:3414");
 	peer.version = ProtocolVersion(5);
-	let bytes = ser::ser_vec(1, &peer, ProtocolVersion::local(), true).unwrap();
+	peer.last_connected = 42;
+	let bytes = ser::serialize_db(1, &peer).unwrap();
+	assert_eq!(bytes[0], 1);
+	assert!(bytes.ends_with(&peer.version.value().to_be_bytes()));
 
-	let decoded: mwc_p2p::PeerData =
-		ser::deserialize_strict(&mut &bytes[..], ProtocolVersion::local(), 1, true).unwrap();
-
+	let decoded: mwc_p2p::PeerData = ser::deserialize_db(1, &bytes).unwrap();
 	assert_eq!(decoded.version, ProtocolVersion(5));
+	assert_eq!(decoded.last_connected, 42);
+}
+
+// V1 requires the full timestamp and protocol version, including when
+// truncation happens exactly on a field boundary.
+#[test]
+fn peer_record_rejects_incomplete_or_extra_fields() {
+	let peer = make_peer("127.0.0.1:3414");
+	let mut bytes = ser::serialize_db(1, &peer).unwrap();
+	for missing in 1..=12 {
+		assert!(matches!(
+			ser::deserialize_db::<mwc_p2p::PeerData>(1, &bytes[..bytes.len() - missing]),
+			Err(ser::Error::IOErr(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+		));
+	}
+	bytes.push(0);
+	assert!(ser::deserialize_db::<mwc_p2p::PeerData>(1, &bytes).is_err());
 }
 
 #[test]
@@ -131,7 +67,7 @@ fn peer_data_write_rejects_invalid_user_agent() {
 	let mut peer = make_peer("127.0.0.1:3414");
 	peer.user_agent = "bad\0agent".to_string();
 
-	match ser::ser_vec(1, &peer, ProtocolVersion::local(), true) {
+	match ser::serialize_db(1, &peer) {
 		Err(ser::Error::CorruptedData(message)) => {
 			assert!(
 				message.contains("PeerData.user_agent contains character outside printable ASCII")
@@ -148,7 +84,7 @@ fn peer_store_preserves_max_protocol_version() {
 
 	let dir = TempDir::new().unwrap();
 	let root = dir.path().to_str().unwrap();
-	let store = mwc_p2p::store::PeerStore::new(1, root).unwrap();
+	let store = mwc_p2p::store::PeerDataStore::new(1, root).unwrap();
 
 	let mut peer = make_peer("127.0.0.1:3414");
 	peer.version = ProtocolVersion(5);
@@ -167,10 +103,10 @@ fn peer_store_save_peer_reports_existing_ban_without_overwrite() {
 
 	let dir = TempDir::new().unwrap();
 	let root = dir.path().to_str().unwrap();
-	let store = mwc_p2p::store::PeerStore::new(1, root).unwrap();
+	let store = mwc_p2p::store::PeerDataStore::new(1, root).unwrap();
 
 	let mut banned_peer = make_peer("127.0.0.1:3414");
-	banned_peer.flags = mwc_p2p::State::Banned;
+	banned_peer.flags = mwc_p2p::PeerState::Banned;
 	banned_peer.last_banned = 42;
 	banned_peer.ban_reason = mwc_p2p::types::ReasonForBan::ManualBan;
 	banned_peer.version = ProtocolVersion(5);
@@ -184,7 +120,7 @@ fn peer_store_save_peer_reports_existing_ban_without_overwrite() {
 	assert!(!store.save_peer(&connected_peer).unwrap());
 
 	let decoded = store.get_peer(&banned_peer.addr).unwrap();
-	assert_eq!(decoded.flags, mwc_p2p::State::Banned);
+	assert_eq!(decoded.flags, mwc_p2p::PeerState::Banned);
 	assert_eq!(decoded.last_banned, 42);
 	assert_eq!(decoded.ban_reason, mwc_p2p::types::ReasonForBan::ManualBan);
 	assert_eq!(decoded.user_agent, "ok");
@@ -198,7 +134,7 @@ fn peer_store_save_peers_rejects_invalid_user_agent_without_commit() {
 
 	let dir = TempDir::new().unwrap();
 	let root = dir.path().to_str().unwrap();
-	let store = mwc_p2p::store::PeerStore::new(1, root).unwrap();
+	let store = mwc_p2p::store::PeerDataStore::new(1, root).unwrap();
 
 	let valid_peer = make_peer("127.0.0.1:3414");
 	let mut invalid_peer = make_peer("127.0.0.1:3415");
@@ -221,10 +157,10 @@ fn peer_store_save_peers_does_not_overwrite_banned_peer_with_non_banned_peer() {
 
 	let dir = TempDir::new().unwrap();
 	let root = dir.path().to_str().unwrap();
-	let store = mwc_p2p::store::PeerStore::new(1, root).unwrap();
+	let store = mwc_p2p::store::PeerDataStore::new(1, root).unwrap();
 
 	let mut banned_peer = make_peer("127.0.0.1:3414");
-	banned_peer.flags = mwc_p2p::State::Banned;
+	banned_peer.flags = mwc_p2p::PeerState::Banned;
 	banned_peer.last_banned = 42;
 	banned_peer.ban_reason = mwc_p2p::types::ReasonForBan::ManualBan;
 	banned_peer.version = ProtocolVersion(5);
@@ -233,12 +169,12 @@ fn peer_store_save_peers_does_not_overwrite_banned_peer_with_non_banned_peer() {
 	let mut defunct_peer = make_peer("127.0.0.1:3414");
 	defunct_peer.user_agent = "defunct".to_string();
 	defunct_peer.last_connected = 84;
-	defunct_peer.flags = mwc_p2p::State::Defunct;
+	defunct_peer.flags = mwc_p2p::PeerState::Defunct;
 	defunct_peer.version = ProtocolVersion(7);
 	store.save_peers(vec![defunct_peer]).unwrap();
 
 	let decoded = store.get_peer(&banned_peer.addr).unwrap();
-	assert_eq!(decoded.flags, mwc_p2p::State::Banned);
+	assert_eq!(decoded.flags, mwc_p2p::PeerState::Banned);
 	assert_eq!(decoded.last_banned, 42);
 	assert_eq!(decoded.ban_reason, mwc_p2p::types::ReasonForBan::ManualBan);
 	assert_eq!(decoded.user_agent, "ok");

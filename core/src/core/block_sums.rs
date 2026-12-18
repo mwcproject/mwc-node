@@ -17,7 +17,7 @@
 //! Allows fast "full" verification of kernel sums at a given block height.
 
 use crate::core::committed::{Committed, Error};
-use crate::ser::{self, Readable, Reader, Writeable, Writer};
+use crate::ser::{self, DBReadable, DBReader, DBWriteable, DBWriter};
 use mwc_crates::secp::pedersen::Commitment;
 use util::secp_static;
 
@@ -39,6 +39,8 @@ pub enum BlockSums {
 }
 
 impl BlockSums {
+	const DB_VERSION: u8 = 1;
+
 	/// Build non-empty block sums from the supplied commitment sums.
 	pub fn new(utxo_sum: Commitment, kernel_sum: Commitment) -> BlockSums {
 		BlockSums::NonEmpty {
@@ -53,8 +55,9 @@ impl BlockSums {
 	}
 }
 
-impl Writeable for BlockSums {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl DBWriteable for BlockSums {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		match self {
 			BlockSums::Empty => {
 				let zero_commit = secp_static::commit_to_zero_value();
@@ -95,8 +98,9 @@ impl Writeable for BlockSums {
 	}
 }
 
-impl Readable for BlockSums {
-	fn read<R: Reader>(reader: &mut R) -> Result<BlockSums, ser::Error> {
+impl DBReadable for BlockSums {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<BlockSums, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		let utxo_sum =
 			reader.read_fixed_bytes(mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE)?;
 		let kernel_sum =
@@ -189,7 +193,7 @@ impl<'a> Committed for (BlockSums, &'a dyn Committed) {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::ser::{deserialize_default, serialize_default, BinWriter};
+	use crate::ser::{deserialize_db, serialize_db};
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 
 	fn commitment(value: u64) -> Commitment {
@@ -205,40 +209,30 @@ mod tests {
 		.unwrap()
 	}
 
-	fn legacy_bytes(utxo_sum: Commitment, kernel_sum: Commitment) -> Vec<u8> {
-		let mut bytes = vec![];
-		{
-			let mut writer = BinWriter::default(0, &mut bytes, true);
-			writer.write_fixed_bytes(&utxo_sum).unwrap();
-			writer.write_fixed_bytes(&kernel_sum).unwrap();
-		}
-		bytes
+	fn block_sums_bytes(utxo_sum: Commitment, kernel_sum: Commitment) -> Vec<u8> {
+		[&[1u8][..], utxo_sum.as_ref(), kernel_sum.as_ref()].concat()
 	}
 
 	#[test]
-	fn empty_block_sums_round_trip_as_legacy_zero_pair() {
+	fn empty_block_sums_round_trip_as_versioned_zero_pair() {
 		let sums = BlockSums::empty();
 		let zero_commit = secp_static::commit_to_zero_value();
-		let mut bytes = vec![];
+		let bytes = serialize_db(0, &sums).unwrap();
 
-		serialize_default(0, &mut bytes, &sums, true).unwrap();
-
-		assert_eq!(bytes, legacy_bytes(zero_commit, zero_commit));
-		let decoded: BlockSums = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		assert_eq!(bytes, block_sums_bytes(zero_commit, zero_commit));
+		let decoded: BlockSums = deserialize_db(0, &bytes).unwrap();
 		assert!(matches!(decoded, BlockSums::Empty));
 	}
 
 	#[test]
-	fn non_empty_block_sums_keep_legacy_two_commitment_format() {
+	fn non_empty_block_sums_store_version_and_two_commitments() {
 		let utxo_sum = commitment(1);
 		let kernel_sum = commitment(2);
 		let sums = BlockSums::new(utxo_sum, kernel_sum);
-		let mut bytes = vec![];
+		let bytes = serialize_db(0, &sums).unwrap();
 
-		serialize_default(0, &mut bytes, &sums, true).unwrap();
-
-		assert_eq!(bytes, legacy_bytes(utxo_sum, kernel_sum));
-		let decoded: BlockSums = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		assert_eq!(bytes, block_sums_bytes(utxo_sum, kernel_sum));
+		let decoded: BlockSums = deserialize_db(0, &bytes).unwrap();
 		match decoded {
 			BlockSums::NonEmpty {
 				utxo_sum: decoded_utxo_sum,
@@ -254,9 +248,9 @@ mod tests {
 	#[test]
 	fn mixed_legacy_empty_sentinel_is_rejected() {
 		let zero_commit = secp_static::commit_to_zero_value();
-		let bytes = legacy_bytes(zero_commit, commitment(1));
+		let bytes = block_sums_bytes(zero_commit, commitment(1));
 
-		match deserialize_default::<BlockSums, _>(0, &mut &bytes[..], true) {
+		match deserialize_db::<BlockSums>(0, &bytes) {
 			Err(ser::Error::CorruptedData(msg)) => {
 				assert!(msg.contains("legacy empty sentinel"), "{}", msg);
 			}
@@ -267,13 +261,24 @@ mod tests {
 	#[test]
 	fn non_empty_block_sums_reject_legacy_empty_sentinel() {
 		let sums = BlockSums::new(secp_static::commit_to_zero_value(), commitment(1));
-		let mut bytes = vec![];
-
-		match serialize_default(0, &mut bytes, &sums, true) {
+		match serialize_db(0, &sums) {
 			Err(ser::Error::CorruptedData(msg)) => {
 				assert!(msg.contains("legacy empty sentinel"), "{}", msg);
 			}
 			other => panic!("expected non-empty sentinel rejection, got {:?}", other),
+		}
+	}
+
+	#[test]
+	fn non_empty_block_sums_reject_invalid_commitments_on_read_by_default() {
+		for bytes in [
+			block_sums_bytes(invalid_commitment(), commitment(1)),
+			block_sums_bytes(commitment(1), invalid_commitment()),
+		] {
+			assert!(matches!(
+				deserialize_db::<BlockSums>(0, &bytes),
+				Err(ser::Error::CorruptedData(msg)) if msg.contains("Unable to read BlockSums")
+			));
 		}
 	}
 
@@ -289,9 +294,7 @@ mod tests {
 				"Unable to write BlockSums kernel commitment",
 			),
 		] {
-			let mut bytes = vec![];
-
-			match serialize_default(0, &mut bytes, &sums, true) {
+			match serialize_db(0, &sums) {
 				Err(ser::Error::CorruptedData(msg)) => {
 					assert!(msg.contains(expected), "{}", msg);
 				}

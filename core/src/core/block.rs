@@ -25,7 +25,9 @@ use crate::core::{
 };
 use crate::pow::{verify_size, Difficulty, Proof, ProofOfWork};
 use crate::ser::{
-	self, deserialize_default, serialize_default, PMMRable, Readable, Reader, Writeable, Writer,
+	self, deserialize_network_default, serialize_network_default, DBReadable, DBReader,
+	DBWriteable, DBWriter, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter,
+	PMMRable, Reader, Writer,
 };
 use crate::{global, pow};
 use keychain::{self, BlindingFactor};
@@ -132,7 +134,7 @@ impl From<pmmr::Error> for Error {
 /// Header entry for storing in the header MMR.
 /// Note: we hash the block header itself and maintain the hash in the entry.
 /// This allows us to lookup the original header from the db as necessary.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderEntry {
 	/// Hash for the BlockHeader
 	pub hash: Hash,
@@ -142,11 +144,16 @@ pub struct HeaderEntry {
 	is_secondary: bool,
 }
 
-impl Readable for HeaderEntry {
-	fn read<R: Reader>(reader: &mut R) -> Result<HeaderEntry, ser::Error> {
-		let hash = Hash::read(reader)?;
+impl HeaderEntry {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBReadable for HeaderEntry {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<HeaderEntry, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		let hash = Hash::read_db(reader)?;
 		let timestamp = reader.read_u64()?;
-		let total_difficulty = Difficulty::read(reader)?;
+		let total_difficulty = Difficulty::read_db(reader)?;
 		let secondary_scaling = reader.read_u32()?;
 
 		// Using a full byte to represent the bool for now.
@@ -168,11 +175,12 @@ impl Readable for HeaderEntry {
 	}
 }
 
-impl Writeable for HeaderEntry {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.hash.write(writer)?;
+impl DBWriteable for HeaderEntry {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.hash.write_db(writer)?;
 		writer.write_u64(self.timestamp)?;
-		self.total_difficulty.write(writer)?;
+		self.total_difficulty.write_db(writer)?;
 		writer.write_u32(self.secondary_scaling)?;
 
 		// Using a full byte to represent the bool for now.
@@ -203,14 +211,14 @@ impl From<HeaderVersion> for u16 {
 	}
 }
 
-impl Writeable for HeaderVersion {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for HeaderVersion {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u16(self.0)
 	}
 }
 
-impl Readable for HeaderVersion {
-	fn read<R: Reader>(reader: &mut R) -> Result<HeaderVersion, ser::Error> {
+impl NetworkReadable for HeaderVersion {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<HeaderVersion, ser::Error> {
 		let version = reader.read_u16()?;
 		Ok(HeaderVersion(version))
 	}
@@ -271,17 +279,11 @@ impl PMMRable for BlockHeader {
 			is_secondary: self.pow.is_secondary(),
 		})
 	}
-
-	// Size is hash + u64 + difficulty + u32 + u8.
-	fn elmt_size() -> Option<u16> {
-		const LEN: usize = Hash::LEN + 8 + Difficulty::LEN + 4 + 1;
-		Some(LEN as u16)
-	}
 }
 
 /// Serialization of a block header
-impl Writeable for BlockHeader {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl BlockHeader {
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if !writer.serialization_mode().is_hash_mode() {
 			self.write_pre_pow(writer)?;
 		} else {
@@ -292,22 +294,36 @@ impl Writeable for BlockHeader {
 			// Therefore this hash describes the full header only once the header's
 			// PoW has been verified.
 		}
-		self.pow.write(writer)?;
-		Ok(())
+		self.pow.write_fields(writer)
+	}
+}
+
+impl NetworkWriteable for BlockHeader {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl DBWriteable for BlockHeader {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.write_fields(writer)
 	}
 }
 
 fn read_block_header<R: Reader>(reader: &mut R) -> Result<BlockHeader, ser::Error> {
-	let version = HeaderVersion::read(reader)?;
-	let (height, timestamp) = ser_multiread!(reader, read_u64, read_i64);
-	let prev_hash = Hash::read(reader)?;
-	let prev_root = Hash::read(reader)?;
-	let output_root = Hash::read(reader)?;
-	let range_proof_root = Hash::read(reader)?;
-	let kernel_root = Hash::read(reader)?;
-	let total_kernel_offset = BlindingFactor::read(reader)?;
-	let (output_mmr_size, kernel_mmr_size) = ser_multiread!(reader, read_u64, read_u64);
-	let pow = ProofOfWork::read(reader)?;
+	let version = HeaderVersion(reader.read_u16()?);
+	let height = reader.read_u64()?;
+	let timestamp = reader.read_i64()?;
+	let prev_hash = Hash::read_fields(reader)?;
+	let prev_root = Hash::read_fields(reader)?;
+	let output_root = Hash::read_fields(reader)?;
+	let range_proof_root = Hash::read_fields(reader)?;
+	let kernel_root = Hash::read_fields(reader)?;
+	let total_kernel_offset = ser::read_blinding_factor(reader)?;
+	let output_mmr_size = reader.read_u64()?;
+	let kernel_mmr_size = reader.read_u64()?;
+	let pow = ProofOfWork::read_fields(reader)?;
 
 	if timestamp > chrono::DateTime::<Utc>::MAX_UTC.timestamp()
 		|| timestamp < chrono::DateTime::<Utc>::MIN_UTC.timestamp()
@@ -338,13 +354,22 @@ fn read_block_header<R: Reader>(reader: &mut R) -> Result<BlockHeader, ser::Erro
 }
 
 /// Deserialization of a block header
-impl Readable for BlockHeader {
-	fn read<R: Reader>(reader: &mut R) -> Result<BlockHeader, ser::Error> {
+impl NetworkReadable for BlockHeader {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<BlockHeader, ser::Error> {
+		read_block_header(reader)
+	}
+}
+
+impl DBReadable for BlockHeader {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<BlockHeader, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		read_block_header(reader)
 	}
 }
 
 impl BlockHeader {
+	const DB_VERSION: u8 = 1;
+
 	const PRE_POW_WITHOUT_NONCE_LEN: usize = 2 // version
 			+ 8 // height
 			+ 8 // timestamp
@@ -390,21 +415,17 @@ impl BlockHeader {
 	pub fn write_pre_pow<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		self.validate_timestamp_precision()?;
 
-		self.version.write(writer)?;
-		ser_multiwrite!(
-			writer,
-			[write_u64, self.height],
-			[write_i64, self.timestamp.timestamp()],
-			[write_fixed_bytes, &self.prev_hash],
-			[write_fixed_bytes, &self.prev_root],
-			[write_fixed_bytes, &self.output_root],
-			[write_fixed_bytes, &self.range_proof_root],
-			[write_fixed_bytes, &self.kernel_root],
-			[write_fixed_bytes, &self.total_kernel_offset],
-			[write_u64, self.output_mmr_size],
-			[write_u64, self.kernel_mmr_size]
-		);
-		Ok(())
+		writer.write_u16(self.version.0)?;
+		writer.write_u64(self.height)?;
+		writer.write_i64(self.timestamp.timestamp())?;
+		writer.write_fixed_bytes(&self.prev_hash)?;
+		writer.write_fixed_bytes(&self.prev_root)?;
+		writer.write_fixed_bytes(&self.output_root)?;
+		writer.write_fixed_bytes(&self.range_proof_root)?;
+		writer.write_fixed_bytes(&self.kernel_root)?;
+		writer.write_fixed_bytes(&self.total_kernel_offset)?;
+		writer.write_u64(self.output_mmr_size)?;
+		writer.write_u64(self.kernel_mmr_size)
 	}
 
 	/// Return the pre-pow, unhashed
@@ -415,7 +436,7 @@ impl BlockHeader {
 		let mut header_buf = vec![];
 		{
 			let mut writer =
-				ser::BinWriter::default(self.pow.proof.context_id, &mut header_buf, true);
+				ser::BinNetworkWriter::default(self.pow.proof.context_id, &mut header_buf, true);
 			self.write_pre_pow(&mut writer)?;
 			self.pow.write_pre_pow(&mut writer)?;
 			writer.write_u64(self.pow.nonce)?;
@@ -464,12 +485,12 @@ impl BlockHeader {
 		}
 
 		// Serialize and append serialized nonce and proof
-		serialize_default(context_id, &mut header_bytes, &nonce, true)?;
-		serialize_default(context_id, &mut header_bytes, &proof, true)?;
+		serialize_network_default(context_id, &mut header_bytes, &nonce, true)?;
+		serialize_network_default(context_id, &mut header_bytes, &proof, true)?;
 
 		// Deserialize header from constructed bytes
 		let mut input = &header_bytes[..];
-		let header: BlockHeader = deserialize_default(context_id, &mut input, true)?;
+		let header: BlockHeader = deserialize_network_default(context_id, &mut input, true)?;
 		if !input.is_empty() {
 			return Err(ser::Error::CorruptedData(format!(
 				"Trailing bytes after reconstructed header: {}",
@@ -566,15 +587,15 @@ impl From<UntrustedBlockHeader> for BlockHeader {
 pub struct UntrustedBlockHeader(BlockHeader);
 
 /// Deserialization of an untrusted block header
-impl Readable for UntrustedBlockHeader {
-	fn read<R: Reader>(reader: &mut R) -> Result<UntrustedBlockHeader, ser::Error> {
+impl NetworkReadable for UntrustedBlockHeader {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<UntrustedBlockHeader, ser::Error> {
 		let header = read_block_header(reader)?;
 		// 12 * (consensus::BLOCK_TIME_SEC as i64)) contains only the constants - it is safe
 		let max_future_timestamp = Utc::now()
 			.checked_add_signed(Duration::seconds(12 * (consensus::BLOCK_TIME_SEC as i64)))
 			.ok_or_else(|| {
 				ser::Error::DataOverflow(
-					"UntrustedBlockHeader::read, max_future_timestamp calculation".into(),
+					"UntrustedBlockHeader::read_network, max_future_timestamp calculation".into(),
 				)
 			})?;
 		if header.timestamp > max_future_timestamp {
@@ -624,13 +645,13 @@ impl Readable for UntrustedBlockHeader {
 		// Validate global output and kernel MMR sizes against upper bounds based on block height.
 		let output_mmr_count = header.output_mmr_count().map_err(|e| {
 			ser::Error::DataOverflow(format!(
-				"UntrustedBlockHeader::read, output_mmr_size={} error={}",
+				"UntrustedBlockHeader::read_network, output_mmr_size={} error={}",
 				header.output_mmr_size, e
 			))
 		})?;
 		let kernel_mmr_count = header.kernel_mmr_count().map_err(|e| {
 			ser::Error::DataOverflow(format!(
-				"UntrustedBlockHeader::read, kernel_mmr_size={} error={}",
+				"UntrustedBlockHeader::read_network, kernel_mmr_size={} error={}",
 				header.kernel_mmr_size, e
 			))
 		})?;
@@ -638,7 +659,7 @@ impl Readable for UntrustedBlockHeader {
 			.map_err(|e| ser::Error::CorruptedData(format!("Tx global weight error, {}", e)))?;
 		let height_plus_1 = header.height.checked_add(1).ok_or_else(|| {
 			ser::Error::DataOverflow(format!(
-				"UntrustedBlockHeader::read, header_height={}",
+				"UntrustedBlockHeader::read_network, header_height={}",
 				header.height
 			))
 		})?;
@@ -646,7 +667,7 @@ impl Readable for UntrustedBlockHeader {
 			.checked_mul(height_plus_1)
 			.ok_or_else(|| {
 				ser::Error::DataOverflow(format!(
-					"UntrustedBlockHeader::read, max_block_weight={} height_plus_1={}",
+					"UntrustedBlockHeader::read_network, max_block_weight={} height_plus_1={}",
 					global::max_block_weight(reader.get_context_id()),
 					height_plus_1
 				))
@@ -690,59 +711,91 @@ impl Hashed for Block {
 	}
 }
 
-/// Implementation of Writeable for a block, defines how to write the block to a
-/// binary writer. Differentiates between writing the block for the purpose of
-/// full serialization and the one of just extracting a hash.
-impl Writeable for Block {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.write_legacy(writer)?;
-		if !writer.serialization_mode().is_hash_mode() {
-			write_coinbase_opening(&self.header, self.coinbase_opening.as_ref(), writer)?;
-		}
-		Ok(())
+/// Peers receive the block body and any negotiated opening. Only the header contributes to the hash.
+impl NetworkWriteable for Block {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_network_legacy(writer)?;
+		write_network_coinbase_opening(&self.header, self.coinbase_opening.as_ref(), writer)
 	}
 }
 
-/// Canonical storage and extended-wire encoding. Preactivation blocks keep
-/// their original bytes; activated blocks append one required 33-byte opening.
-impl Readable for Block {
-	fn read<R: Reader>(reader: &mut R) -> Result<Block, ser::Error> {
-		let mut block = Self::read_legacy(reader)?;
-		block.coinbase_opening = read_coinbase_opening(&block.header, reader)?;
+impl DBWriteable for Block {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.header.write_db(writer)?;
+		self.body.write_db(writer)?;
+		write_coinbase_opening(&self.header, self.coinbase_opening.as_ref(), writer)
+	}
+}
+
+/// In both storage and the extended wire format, activated blocks append
+/// one required 33-byte opening after the body.
+impl NetworkReadable for Block {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Block, ser::Error> {
+		let mut block = Self::read_network_legacy(reader)?;
+		block.coinbase_opening = read_network_coinbase_opening(&block.header, reader)?;
 		Ok(block)
 	}
 }
 
-pub(super) fn read_coinbase_opening<R: Reader>(
+impl DBReadable for Block {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Block, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		let header = BlockHeader::read_db(reader)?;
+		let body = TransactionBody::read_db(reader)?;
+		let coinbase_opening = read_coinbase_opening(&header, reader)?;
+		Ok(Self {
+			header,
+			body,
+			coinbase_opening,
+		})
+	}
+}
+
+// Only the peer's negotiated format can omit the opening of an activated block.
+// Database records always follow the activation rule in read_coinbase_opening.
+pub(super) fn read_network_coinbase_opening<R: NetworkReader>(
 	header: &BlockHeader,
 	reader: &mut R,
 ) -> Result<Option<Opening>, ser::Error> {
 	if !reader.block_extra() {
 		return Ok(None);
 	}
+	read_coinbase_opening(header, reader)
+}
+
+fn read_coinbase_opening<R: Reader>(
+	header: &BlockHeader,
+	reader: &mut R,
+) -> Result<Option<Opening>, ser::Error> {
 	if consensus::is_coinbase_binding_enabled(reader.get_context_id(), header.height) {
-		Ok(Some(Opening::read(reader)?))
+		Ok(Some(ser::read_opening(reader)?))
 	} else {
 		Ok(None)
 	}
 }
 
-pub(super) fn write_coinbase_opening<W: Writer>(
+pub(super) fn write_network_coinbase_opening<W: NetworkWriter>(
 	header: &BlockHeader,
 	opening: Option<&Opening>,
 	writer: &mut W,
 ) -> Result<(), ser::Error> {
-	if !writer.block_extra() {
+	if writer.serialization_mode().is_hash_mode() || !writer.block_extra() {
 		return Ok(());
 	}
+	write_coinbase_opening(header, opening, writer)
+}
+
+fn write_coinbase_opening<W: Writer>(
+	header: &BlockHeader,
+	opening: Option<&Opening>,
+	writer: &mut W,
+) -> Result<(), ser::Error> {
 	if consensus::is_coinbase_binding_enabled(writer.get_context_id(), header.height) {
-		opening
-			.ok_or_else(|| {
-				ser::Error::CorruptedData(
-					"activated block is missing its Coinbase S2C opening".into(),
-				)
-			})?
-			.write(writer)
+		let opening = opening.ok_or_else(|| {
+			ser::Error::CorruptedData("activated block is missing its Coinbase S2C opening".into())
+		})?;
+		ser::write_opening(opening, writer)
 	} else if opening.is_some() {
 		Err(ser::Error::CorruptedData(
 			"preactivation block must not contain a Coinbase S2C opening".into(),
@@ -775,22 +828,24 @@ impl Committed for Block {
 }
 
 impl Block {
+	const DB_VERSION: u8 = 1;
+
 	/// Encode the original block representation for peers without BLOCK_EXTRA.
-	/// Database writes use Writeable instead, preserving the required opening.
-	pub fn write_legacy<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.header.write(writer)?;
+	/// The database format preserves the required opening through `Block::write_db`.
+	pub fn write_network_legacy<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.header.write_network(writer)?;
 		if !writer.serialization_mode().is_hash_mode() {
-			self.body.write(writer)?;
+			self.body.write_network(writer)?;
 		}
 		Ok(())
 	}
 
 	/// Decode the original block representation. An activated block received
 	/// this way is incomplete and cannot pass stateful binding validation.
-	pub fn read_legacy<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+	pub fn read_network_legacy<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		Ok(Self {
-			header: BlockHeader::read(reader)?,
-			body: TransactionBody::read(reader)?,
+			header: BlockHeader::read_network(reader)?,
+			body: TransactionBody::read_network(reader)?,
 			coinbase_opening: None,
 		})
 	}
@@ -1167,20 +1222,20 @@ impl UntrustedBlock {
 }
 
 /// Deserialization of an untrusted block header
-impl Readable for UntrustedBlock {
-	fn read<R: Reader>(reader: &mut R) -> Result<UntrustedBlock, ser::Error> {
-		let mut block = Self::read_legacy(reader)?;
-		block.0.coinbase_opening = read_coinbase_opening(&block.0.header, reader)?;
+impl NetworkReadable for UntrustedBlock {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<UntrustedBlock, ser::Error> {
+		let mut block = Self::read_network_legacy(reader)?;
+		block.0.coinbase_opening = read_network_coinbase_opening(&block.0.header, reader)?;
 		Ok(block)
 	}
 }
 
 impl UntrustedBlock {
 	/// Read and check the legacy wire representation before any stateful checks.
-	pub fn read_legacy<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+	pub fn read_network_legacy<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
 		// we validate header here before parsing the body
-		let header = UntrustedBlockHeader::read(reader)?;
-		let body = TransactionBody::read(reader)?;
+		let header = UntrustedBlockHeader::read_network(reader)?;
+		let body = TransactionBody::read_network(reader)?;
 		let block = Block {
 			header: header.into(),
 			body,
@@ -1217,7 +1272,7 @@ mod opening_serialization_tests {
 		block.header.height = consensus::COINBASE_BINDING_TESTING_HEIGHT - 1;
 		let mut legacy = Vec::new();
 		block
-			.write_legacy(&mut ser::BinWriter::new(
+			.write_network_legacy(&mut ser::BinNetworkWriter::new(
 				&mut legacy,
 				version,
 				CONTEXT,
@@ -1225,15 +1280,16 @@ mod opening_serialization_tests {
 			))
 			.unwrap();
 		assert_eq!(
-			ser::ser_vec(CONTEXT, &block, version, true).unwrap(),
+			ser::serialize_network_vec(CONTEXT, &block, version, true).unwrap(),
 			legacy
 		);
 		let restored: Block =
-			ser::deserialize_strict(&mut legacy.as_slice(), version, CONTEXT, true).unwrap();
+			ser::deserialize_network_strict(&mut legacy.as_slice(), version, CONTEXT, true)
+				.unwrap();
 		assert_eq!(restored.coinbase_opening, None);
 		let mut without_extra = Vec::new();
 		block
-			.write(&mut ser::BinWriter::new(
+			.write_network(&mut ser::BinNetworkWriter::new(
 				&mut without_extra,
 				version,
 				CONTEXT,
@@ -1243,10 +1299,10 @@ mod opening_serialization_tests {
 		assert_eq!(without_extra, legacy);
 		let compact_before_activation = CompactBlock::from(block.clone()).unwrap();
 		let compact_before_bytes =
-			ser::ser_vec(CONTEXT, &compact_before_activation, version, true).unwrap();
+			ser::serialize_network_vec(CONTEXT, &compact_before_activation, version, true).unwrap();
 		without_extra.clear();
 		compact_before_activation
-			.write(&mut ser::BinWriter::new(
+			.write_network(&mut ser::BinNetworkWriter::new(
 				&mut without_extra,
 				version,
 				CONTEXT,
@@ -1256,8 +1312,8 @@ mod opening_serialization_tests {
 		assert_eq!(without_extra, compact_before_bytes);
 
 		block.header.height = consensus::COINBASE_BINDING_TESTING_HEIGHT;
-		assert!(ser::ser_vec(CONTEXT, &block, version, true).is_err());
-		assert!(ser::ser_vec(
+		assert!(ser::serialize_network_vec(CONTEXT, &block, version, true).is_err());
+		assert!(ser::serialize_network_vec(
 			CONTEXT,
 			&CompactBlock::from(block.clone()).unwrap(),
 			version,
@@ -1267,19 +1323,19 @@ mod opening_serialization_tests {
 		block.coinbase_opening = Some(opening);
 		legacy.clear();
 		block
-			.write_legacy(&mut ser::BinWriter::new(
+			.write_network_legacy(&mut ser::BinNetworkWriter::new(
 				&mut legacy,
 				version,
 				CONTEXT,
 				true,
 			))
 			.unwrap();
-		let encoded = ser::ser_vec(CONTEXT, &block, version, true).unwrap();
+		let encoded = ser::serialize_network_vec(CONTEXT, &block, version, true).unwrap();
 		assert_eq!(&encoded[..legacy.len()], legacy.as_slice());
 		assert_eq!(&encoded[legacy.len()..], &opening.serialize());
 		without_extra.clear();
 		block
-			.write(&mut ser::BinWriter::new(
+			.write_network(&mut ser::BinNetworkWriter::new(
 				&mut without_extra,
 				version,
 				CONTEXT,
@@ -1289,38 +1345,43 @@ mod opening_serialization_tests {
 		assert_eq!(without_extra, legacy);
 		let mut body = encoded.as_slice();
 		assert_eq!(
-			ser::BufReader::new(&mut body, version, CONTEXT, true)
-				.body_full::<Block>()
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, true)
+				.read_network_body_strict::<Block>()
 				.unwrap()
 				.coinbase_opening,
 			Some(opening)
 		);
 		let mut body = without_extra.as_slice();
 		assert_eq!(
-			ser::BufReader::new(&mut body, version, CONTEXT, false)
-				.body_full::<Block>()
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, false)
+				.read_network_body_strict::<Block>()
 				.unwrap()
 				.coinbase_opening,
 			None
 		);
 		let mut body = without_extra.as_slice();
-		assert!(ser::BufReader::new(&mut body, version, CONTEXT, true)
-			.body_full::<Block>()
-			.is_err());
+		assert!(
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, true)
+				.read_network_body_strict::<Block>()
+				.is_err()
+		);
 		// A peer that did not negotiate extra data must not silently accept it.
 		let mut body = encoded.as_slice();
-		assert!(ser::BufReader::new(&mut body, version, CONTEXT, false)
-			.body_full::<Block>()
-			.is_err());
+		assert!(
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, false)
+				.read_network_body_strict::<Block>()
+				.is_err()
+		);
 		let restored: Block =
-			ser::deserialize_strict(&mut encoded.as_slice(), version, CONTEXT, true).unwrap();
+			ser::deserialize_network_strict(&mut encoded.as_slice(), version, CONTEXT, true)
+				.unwrap();
 		assert_eq!(restored.coinbase_opening, Some(opening));
 		assert_eq!(
 			restored.hash(CONTEXT).unwrap(),
 			block.header.hash(CONTEXT).unwrap()
 		);
 		for length in [legacy.len(), encoded.len() - 1] {
-			assert!(ser::deserialize_strict::<Block, _>(
+			assert!(ser::deserialize_network_strict::<Block, _>(
 				&mut &encoded[..length],
 				version,
 				CONTEXT,
@@ -1330,7 +1391,7 @@ mod opening_serialization_tests {
 		}
 		let mut trailing = encoded.clone();
 		trailing.push(0);
-		assert!(ser::deserialize_strict::<Block, _>(
+		assert!(ser::deserialize_network_strict::<Block, _>(
 			&mut trailing.as_slice(),
 			version,
 			CONTEXT,
@@ -1339,18 +1400,18 @@ mod opening_serialization_tests {
 		.is_err());
 		let compact = CompactBlock::from(block.clone()).unwrap();
 		assert_eq!(compact.hash(CONTEXT).unwrap(), block.hash(CONTEXT).unwrap());
-		let bytes = ser::ser_vec(CONTEXT, &compact, version, true).unwrap();
+		let bytes = ser::serialize_network_vec(CONTEXT, &compact, version, true).unwrap();
 		let mut body = bytes.as_slice();
 		assert_eq!(
-			ser::BufReader::new(&mut body, version, CONTEXT, true)
-				.body_full::<CompactBlock>()
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, true)
+				.read_network_body_strict::<CompactBlock>()
 				.unwrap()
 				.coinbase_opening,
 			Some(opening)
 		);
 		without_extra.clear();
 		compact
-			.write(&mut ser::BinWriter::new(
+			.write_network(&mut ser::BinNetworkWriter::new(
 				&mut without_extra,
 				version,
 				CONTEXT,
@@ -1361,26 +1422,30 @@ mod opening_serialization_tests {
 		assert_eq!(&bytes[without_extra.len()..], &opening.serialize());
 		let mut body = without_extra.as_slice();
 		assert_eq!(
-			ser::BufReader::new(&mut body, version, CONTEXT, false)
-				.body_full::<CompactBlock>()
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, false)
+				.read_network_body_strict::<CompactBlock>()
 				.unwrap()
 				.coinbase_opening,
 			None
 		);
 		let mut body = without_extra.as_slice();
-		assert!(ser::BufReader::new(&mut body, version, CONTEXT, true)
-			.body_full::<CompactBlock>()
-			.is_err());
+		assert!(
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, true)
+				.read_network_body_strict::<CompactBlock>()
+				.is_err()
+		);
 		let mut body = bytes.as_slice();
-		assert!(ser::BufReader::new(&mut body, version, CONTEXT, false)
-			.body_full::<CompactBlock>()
-			.is_err());
+		assert!(
+			ser::BufferedNetworkReader::new(&mut body, version, CONTEXT, false)
+				.read_network_body_strict::<CompactBlock>()
+				.is_err()
+		);
 		let compact: CompactBlock =
-			ser::deserialize_strict(&mut bytes.as_slice(), version, CONTEXT, true).unwrap();
+			ser::deserialize_network_strict(&mut bytes.as_slice(), version, CONTEXT, true).unwrap();
 		let hydrated = Block::hydrate_from(compact, &[]).unwrap();
 		assert_eq!(hydrated.coinbase_opening, block.coinbase_opening);
 		assert_eq!(
-			ser::ser_vec(CONTEXT, &hydrated, version, true).unwrap(),
+			ser::serialize_network_vec(CONTEXT, &hydrated, version, true).unwrap(),
 			encoded
 		);
 	}

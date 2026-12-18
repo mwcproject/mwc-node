@@ -37,7 +37,7 @@ validated chain data.
 | Mode | Initial state and block download | Retained history |
 | --- | --- | --- |
 | Normal node, `archive_mode = false` (default) | Use PIBD when the local fork point is behind the selected archive height, then download subsequent blocks. Otherwise reuse local state. | Retain headers, kernels, required output/rangeproof state and a recent block-body window; older data is subject to pruning. |
-| Archive node, `archive_mode = true` | Start directly with PeerSync. Download headers and block bodies from genesis on a new database, skipping checkpoint discovery and PIBD state import. | Retain historical full block bodies for archival use and serving other nodes. State-file compaction can still run. |
+| Archive node, `archive_mode = true` | Start directly with PeerSync. Download headers and block bodies from genesis on a new database, skipping checkpoint discovery and PIBD state import. | Retain historical full block bodies for archival use and serving other nodes. PMMR compaction can still run. |
 
 Set `archive_mode` in `[server]` in `mwc-server.toml`. Choose archive mode before
 initial synchronization if full block history is required: changing the setting
@@ -54,7 +54,7 @@ assumptions differ.
 
 ## Overall workflow
 
-1. Open and recover the local chain database, validate its state and rebuild
+1. Open the local chain database, validate its state and rebuild
    required indexes. Startup validation can take time before network downloads
    begin.
 2. Connect to peers on the configured network and obtain usable height/work
@@ -228,7 +228,7 @@ are rejected by the [protocol handler](../../p2p/src/protocol.rs).
 
 Receiving all segments is only the start of final state validation. The node:
 
-1. Reconstructs leaf sets and checks state roots against the archive header.
+1. Reconstructs the shared UTXO bitmap and checks state roots against the archive header.
 2. Checks the kernel history against the headers, including historical kernel
    roots and contextual kernel-position rules.
 3. Validates the MMR structure, sizes and output/rangeproof consistency.
@@ -354,22 +354,27 @@ the peers that endorsed the snapshot root.
 
 ### Restarting after an interruption
 
-Chain writes and resets use persistent recovery markers. Startup reconciles
-the committed database and MMR state before synchronization uses them. A
-partially downloaded or partially installed snapshot is not treated as valid
-just because files exist on disk.
+The node commits chain heads, records, indexes, PMMR changes and bitmap
+updates together in MDBX. A nested write merges into its parent. Only the
+outer commit publishes the changes. On restart the node reads the last
+committed state.
+
+PIBD writes the incoming body to a separate set of tables. Readers continue
+to see the live body until validation and index construction finish. One
+transaction selects the completed tables. A new download clears the inactive
+tables before applying segments.
 
 Snapshot endorsements and request tracking are in memory. If the process
 restarts after importing a snapshot but before saving a subsequent full block,
 the imported head has neither its full block body nor an established body tail.
 Startup resets that imported body state and repeats PIBD while preserving
-headers through the recovery path. Once a subsequent full block is saved,
+the selected headers. Once a subsequent full block is saved,
 ordinary restart behavior applies. Interrupted downloads are therefore not
 guaranteed to resume at their previous segment count.
 
 Local storage failures and corrupt retained records can require recovery or
 prevent startup. They must not be interpreted simply as a lack of peers.
-[Chain initialization and recovery](../../chain/src/chain.rs) implement these
+[Chain initialization](../../chain/src/chain.rs) implements these
 checks.
 
 ## Security assumptions
@@ -423,7 +428,7 @@ tip and connection count. See [API access and authentication](../api/api.md).
 
 Progress values are local to each stage. Segment counts are not byte counts,
 and download completion does not mean cryptographic validation or index
-building has finished. Startup recovery can also display validation stages.
+building has finished. Startup can also display validation stages.
 
 The current tip-distance threshold is ten blocks. The coordinator can keep
 `no_sync` while following gaps smaller than ten blocks; the separate

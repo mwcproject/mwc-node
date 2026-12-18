@@ -41,11 +41,11 @@ pub mod types;
 pub use crate::conn::SEND_CHANNEL_CAP;
 pub use crate::peer::Peer;
 pub use crate::peers::{PeerCleanupSummary, Peers};
-pub use crate::serv::{DummyAdapter, Server};
-pub use crate::store::{PeerData, State};
+pub use crate::serv::{DummyAdapter, P2PServer};
+pub use crate::store::{PeerData, PeerState};
 pub use crate::tracker::{EventType, RequestType};
 pub use crate::types::{
-	BroadcastError, Capabilities, ChainAdapter, Direction, Error, P2PConfig, PeerAddr, PeerInfo,
+	BroadcastError, Capabilities, Direction, Error, P2PChainAdapter, P2PConfig, PeerAddr, PeerInfo,
 	ReasonForBan, Seeding, TorBridgeConfig, TorConfig, TorTransportConfig, MAX_BLOCK_HEADERS,
 	MAX_LOCATORS, MAX_PEER_ADDRS,
 };

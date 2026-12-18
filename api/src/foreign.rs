@@ -21,7 +21,7 @@ use crate::handlers::peers_api::PeersConnectedHandler;
 use crate::handlers::pool_api::PoolHandler;
 use crate::handlers::utils::w;
 use crate::types::{
-	BlockHeaderPrintable, BlockPrintable, LocatedTxKernel, OutputListing, OutputPrintable, Tip,
+	ApiTip, BlockHeaderPrintable, BlockPrintable, LocatedTxKernel, OutputListing, OutputPrintable,
 	Version,
 };
 use crate::{rest::*, BlockListing};
@@ -309,11 +309,11 @@ where
 	///
 	/// # Returns
 	/// * Result Containing:
-	/// * A [`Tip`](types/struct.Tip.html)
+	/// * A [`ApiTip`]
 	/// * or [`Error`](struct.Error.html) if an error is encountered.
 	///
 
-	pub fn get_tip(&self) -> Result<Tip, Error> {
+	pub fn get_tip(&self) -> Result<ApiTip, Error> {
 		let chain_handler = ChainHandler {
 			chain: self.chain.clone(),
 		};

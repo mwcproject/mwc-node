@@ -433,8 +433,8 @@ pub mod string_or_u64 {
 	where
 		D: Deserializer<'de>,
 	{
-		struct Visitor;
-		impl<'a> de::Visitor<'a> for Visitor {
+		struct U64Visitor;
+		impl<'a> de::Visitor<'a> for U64Visitor {
 			type Value = u64;
 			fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
 				write!(
@@ -453,7 +453,7 @@ pub mod string_or_u64 {
 					.map_err(|e| de::Error::custom(format!("Fail to parse u64 {}, {}", s, e)))
 			}
 		}
-		deserializer.deserialize_any(Visitor)
+		deserializer.deserialize_any(U64Visitor)
 	}
 }
 
@@ -480,8 +480,8 @@ pub mod opt_string_or_u64 {
 	where
 		D: Deserializer<'de>,
 	{
-		struct Visitor;
-		impl<'a> de::Visitor<'a> for Visitor {
+		struct OptionalU64Visitor;
+		impl<'a> de::Visitor<'a> for OptionalU64Visitor {
 			type Value = Option<u64>;
 			fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
 				write!(
@@ -505,7 +505,7 @@ pub mod opt_string_or_u64 {
 				Ok(Some(val))
 			}
 		}
-		deserializer.deserialize_any(Visitor)
+		deserializer.deserialize_any(OptionalU64Visitor)
 	}
 }
 
@@ -630,16 +630,22 @@ mod test {
 		assert!(err.contains("128 hex characters"));
 	}
 
+	#[derive(Serialize, Deserialize, Debug)]
+	#[serde(crate = "serde")]
+	struct OptionSigTest {
+		#[serde(with = "option_sig_serde")]
+		pub sig: Option<AggSigSignature>,
+	}
+
+	#[derive(Serialize, Deserialize, Debug)]
+	#[serde(crate = "serde")]
+	struct OptionSecretKeyTest {
+		#[serde(with = "option_seckey_serde")]
+		pub key: Option<SecretKey>,
+	}
+
 	#[test]
 	fn rejects_overlong_malformed_optional_signature_without_echoing_input() {
-		#[allow(dead_code)]
-		#[derive(Deserialize, Debug)]
-		#[serde(crate = "serde")]
-		struct OptionSigTest {
-			#[serde(with = "option_sig_serde")]
-			pub sig: Option<AggSigSignature>,
-		}
-
 		let s = SerTest::random();
 		let sig = sig_serde::serialize(&s.sig, serde_json::value::Serializer).unwrap();
 		let sig = sig.as_str().unwrap();
@@ -689,13 +695,6 @@ mod test {
 
 	#[test]
 	fn rejects_invalid_optional_signature_serialization() {
-		#[derive(Serialize, Debug)]
-		#[serde(crate = "serde")]
-		struct OptionSigTest {
-			#[serde(with = "option_sig_serde")]
-			pub sig: Option<AggSigSignature>,
-		}
-
 		let res = serde_json::to_string(&OptionSigTest {
 			sig: Some(AggSigSignature::blank()),
 		});
@@ -739,13 +738,6 @@ mod test {
 
 	#[test]
 	fn rejects_overlong_optional_secret_key_hex() {
-		#[derive(Serialize, Deserialize, Debug)]
-		#[serde(crate = "serde")]
-		struct OptionSecretKeyTest {
-			#[serde(with = "option_seckey_serde")]
-			pub key: Option<SecretKey>,
-		}
-
 		let s = SerTest::random();
 		let key =
 			option_seckey_serde::serialize(&s.opt_skey, serde_json::value::Serializer).unwrap();
@@ -759,13 +751,6 @@ mod test {
 
 	#[test]
 	fn optional_secret_key_parse_error_is_redacted() {
-		#[derive(Serialize, Deserialize, Debug)]
-		#[serde(crate = "serde")]
-		struct OptionSecretKeyTest {
-			#[serde(with = "option_seckey_serde")]
-			pub key: Option<SecretKey>,
-		}
-
 		let secret_like_input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaz";
 		let serialized = format!(r#"{{"key":"{}"}}"#, secret_like_input);
 

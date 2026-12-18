@@ -13,12 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Serialization and deserialization layer specialized for binary encoding.
-//! Ensures consistency and safety. Basically a minimal subset or
-//! rustc_serialize customized for our need.
+//! Binary serialization for the network and database.
 //!
-//! To use it simply implement `Writeable` or `Readable` and then use the
-//! `serialize` or `deserialize` functions on them as appropriate.
+//! Network messages use `read_network` and `write_network` with the negotiated
+//! protocol version. Database records use `read_db` and `write_db` with a layout
+//! version owned by each record. Shared field encodings use `Reader` and `Writer`
+//! without access to a protocol version.
 
 use crate::core::hash::{DefaultHashable, Hash, Hashed};
 use crate::global::PROTOCOL_VERSION;
@@ -71,7 +71,7 @@ pub enum Error {
 	/// Data overflow error
 	#[error("Serialization data overflow error, {0}")]
 	DataOverflow(String),
-	/// Incorrect number of elements (when deserializing a vec via read_multi say).
+	/// Incorrect number of elements (when deserializing a vec via read_multi_network say).
 	#[error("Serialization Count error, {0}")]
 	CountError(String),
 	/// When asked to read too much data
@@ -125,17 +125,10 @@ impl SerializationMode {
 	}
 }
 
-/// Implementations defined how different numbers and binary structures are
-/// written to an underlying stream or container (depending on implementation).
+/// Binary operations shared by network, hashing and database writers.
 pub trait Writer {
 	/// The mode this serializer is writing in
 	fn serialization_mode(&self) -> SerializationMode;
-
-	/// Protocol version for version specific serialization rules.
-	fn protocol_version(&self) -> ProtocolVersion;
-
-	/// Include negotiated block extra data. Canonical storage includes it.
-	fn block_extra(&self) -> bool;
 
 	/// Return context Id for this writing session
 	fn get_context_id(&self) -> u32;
@@ -196,8 +189,7 @@ pub trait Writer {
 	}
 }
 
-/// Implementations defined how different numbers and binary structures are
-/// read from an underlying stream or container (depending on implementation).
+/// Binary operations shared by network and database readers.
 pub trait Reader {
 	/// Total bytes consumed by this reader.
 	fn bytes_read(&self) -> u64;
@@ -205,31 +197,77 @@ pub trait Reader {
 	fn has_pending_data(&self) -> bool {
 		false
 	}
-	/// Read a u8 from the underlying Read
-	fn read_u8(&mut self) -> Result<u8, Error>;
-	/// Read a u16 from the underlying Read
-	fn read_u16(&mut self) -> Result<u16, Error>;
-	/// Read a u32 from the underlying Read
-	fn read_u32(&mut self) -> Result<u32, Error>;
-	/// Read a u64 from the underlying Read
-	fn read_u64(&mut self) -> Result<u64, Error>;
-	/// Read a i32 from the underlying Read
-	fn read_i32(&mut self) -> Result<i32, Error>;
-	/// Read a i64 from the underlying Read
-	fn read_i64(&mut self) -> Result<i64, Error>;
-	/// Read a u64 len prefix followed by that number of exact bytes.
-	fn read_bytes_len_prefix(&mut self) -> Result<Vec<u8>, Error>;
-	/// Read a fixed number of bytes from the underlying reader.
-	fn read_fixed_bytes(&mut self, length: usize) -> Result<Vec<u8>, Error>;
-	/// Consumes a byte from the reader, producing an error if it doesn't have
-	/// the expected value
-	fn expect_u8(&mut self, val: u8) -> Result<u8, Error>;
-	/// Access to underlying protocol version to support
-	/// version specific deserialization logic.
-	fn protocol_version(&self) -> ProtocolVersion;
+	/// Fill the entire destination, counting any bytes consumed before an error.
+	fn read_into(&mut self, destination: &mut [u8]) -> Result<(), Error>;
 
-	/// Expect negotiated block extra data. Canonical storage includes it.
-	fn block_extra(&self) -> bool;
+	/// Read one byte.
+	fn read_u8(&mut self) -> Result<u8, Error> {
+		let mut bytes = [0; 1];
+		self.read_into(&mut bytes)?;
+		Ok(bytes[0])
+	}
+
+	/// Read a big-endian unsigned 16-bit integer.
+	fn read_u16(&mut self) -> Result<u16, Error> {
+		let mut bytes = [0; 2];
+		self.read_into(&mut bytes)?;
+		Ok(u16::from_be_bytes(bytes))
+	}
+
+	/// Read a big-endian unsigned 32-bit integer.
+	fn read_u32(&mut self) -> Result<u32, Error> {
+		let mut bytes = [0; 4];
+		self.read_into(&mut bytes)?;
+		Ok(u32::from_be_bytes(bytes))
+	}
+
+	/// Read a big-endian unsigned 64-bit integer.
+	fn read_u64(&mut self) -> Result<u64, Error> {
+		let mut bytes = [0; 8];
+		self.read_into(&mut bytes)?;
+		Ok(u64::from_be_bytes(bytes))
+	}
+
+	/// Read a big-endian signed 32-bit integer.
+	fn read_i32(&mut self) -> Result<i32, Error> {
+		let mut bytes = [0; 4];
+		self.read_into(&mut bytes)?;
+		Ok(i32::from_be_bytes(bytes))
+	}
+
+	/// Read a big-endian signed 64-bit integer.
+	fn read_i64(&mut self) -> Result<i64, Error> {
+		let mut bytes = [0; 8];
+		self.read_into(&mut bytes)?;
+		Ok(i64::from_be_bytes(bytes))
+	}
+
+	/// Read a u64 length prefix and exactly that many bytes.
+	fn read_bytes_len_prefix(&mut self) -> Result<Vec<u8>, Error> {
+		let len = check_len(self.read_u64()?)?;
+		self.read_fixed_bytes(len)
+	}
+
+	/// Check the size before allocating a buffer.
+	fn read_fixed_bytes(&mut self, len: usize) -> Result<Vec<u8>, Error> {
+		check_len(len as u64)?;
+		let mut bytes = vec![0; len];
+		self.read_into(&mut bytes)?;
+		Ok(bytes)
+	}
+
+	/// Consume one byte and check that it has the expected value.
+	fn expect_u8(&mut self, val: u8) -> Result<u8, Error> {
+		let b = self.read_u8()?;
+		if b == val {
+			Ok(b)
+		} else {
+			Err(Error::UnexpectedData {
+				expected: vec![val],
+				received: vec![b],
+			})
+		}
+	}
 
 	/// Return context Id for this reading session
 	fn get_context_id(&self) -> u32;
@@ -248,28 +286,76 @@ pub trait Reader {
 	}
 }
 
-/// Trait that every type that can be serialized as binary must implement.
-/// Writes directly to a Writer, a utility type thinly wrapping an
-/// underlying Write implementation.
-pub trait Writeable {
-	/// Write the data held by this Writeable to the provided writer
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error>;
+/// A reader for messages with a known protocol version.
+pub trait NetworkReader: Reader {
+	/// The protocol version used to decode this message.
+	fn protocol_version(&self) -> ProtocolVersion;
+
+	/// Whether the peer negotiated the extended block format.
+	fn block_extra(&self) -> bool;
 }
 
-/// Reader that exposes an Iterator interface.
-pub struct IteratingReader<'a, T, R: Reader> {
+/// A writer for protocol messages and their consensus hash representation.
+pub trait NetworkWriter: Writer {
+	/// The protocol version used to encode this message.
+	fn protocol_version(&self) -> ProtocolVersion;
+
+	/// Whether the peer negotiated the extended block format.
+	fn block_extra(&self) -> bool;
+}
+
+/// A database input stream. Each record reads its own layout version.
+/// A database decoder cannot depend on the network protocol version.
+///
+/// ```compile_fail,E0599
+/// use mwc_core::ser::DBReader;
+/// fn read_record<R: DBReader>(reader: &mut R) {
+///     let _ = reader.protocol_version();
+/// }
+/// ```
+pub trait DBReader: Reader {
+	/// Whether to validate stored commitments with secp256k1.
+	fn security(&self) -> bool {
+		true
+	}
+}
+
+/// A database output stream. Each record writes its own layout version.
+/// Even a type with both encodings cannot send its network layout to this stream.
+///
+/// ```compile_fail,E0277
+/// use mwc_core::ser::{DBWriter, NetworkWriteable};
+/// fn write_record<W: DBWriter>(writer: &mut W) {
+///     1u64.write_network(writer).unwrap();
+/// }
+/// ```
+pub trait DBWriter: Writer {}
+
+/// A value with a wire encoding. Consensus hashes use the same interface in hash mode.
+pub trait NetworkWriteable {
+	/// Write the representation for the writer's protocol version or hash mode.
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error>;
+}
+
+/// A value that can be stored in the database.
+pub trait DBWriteable {
+	/// Write the current layout, including the type's version byte when applicable.
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error>;
+}
+
+/// Decode a known number of network values one at a time.
+pub struct IteratingNetworkReader<'a, T, R: NetworkReader> {
 	count: u64,
 	curr: u64,
 	reader: &'a mut R,
 	_marker: marker::PhantomData<T>,
 }
 
-impl<'a, T, R: Reader> IteratingReader<'a, T, R> {
-	/// Constructor to create a new iterating reader for the provided underlying reader.
-	/// Takes a count so we know how many to iterate over.
+impl<'a, T, R: NetworkReader> IteratingNetworkReader<'a, T, R> {
+	/// Read up to `count` values from the supplied network reader.
 	pub fn new(reader: &'a mut R, count: u64) -> Self {
 		let curr = 0;
-		IteratingReader {
+		IteratingNetworkReader {
 			count,
 			curr,
 			reader,
@@ -278,10 +364,10 @@ impl<'a, T, R: Reader> IteratingReader<'a, T, R> {
 	}
 }
 
-impl<'a, T, R> Iterator for IteratingReader<'a, T, R>
+impl<'a, T, R> Iterator for IteratingNetworkReader<'a, T, R>
 where
-	T: Readable,
-	R: Reader,
+	T: NetworkReadable,
+	R: NetworkReader,
 {
 	type Item = Result<T, Error>;
 
@@ -290,23 +376,41 @@ where
 			return None;
 		}
 		self.curr += 1;
-		Some(T::read(self.reader))
+		Some(T::read_network(self.reader))
 	}
 }
 
-/// Reads multiple serialized items into a Vec.
-pub fn read_multi<T, R>(reader: &mut R, count: u64) -> Result<Vec<T>, Error>
+/// Read a counted sequence using the network encoding of each element.
+pub fn read_multi_network<T, R>(reader: &mut R, count: u64) -> Result<Vec<T>, Error>
 where
-	T: Readable,
-	R: Reader,
+	T: NetworkReadable,
+	R: NetworkReader,
 {
-	// Very rudimentary check to ensure we do not overflow anything
-	// attempting to read huge amounts of data.
-	// Probably better than checking if count * size overflows a u64 though.
-	// Note!!! Caller on Write responsible to data size checking.
-	// This issue normally should never happen. If you see this error, it is mean there are
-	// data validation issue at write method.
-	debug_assert!(count <= READ_VEC_SIZE_LIMIT);
+	check_read_count(count)?;
+	IteratingNetworkReader::new(reader, count).collect()
+}
+
+/// Read a counted sequence using each element's database layout.
+pub(crate) fn read_multi_db<T: DBReadable, R: DBReader>(
+	reader: &mut R,
+	count: u64,
+) -> Result<Vec<T>, Error> {
+	check_read_count(count)?;
+	(0..count).map(|_| T::read_db(reader)).collect()
+}
+
+/// Write elements whose count was already written by the enclosing record.
+pub(crate) fn write_multi_db<T: DBWriteable, W: DBWriter>(
+	writer: &mut W,
+	values: &[T],
+) -> Result<(), Error> {
+	for value in values {
+		value.write_db(writer)?;
+	}
+	Ok(())
+}
+
+fn check_read_count(count: u64) -> Result<(), Error> {
 	if count > READ_VEC_SIZE_LIMIT {
 		return Err(Error::TooLargeReadErr(format!(
 			"Try to read {} items, limit is 100K",
@@ -314,15 +418,10 @@ where
 		)));
 	}
 
-	let res: Vec<T> = IteratingReader::new(reader, count).collect::<Result<Vec<T>, Error>>()?;
-	Ok(res)
+	Ok(())
 }
 
-/// Protocol version for serialization/deserialization.
-/// Note: This is used in various places including but limited to
-/// the p2p layer and our local db storage layer.
-/// We may speak multiple versions to various peers and a potentially *different*
-/// version for our local db.
+/// Version used to encode and decode protocol messages.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialOrd, PartialEq, Serialize)]
 #[serde(crate = "serde")]
 pub struct ProtocolVersion(pub u32);
@@ -343,13 +442,6 @@ impl ProtocolVersion {
 	pub fn local() -> ProtocolVersion {
 		PROTOCOL_VERSION
 	}
-
-	/// We need to specify a protocol version for our local database.
-	/// Regardless of specific version used when sending/receiving data between peers
-	/// we need to take care with serialization/deserialization of data locally in the db.
-	pub fn local_db() -> ProtocolVersion {
-		ProtocolVersion(1)
-	}
 }
 
 impl fmt::Display for ProtocolVersion {
@@ -364,86 +456,124 @@ impl From<ProtocolVersion> for u32 {
 	}
 }
 
-impl Writeable for ProtocolVersion {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkWriteable for ProtocolVersion {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_u32(self.0)
 	}
 }
 
-impl Readable for ProtocolVersion {
-	fn read<R: Reader>(reader: &mut R) -> Result<ProtocolVersion, Error> {
+impl NetworkReadable for ProtocolVersion {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<ProtocolVersion, Error> {
 		let version = reader.read_u32()?;
 		Ok(ProtocolVersion(version))
 	}
 }
 
-/// Trait that every type that can be deserialized from binary must implement.
-/// Reads directly to a Reader, a utility type thinly wrapping an
-/// underlying Read implementation.
-pub trait Readable
-where
-	Self: Sized,
-{
-	/// Reads the data necessary to this Readable from the provided reader
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error>;
+/// A value that can be read from the network.
+pub trait NetworkReadable: Sized {
+	/// Decode the representation for the reader's protocol version.
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error>;
 }
 
-/// Deserializes a Readable and requires the input to end exactly after it.
+/// A value that can be loaded from the database.
+pub trait DBReadable: Sized {
+	/// Decode the stored layout. Versioned types handle layout changes here.
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, Error>;
+}
+
+/// Encode a complete database record with canonical inputs and block extra data.
+pub fn serialize_db<T: DBWriteable>(context_id: u32, value: &T) -> Result<Vec<u8>, Error> {
+	let mut bytes = Vec::new();
+	value.write_db(&mut BinDBWriter {
+		sink: &mut bytes,
+		context_id,
+	})?;
+	Ok(bytes)
+}
+
+/// Each type reads its own storage version. Reject trailing bytes after the value.
+pub fn deserialize_db<T: DBReadable>(context_id: u32, bytes: &[u8]) -> Result<T, Error> {
+	deserialize_db_with_security(context_id, bytes, true)
+}
+
+/// Decode one database record, optionally skipping secp256k1 commitment validation.
+/// Use `deserialize_db` to keep validation enabled by default.
+pub fn deserialize_db_with_security<T: DBReadable>(
+	context_id: u32,
+	bytes: &[u8],
+	security: bool,
+) -> Result<T, Error> {
+	let mut reader = BinDBReader {
+		source: bytes,
+		context_id,
+		bytes_read: 0,
+		security,
+	};
+	let value = T::read_db(&mut reader)?;
+	if !reader.source.is_empty() {
+		return Err(Error::CorruptedData(
+			"Trailing bytes after serialized object".to_string(),
+		));
+	}
+	Ok(value)
+}
+
+/// Decode one network value and reject trailing bytes.
 /// The caller specifies whether the selected format includes block extra data.
-pub fn deserialize_strict<T: Readable, R: Read>(
+pub fn deserialize_network_strict<T: NetworkReadable, R: Read>(
 	source: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
 ) -> Result<T, Error> {
-	let mut reader = BinReader::new(source, version, context_id, block_extra);
-	let value = T::read(&mut reader)?;
+	let mut reader = BinNetworkReader::new(source, version, context_id, block_extra);
+	let value = T::read_network(&mut reader)?;
 	reader.expect_end()?;
 	Ok(value)
 }
 
-/// Deserializes a Readable while allowing forward-compatible trailing bytes.
+/// Decode one network value and allow forward-compatible trailing bytes.
 /// The caller specifies whether the selected format includes block extra data.
-pub fn deserialize_permissive<T: Readable, R: Read>(
+pub fn deserialize_network_permissive<T: NetworkReadable, R: Read>(
 	source: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
 ) -> Result<T, Error> {
-	let mut reader = BinReader::new(source, version, context_id, block_extra);
-	T::read(&mut reader)
+	let mut reader = BinNetworkReader::new(source, version, context_id, block_extra);
+	T::read_network(&mut reader)
 }
 
-/// Deserialize a Readable based on our default "local" protocol version.
-pub fn deserialize_default<T: Readable, R: Read>(
+/// Decode a network value using the local protocol version.
+pub fn deserialize_network_default<T: NetworkReadable, R: Read>(
 	context_id: u32,
 	source: &mut R,
 	block_extra: bool,
 ) -> Result<T, Error> {
-	deserialize_strict(source, ProtocolVersion::local(), context_id, block_extra)
+	deserialize_network_strict(source, ProtocolVersion::local(), context_id, block_extra)
 }
 
-/// Serializes a Writeable into any std::io::Write implementation.
+/// Encode a network value for the supplied protocol version.
 /// The caller specifies whether the selected format includes block extra data.
-pub fn serialize<W: Writeable>(
+pub fn serialize_network<W: NetworkWriteable>(
 	sink: &mut dyn Write,
 	version: ProtocolVersion,
 	context_id: u32,
 	thing: &W,
 	block_extra: bool,
 ) -> Result<(), Error> {
-	let mut writer = BinWriter::new(sink, version, context_id, block_extra);
-	thing.write(&mut writer)
+	let mut writer = BinNetworkWriter::new(sink, version, context_id, block_extra);
+	thing.write_network(&mut writer)
 }
 
-/// Serialize a Writeable according to our default "local" protocol version.
-pub fn serialize_default<W: Writeable>(
+/// Encode a network value using the local protocol version.
+pub fn serialize_network_default<W: NetworkWriteable>(
 	context_id: u32,
 	sink: &mut dyn Write,
 	thing: &W,
 	block_extra: bool,
 ) -> Result<(), Error> {
-	serialize(
+	serialize_network(
 		sink,
 		ProtocolVersion::local(),
 		context_id,
@@ -452,21 +582,20 @@ pub fn serialize_default<W: Writeable>(
 	)
 }
 
-/// Utility function to serialize a writeable directly in memory using a
-/// Vec<u8>.
-pub fn ser_vec<W: Writeable>(
+/// Encode a network value into a byte vector.
+pub fn serialize_network_vec<W: NetworkWriteable>(
 	context_id: u32,
 	thing: &W,
 	version: ProtocolVersion,
 	block_extra: bool,
 ) -> Result<Vec<u8>, Error> {
 	let mut vec = vec![];
-	serialize(&mut vec, version, context_id, thing, block_extra)?;
+	serialize_network(&mut vec, version, context_id, thing, block_extra)?;
 	Ok(vec)
 }
 
-/// Utility to read from a binary source
-pub struct BinReader<'a, R: Read> {
+/// Binary reader for a particular network protocol version.
+pub struct BinNetworkReader<'a, R: Read> {
 	source: &'a mut R,
 	version: ProtocolVersion,
 	context_id: u32,
@@ -474,25 +603,21 @@ pub struct BinReader<'a, R: Read> {
 	bytes_read: u64,
 }
 
-impl<'a, R: Read> BinReader<'a, R> {
-	/// Constructor for a new BinReader for the provided source and protocol version.
+impl<'a, R: Read> BinNetworkReader<'a, R> {
+	/// Read from the source using the supplied protocol version.
 	pub fn new(
 		source: &'a mut R,
 		version: ProtocolVersion,
 		context_id: u32,
 		block_extra: bool,
 	) -> Self {
-		BinReader {
+		Self {
 			source,
 			version,
 			context_id,
 			block_extra,
 			bytes_read: 0,
 		}
-	}
-
-	fn read_exact_counted(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-		read_exact_counted(self.source, buf, &mut self.bytes_read)
 	}
 
 	fn expect_end(&mut self) -> Result<(), Error> {
@@ -559,74 +684,7 @@ fn check_len(len: u64) -> Result<usize, Error> {
 	Ok(len as usize)
 }
 
-/// Utility wrapper for an underlying byte Reader. Defines higher level methods
-/// to read numbers, byte vectors, hashes, etc.
-impl<'a, R: Read> Reader for BinReader<'a, R> {
-	fn bytes_read(&self) -> u64 {
-		self.bytes_read
-	}
-	fn read_u8(&mut self) -> Result<u8, Error> {
-		let mut buf = [0u8; 1];
-		self.read_exact_counted(&mut buf)?;
-		Ok(buf[0])
-	}
-	fn read_u16(&mut self) -> Result<u16, Error> {
-		let mut buf = [0u8; 2];
-		self.read_exact_counted(&mut buf)?;
-		Ok(BigEndian::read_u16(&buf))
-	}
-	fn read_u32(&mut self) -> Result<u32, Error> {
-		let mut buf = [0u8; 4];
-		self.read_exact_counted(&mut buf)?;
-		Ok(BigEndian::read_u32(&buf))
-	}
-	fn read_i32(&mut self) -> Result<i32, Error> {
-		let mut buf = [0u8; 4];
-		self.read_exact_counted(&mut buf)?;
-		Ok(BigEndian::read_i32(&buf))
-	}
-	fn read_u64(&mut self) -> Result<u64, Error> {
-		let mut buf = [0u8; 8];
-		self.read_exact_counted(&mut buf)?;
-		Ok(BigEndian::read_u64(&buf))
-	}
-	fn read_i64(&mut self) -> Result<i64, Error> {
-		let mut buf = [0u8; 8];
-		self.read_exact_counted(&mut buf)?;
-		Ok(BigEndian::read_i64(&buf))
-	}
-	/// Read a variable size vector from the underlying Read. Expects a usize
-	fn read_bytes_len_prefix(&mut self) -> Result<Vec<u8>, Error> {
-		let len = self.read_u64()?;
-		self.read_fixed_bytes(check_len(len)?)
-	}
-
-	/// Read a fixed number of bytes.
-	fn read_fixed_bytes(&mut self, len: usize) -> Result<Vec<u8>, Error> {
-		// not reading more than 100k bytes in a single read
-		if len > READ_CHUNK_LIMIT {
-			return Err(Error::TooLargeReadErr(format!(
-				"Try to read {} bytes, limit is 100K",
-				len
-			)));
-		}
-		let mut buf = vec![0; len];
-		self.read_exact_counted(&mut buf)?;
-		Ok(buf)
-	}
-
-	fn expect_u8(&mut self, val: u8) -> Result<u8, Error> {
-		let b = self.read_u8()?;
-		if b == val {
-			Ok(b)
-		} else {
-			Err(Error::UnexpectedData {
-				expected: vec![val],
-				received: vec![b],
-			})
-		}
-	}
-
+impl<R: Read> NetworkReader for BinNetworkReader<'_, R> {
 	fn protocol_version(&self) -> ProtocolVersion {
 		self.version
 	}
@@ -634,15 +692,51 @@ impl<'a, R: Read> Reader for BinReader<'a, R> {
 	fn block_extra(&self) -> bool {
 		self.block_extra
 	}
+}
+
+impl<R: Read> Reader for BinNetworkReader<'_, R> {
+	fn bytes_read(&self) -> u64 {
+		self.bytes_read
+	}
+
+	fn read_into(&mut self, destination: &mut [u8]) -> Result<(), Error> {
+		read_exact_counted(self.source, destination, &mut self.bytes_read)
+	}
 
 	fn get_context_id(&self) -> u32 {
 		self.context_id
 	}
 }
 
-/// A reader that reads straight off a stream.
-/// Tracks total bytes read so we can verify we read the right number afterwards.
-pub struct StreamingReader<'a> {
+struct BinDBReader<'a> {
+	source: &'a [u8],
+	context_id: u32,
+	bytes_read: u64,
+	security: bool,
+}
+
+impl DBReader for BinDBReader<'_> {
+	fn security(&self) -> bool {
+		self.security
+	}
+}
+
+impl Reader for BinDBReader<'_> {
+	fn bytes_read(&self) -> u64 {
+		self.bytes_read
+	}
+
+	fn read_into(&mut self, destination: &mut [u8]) -> Result<(), Error> {
+		read_exact_counted(&mut self.source, destination, &mut self.bytes_read)
+	}
+
+	fn get_context_id(&self) -> u32 {
+		self.context_id
+	}
+}
+
+/// Decode network values directly from a stream and track the number of bytes consumed.
+pub struct StreamingNetworkReader<'a> {
 	total_bytes_read: u64,
 	version: ProtocolVersion,
 	context_id: u32,
@@ -650,7 +744,7 @@ pub struct StreamingReader<'a> {
 	stream: &'a mut dyn Read,
 }
 
-impl<'a> StreamingReader<'a> {
+impl<'a> StreamingNetworkReader<'a> {
 	/// Create a new streaming reader with the provided underlying stream.
 	/// The caller specifies whether block extra data is present.
 	pub fn new(
@@ -658,8 +752,8 @@ impl<'a> StreamingReader<'a> {
 		version: ProtocolVersion,
 		context_id: u32,
 		block_extra: bool,
-	) -> StreamingReader<'a> {
-		StreamingReader {
+	) -> StreamingNetworkReader<'a> {
+		StreamingNetworkReader {
 			total_bytes_read: 0,
 			version,
 			context_id,
@@ -674,68 +768,7 @@ impl<'a> StreamingReader<'a> {
 	}
 }
 
-/// Note: We use read_fixed_bytes() here to ensure our "async" I/O behaves as expected.
-impl<'a> Reader for StreamingReader<'a> {
-	fn bytes_read(&self) -> u64 {
-		self.total_bytes_read
-	}
-	fn read_u8(&mut self) -> Result<u8, Error> {
-		let buf = self.read_fixed_bytes(1)?;
-		Ok(buf[0])
-	}
-	fn read_u16(&mut self) -> Result<u16, Error> {
-		let buf = self.read_fixed_bytes(2)?;
-		Ok(BigEndian::read_u16(&buf[..]))
-	}
-	fn read_u32(&mut self) -> Result<u32, Error> {
-		let buf = self.read_fixed_bytes(4)?;
-		Ok(BigEndian::read_u32(&buf[..]))
-	}
-	fn read_i32(&mut self) -> Result<i32, Error> {
-		let buf = self.read_fixed_bytes(4)?;
-		Ok(BigEndian::read_i32(&buf[..]))
-	}
-	fn read_u64(&mut self) -> Result<u64, Error> {
-		let buf = self.read_fixed_bytes(8)?;
-		Ok(BigEndian::read_u64(&buf[..]))
-	}
-	fn read_i64(&mut self) -> Result<i64, Error> {
-		let buf = self.read_fixed_bytes(8)?;
-		Ok(BigEndian::read_i64(&buf[..]))
-	}
-
-	/// Read a variable size vector from the underlying stream. Expects a usize
-	fn read_bytes_len_prefix(&mut self) -> Result<Vec<u8>, Error> {
-		let len = self.read_u64()?;
-		self.read_fixed_bytes(check_len(len)?)
-	}
-
-	/// Read a fixed number of bytes.
-	fn read_fixed_bytes(&mut self, len: usize) -> Result<Vec<u8>, Error> {
-		// not reading more than 100k bytes in a single read
-		if len > READ_CHUNK_LIMIT {
-			return Err(Error::TooLargeReadErr(format!(
-				"Try to read {} bytes, limit is 100K",
-				len
-			)));
-		}
-		let mut buf = vec![0u8; len];
-		read_exact_counted(self.stream, &mut buf, &mut self.total_bytes_read)?;
-		Ok(buf)
-	}
-
-	fn expect_u8(&mut self, val: u8) -> Result<u8, Error> {
-		let b = self.read_u8()?;
-		if b == val {
-			Ok(b)
-		} else {
-			Err(Error::UnexpectedData {
-				expected: vec![val],
-				received: vec![b],
-			})
-		}
-	}
-
+impl NetworkReader for StreamingNetworkReader<'_> {
 	fn protocol_version(&self) -> ProtocolVersion {
 		self.version
 	}
@@ -743,14 +776,24 @@ impl<'a> Reader for StreamingReader<'a> {
 	fn block_extra(&self) -> bool {
 		self.block_extra
 	}
+}
+
+impl Reader for StreamingNetworkReader<'_> {
+	fn bytes_read(&self) -> u64 {
+		self.total_bytes_read
+	}
+
+	fn read_into(&mut self, destination: &mut [u8]) -> Result<(), Error> {
+		read_exact_counted(self.stream, destination, &mut self.total_bytes_read)
+	}
 
 	fn get_context_id(&self) -> u32 {
 		self.context_id
 	}
 }
 
-/// Protocol version-aware wrapper around a `Buf` impl
-pub struct BufReader<'a, B: Buf> {
+/// Decode network messages from a buffer.
+pub struct BufferedNetworkReader<'a, B: Buf> {
 	inner: &'a mut B,
 	version: ProtocolVersion,
 	context_id: u32,
@@ -758,8 +801,8 @@ pub struct BufReader<'a, B: Buf> {
 	block_extra: bool,
 }
 
-impl<'a, B: Buf> BufReader<'a, B> {
-	/// Construct a new BufReader
+impl<'a, B: Buf> BufferedNetworkReader<'a, B> {
+	/// Construct a new BufferedNetworkReader
 	pub fn new(
 		buf: &'a mut B,
 		version: ProtocolVersion,
@@ -793,14 +836,14 @@ impl<'a, B: Buf> BufReader<'a, B> {
 		self.bytes_read
 	}
 
-	/// Convenience function to read from the buffer and deserialize
-	pub fn body<T: Readable>(&mut self) -> Result<T, Error> {
-		T::read(self)
+	/// Decode one network value, leaving any remaining bytes in the buffer.
+	pub fn read_network_body<T: NetworkReadable>(&mut self) -> Result<T, Error> {
+		T::read_network(self)
 	}
 
 	/// Deserialize a complete body, rejecting bytes left in the buffer.
-	pub fn body_full<T: Readable>(&mut self) -> Result<T, Error> {
-		let body = T::read(self)?;
+	pub fn read_network_body_strict<T: NetworkReadable>(&mut self) -> Result<T, Error> {
+		let body = T::read_network(self)?;
 		if self.inner.has_remaining() {
 			return Err(Error::CorruptedData(format!(
 				"Trailing bytes after serialized body: {} bytes",
@@ -811,11 +854,17 @@ impl<'a, B: Buf> BufReader<'a, B> {
 	}
 }
 
-impl<'a, B: Buf> Reader for BufReader<'a, B> {
+impl<B: Buf> NetworkReader for BufferedNetworkReader<'_, B> {
+	fn protocol_version(&self) -> ProtocolVersion {
+		self.version
+	}
+
 	fn block_extra(&self) -> bool {
 		self.block_extra
 	}
+}
 
+impl<'a, B: Buf> Reader for BufferedNetworkReader<'a, B> {
 	fn bytes_read(&self) -> u64 {
 		self.bytes_read
 	}
@@ -824,70 +873,24 @@ impl<'a, B: Buf> Reader for BufReader<'a, B> {
 		self.inner.has_remaining()
 	}
 
-	fn read_u8(&mut self) -> Result<u8, Error> {
-		self.has_remaining(1)?;
-		Ok(self.inner.get_u8())
+	fn read_into(&mut self, destination: &mut [u8]) -> Result<(), Error> {
+		self.has_remaining(destination.len())?;
+		self.inner.copy_to_slice(destination);
+		Ok(())
 	}
 
-	fn read_u16(&mut self) -> Result<u16, Error> {
-		self.has_remaining(2)?;
-		Ok(self.inner.get_u16())
-	}
-
-	fn read_u32(&mut self) -> Result<u32, Error> {
-		self.has_remaining(4)?;
-		Ok(self.inner.get_u32())
-	}
-
-	fn read_u64(&mut self) -> Result<u64, Error> {
-		self.has_remaining(8)?;
-		Ok(self.inner.get_u64())
-	}
-
-	fn read_i32(&mut self) -> Result<i32, Error> {
-		self.has_remaining(4)?;
-		Ok(self.inner.get_i32())
-	}
-
-	fn read_i64(&mut self) -> Result<i64, Error> {
-		self.has_remaining(8)?;
-		Ok(self.inner.get_i64())
-	}
-
-	fn read_bytes_len_prefix(&mut self) -> Result<Vec<u8>, Error> {
-		let len = self.read_u64()?;
-		self.read_fixed_bytes(check_len(len)?)
-	}
-
+	// Check the remaining buffered data before allocating the result.
 	fn read_fixed_bytes(&mut self, len: usize) -> Result<Vec<u8>, Error> {
-		// not reading more than 100k bytes in a single read
-		if len > 100_000 {
+		if len > READ_CHUNK_LIMIT {
 			return Err(Error::TooLargeReadErr(format!(
 				"read unexpected large chunk of {} bytes",
 				len
 			)));
 		}
 		self.has_remaining(len)?;
-
 		let mut buf = vec![0; len];
-		self.inner.copy_to_slice(&mut buf[..]);
+		self.inner.copy_to_slice(&mut buf);
 		Ok(buf)
-	}
-
-	fn expect_u8(&mut self, val: u8) -> Result<u8, Error> {
-		let b = self.read_u8()?;
-		if b == val {
-			Ok(b)
-		} else {
-			Err(Error::UnexpectedData {
-				expected: vec![val],
-				received: vec![b],
-			})
-		}
-	}
-
-	fn protocol_version(&self) -> ProtocolVersion {
-		self.version
 	}
 
 	fn get_context_id(&self) -> u32 {
@@ -895,73 +898,120 @@ impl<'a, B: Buf> Reader for BufReader<'a, B> {
 	}
 }
 
-impl Readable for Commitment {
-	fn read<R: Reader>(reader: &mut R) -> Result<Commitment, Error> {
-		let a = reader.read_fixed_bytes(PEDERSEN_COMMITMENT_SIZE)?;
-		let mut c = [0; PEDERSEN_COMMITMENT_SIZE];
-		c[..PEDERSEN_COMMITMENT_SIZE].clone_from_slice(&a[..PEDERSEN_COMMITMENT_SIZE]);
-		let commit = Commitment(c);
-		secp_static::with_commit(Error::from, |secp| {
-			secp.validate_commitment(&commit).map_err(|e| {
-				Error::CorruptedData(format!("Unable to read Pedersen commitment, {}", e))
-			})
-		})?;
-		Ok(commit)
+fn read_commitment<R: Reader>(reader: &mut R) -> Result<Commitment, Error> {
+	let a = reader.read_fixed_bytes(PEDERSEN_COMMITMENT_SIZE)?;
+	let mut c = [0; PEDERSEN_COMMITMENT_SIZE];
+	c[..PEDERSEN_COMMITMENT_SIZE].clone_from_slice(&a[..PEDERSEN_COMMITMENT_SIZE]);
+	let commit = Commitment(c);
+	secp_static::with_commit(Error::from, |secp| {
+		secp.validate_commitment(&commit)
+			.map_err(|e| Error::CorruptedData(format!("Unable to read Pedersen commitment, {}", e)))
+	})?;
+	Ok(commit)
+}
+
+impl NetworkReadable for Commitment {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Commitment, Error> {
+		read_commitment(reader)
 	}
 }
 
-impl Writeable for Commitment {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl DBReadable for Commitment {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Commitment, Error> {
+		read_commitment(reader)
+	}
+}
+
+impl NetworkWriteable for Commitment {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_fixed_bytes(self)
 	}
 }
 
-impl Writeable for BlindingFactor {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl DBWriteable for Commitment {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_fixed_bytes(self)
 	}
 }
 
-impl Readable for BlindingFactor {
-	fn read<R: Reader>(reader: &mut R) -> Result<BlindingFactor, Error> {
-		let bytes = Zeroizing::new(reader.read_fixed_bytes(SECRET_KEY_SIZE)?);
-		BlindingFactor::from_slice(&bytes)
-			.map_err(|e| Error::CorruptedData(format!("BlindingFactor read error, {}", e)))
-	}
-}
-
-impl Writeable for Identifier {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkWriteable for BlindingFactor {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_fixed_bytes(self)
 	}
 }
 
-impl Readable for Identifier {
-	fn read<R: Reader>(reader: &mut R) -> Result<Identifier, Error> {
+impl DBWriteable for BlindingFactor {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		writer.write_fixed_bytes(self)
+	}
+}
+
+pub(crate) fn read_blinding_factor<R: Reader>(reader: &mut R) -> Result<BlindingFactor, Error> {
+	let bytes = Zeroizing::new(reader.read_fixed_bytes(SECRET_KEY_SIZE)?);
+	BlindingFactor::from_slice(&bytes)
+		.map_err(|e| Error::CorruptedData(format!("BlindingFactor read error, {}", e)))
+}
+
+impl NetworkReadable for BlindingFactor {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<BlindingFactor, Error> {
+		read_blinding_factor(reader)
+	}
+}
+
+impl DBReadable for BlindingFactor {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<BlindingFactor, Error> {
+		read_blinding_factor(reader)
+	}
+}
+
+impl NetworkWriteable for Identifier {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		writer.write_fixed_bytes(self)
+	}
+}
+
+impl NetworkReadable for Identifier {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Identifier, Error> {
 		let bytes = reader.read_fixed_bytes(IDENTIFIER_SIZE)?;
 		Identifier::from_bytes(&bytes)
 			.map_err(|e| Error::CorruptedData(format!("corrupted Identifier data, {}", e)))
 	}
 }
 
-impl Writeable for RangeProof {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkWriteable for RangeProof {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_bytes(self.bytes()?)
 	}
 }
 
-impl Readable for RangeProof {
-	fn read<R: Reader>(reader: &mut R) -> Result<RangeProof, Error> {
-		let len = reader.read_u64()?;
-		if len > MAX_PROOF_SIZE as u64 {
-			return Err(Error::TooLargeReadErr(format!(
-				"RangeProof length {}, but max is {}",
-				len, MAX_PROOF_SIZE
-			)));
-		}
-		let max_len = cmp::min(len as usize, MAX_PROOF_SIZE);
-		let p = reader.read_fixed_bytes(max_len)?;
-		Ok(RangeProof::from_bytes(&p)?)
+impl DBWriteable for RangeProof {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		writer.write_bytes(self.bytes()?)
+	}
+}
+
+fn read_range_proof<R: Reader>(reader: &mut R) -> Result<RangeProof, Error> {
+	let len = reader.read_u64()?;
+	if len > MAX_PROOF_SIZE as u64 {
+		return Err(Error::TooLargeReadErr(format!(
+			"RangeProof length {}, but max is {}",
+			len, MAX_PROOF_SIZE
+		)));
+	}
+	let max_len = cmp::min(len as usize, MAX_PROOF_SIZE);
+	let p = reader.read_fixed_bytes(max_len)?;
+	Ok(RangeProof::from_bytes(&p)?)
+}
+
+impl NetworkReadable for RangeProof {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<RangeProof, Error> {
+		read_range_proof(reader)
+	}
+}
+
+impl DBReadable for RangeProof {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<RangeProof, Error> {
+		read_range_proof(reader)
 	}
 }
 
@@ -976,6 +1026,8 @@ pub struct RangeProofPmmr {
 }
 
 impl RangeProofPmmr {
+	const DB_VERSION: u8 = 1;
+
 	/// Return the logical range proof without PMMR padding.
 	pub fn into_inner(self) -> RangeProof {
 		self.proof
@@ -1000,8 +1052,9 @@ impl PMMRIndexHashable for RangeProofPmmr {
 	}
 }
 
-impl Writeable for RangeProofPmmr {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl DBWriteable for RangeProofPmmr {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		let bytes = self.proof.bytes()?;
 		writer.write_u64(bytes.len() as u64)?;
 		let mut proof = [0; MAX_PROOF_SIZE];
@@ -1010,8 +1063,9 @@ impl Writeable for RangeProofPmmr {
 	}
 }
 
-impl Readable for RangeProofPmmr {
-	fn read<R: Reader>(reader: &mut R) -> Result<RangeProofPmmr, Error> {
+impl DBReadable for RangeProofPmmr {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<RangeProofPmmr, Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		let len = reader.read_u64()?;
 		if len > MAX_PROOF_SIZE as u64 {
 			return Err(Error::TooLargeReadErr(format!(
@@ -1040,12 +1094,6 @@ impl PMMRable for RangeProof {
 		self.bytes()?;
 		Ok(RangeProofPmmr::from(*self))
 	}
-
-	// Size is length prefix (8 bytes for u64) + MAX_PROOF_SIZE.
-	fn elmt_size() -> Option<u16> {
-		// safe conversion because MAX_PROOF_SIZE is a small constant
-		Some(8 + MAX_PROOF_SIZE as u16)
-	}
 }
 
 // This compact-codec bridge preserves the legacy aggregate-signature format
@@ -1062,69 +1110,97 @@ fn reverse_aggsig_component_byte_order(bytes: &mut [u8; AGG_SIGNATURE_SIZE]) {
 	s.reverse();
 }
 
-impl Readable for AggSigSignature {
-	fn read<R: Reader>(reader: &mut R) -> Result<AggSigSignature, Error> {
-		let a = reader.read_fixed_bytes(AGG_SIGNATURE_SIZE)?;
-		// An all-zero aggregate signature means "not signed yet". Wallets need
-		// this sentinel to deserialize stored partial transactions while their
-		// slates are still being negotiated. It remains invalid for transaction
-		// validation and must never be accepted as a completed kernel signature.
-		if a.iter().all(|byte| *byte == 0) {
-			return Ok(AggSigSignature::blank());
-		}
-		let mut c = [0; AGG_SIGNATURE_SIZE];
-		c[..AGG_SIGNATURE_SIZE].clone_from_slice(&a[..AGG_SIGNATURE_SIZE]);
-		reverse_aggsig_component_byte_order(&mut c);
-		secp_static::with_none(Error::from, |secp| {
-			Ok(AggSigSignature::from_compact(secp, &c)?)
-		})
+pub(crate) fn read_aggsig_signature<R: Reader>(reader: &mut R) -> Result<AggSigSignature, Error> {
+	let a = reader.read_fixed_bytes(AGG_SIGNATURE_SIZE)?;
+	// An all-zero aggregate signature means "not signed yet". Wallets need
+	// this sentinel to deserialize stored partial transactions while their
+	// slates are still being negotiated. It remains invalid for transaction
+	// validation and must never be accepted as a completed kernel signature.
+	if a.iter().all(|byte| *byte == 0) {
+		return Ok(AggSigSignature::blank());
+	}
+	let mut c = [0; AGG_SIGNATURE_SIZE];
+	c[..AGG_SIGNATURE_SIZE].clone_from_slice(&a[..AGG_SIGNATURE_SIZE]);
+	reverse_aggsig_component_byte_order(&mut c);
+	secp_static::with_none(Error::from, |secp| {
+		Ok(AggSigSignature::from_compact(secp, &c)?)
+	})
+}
+
+impl NetworkReadable for AggSigSignature {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<AggSigSignature, Error> {
+		read_aggsig_signature(reader)
 	}
 }
 
-impl Writeable for AggSigSignature {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		// Treat the all-zero signature as an absent signature so wallets can
-		// persist partial transactions (slates) before aggregation is complete.
-		// This is only a serialization exception; signature validation still
-		// rejects the blank value for finalized transactions and blocks.
-		if *self == AggSigSignature::blank() {
-			return writer.write_fixed_bytes([0; AGG_SIGNATURE_SIZE]);
+impl DBReadable for AggSigSignature {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<AggSigSignature, Error> {
+		read_aggsig_signature(reader)
+	}
+}
+
+fn write_aggsig_signature<W: Writer>(value: &AggSigSignature, writer: &mut W) -> Result<(), Error> {
+	// Treat the all-zero signature as an absent signature so wallets can
+	// persist partial transactions (slates) before aggregation is complete.
+	// This is only a serialization exception; signature validation still
+	// rejects the blank value for finalized transactions and blocks.
+	if *value == AggSigSignature::blank() {
+		return writer.write_fixed_bytes([0; AGG_SIGNATURE_SIZE]);
+	}
+	let mut bytes = secp_static::with_none(Error::from, |secp| {
+		if !value.is_valid(secp) {
+			return Err(Error::CorruptedData(
+				"Unable to write AggSigSignature, invalid signature".to_string(),
+			));
 		}
-		let mut bytes = secp_static::with_none(Error::from, |secp| {
-			if !self.is_valid(secp) {
-				return Err(Error::CorruptedData(
-					"Unable to write AggSigSignature, invalid signature".to_string(),
-				));
-			}
-			self.serialize_compact(secp).map_err(|e| {
-				Error::CorruptedData(format!("Unable to write AggSigSignature, {}", e))
-			})
-		})?;
-		reverse_aggsig_component_byte_order(&mut bytes);
-		writer.write_fixed_bytes(bytes)
+		value
+			.serialize_compact(secp)
+			.map_err(|e| Error::CorruptedData(format!("Unable to write AggSigSignature, {}", e)))
+	})?;
+	reverse_aggsig_component_byte_order(&mut bytes);
+	writer.write_fixed_bytes(bytes)
+}
+
+impl NetworkWriteable for AggSigSignature {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		write_aggsig_signature(self, writer)
+	}
+}
+
+impl DBWriteable for AggSigSignature {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		write_aggsig_signature(self, writer)
 	}
 }
 
 // S2C openings use exactly 33 compressed SEC1 bytes, without a length prefix.
-impl Writeable for Opening {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		writer.write_fixed_bytes(self.serialize())
+pub(crate) fn write_opening<W: Writer>(opening: &Opening, writer: &mut W) -> Result<(), Error> {
+	writer.write_fixed_bytes(opening.serialize())
+}
+
+pub(crate) fn read_opening<R: Reader>(reader: &mut R) -> Result<Opening, Error> {
+	let bytes = reader.read_fixed_bytes(COMPRESSED_PUBLIC_KEY_SIZE)?;
+	secp_static::with_commit(Error::from, |secp| {
+		Opening::from_slice(secp, &bytes)
+			.map_err(|e| Error::CorruptedData(format!("Invalid S2C opening: {}", e)))
+	})
+}
+
+impl NetworkWriteable for Opening {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		write_opening(self, writer)
 	}
 }
 
-impl Readable for Opening {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
-		let bytes = reader.read_fixed_bytes(COMPRESSED_PUBLIC_KEY_SIZE)?;
-		secp_static::with_commit(Error::from, |secp| {
-			Self::from_slice(secp, &bytes)
-				.map_err(|e| Error::CorruptedData(format!("Invalid S2C opening: {}", e)))
-		})
+impl NetworkReadable for Opening {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
+		read_opening(reader)
 	}
 }
 
-impl Writeable for PublicKey {
+impl NetworkWriteable for PublicKey {
 	// Write the public key in compressed form
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		let bytes =
 			secp_static::with_none(Error::from, |secp| Ok(self.serialize_vec(secp, true)?))?;
 		writer.write_fixed_bytes(bytes)?;
@@ -1132,9 +1208,9 @@ impl Writeable for PublicKey {
 	}
 }
 
-impl Readable for PublicKey {
+impl NetworkReadable for PublicKey {
 	// Read the public key in compressed form
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
 		let buf = reader.read_fixed_bytes(COMPRESSED_PUBLIC_KEY_SIZE)?;
 		let pk = secp_static::with_none(Error::from, |secp| {
 			PublicKey::from_slice(secp, &buf)
@@ -1362,24 +1438,23 @@ where
 	Ok(false)
 }
 
-/// Utility wrapper for an underlying byte Writer. Defines higher level methods
-/// to write numbers, byte vectors, hashes, etc.
-pub struct BinWriter<'a> {
+/// Binary writer for a particular network protocol version.
+pub struct BinNetworkWriter<'a> {
 	sink: &'a mut dyn Write,
 	version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
 }
 
-impl<'a> BinWriter<'a> {
-	/// Wraps a standard Write in a new BinWriter
+impl<'a> BinNetworkWriter<'a> {
+	/// Write to the sink using the supplied protocol version.
 	pub fn new(
 		sink: &'a mut dyn Write,
 		version: ProtocolVersion,
 		context_id: u32,
 		block_extra: bool,
-	) -> BinWriter<'a> {
-		BinWriter {
+	) -> Self {
+		Self {
 			sink,
 			version,
 			context_id,
@@ -1387,17 +1462,23 @@ impl<'a> BinWriter<'a> {
 		}
 	}
 
-	/// Constructor for BinWriter with default "local" protocol version.
-	pub fn default(context_id: u32, sink: &'a mut dyn Write, block_extra: bool) -> BinWriter<'a> {
-		BinWriter::new(sink, ProtocolVersion::local(), context_id, block_extra)
+	/// Write using the local protocol version.
+	pub fn default(context_id: u32, sink: &'a mut dyn Write, block_extra: bool) -> Self {
+		BinNetworkWriter::new(sink, ProtocolVersion::local(), context_id, block_extra)
 	}
 }
 
-impl<'a> Writer for BinWriter<'a> {
+impl NetworkWriter for BinNetworkWriter<'_> {
+	fn protocol_version(&self) -> ProtocolVersion {
+		self.version
+	}
+
 	fn block_extra(&self) -> bool {
 		self.block_extra
 	}
+}
 
+impl Writer for BinNetworkWriter<'_> {
 	fn serialization_mode(&self) -> SerializationMode {
 		SerializationMode::Full
 	}
@@ -1407,8 +1488,26 @@ impl<'a> Writer for BinWriter<'a> {
 		Ok(())
 	}
 
-	fn protocol_version(&self) -> ProtocolVersion {
-		self.version
+	fn get_context_id(&self) -> u32 {
+		self.context_id
+	}
+}
+
+struct BinDBWriter<'a> {
+	sink: &'a mut Vec<u8>,
+	context_id: u32,
+}
+
+impl DBWriter for BinDBWriter<'_> {}
+
+impl Writer for BinDBWriter<'_> {
+	fn serialization_mode(&self) -> SerializationMode {
+		SerializationMode::Full
+	}
+
+	fn write_fixed_bytes<T: AsRef<[u8]>>(&mut self, bytes: T) -> Result<(), Error> {
+		self.sink.extend_from_slice(bytes.as_ref());
+		Ok(())
 	}
 
 	fn get_context_id(&self) -> u32 {
@@ -1418,14 +1517,26 @@ impl<'a> Writer for BinWriter<'a> {
 
 macro_rules! impl_int {
 	($int:ty, $w_fn:ident, $r_fn:ident) => {
-		impl Writeable for $int {
-			fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+		impl NetworkWriteable for $int {
+			fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 				writer.$w_fn(*self)
 			}
 		}
 
-		impl Readable for $int {
-			fn read<R: Reader>(reader: &mut R) -> Result<$int, Error> {
+		impl NetworkReadable for $int {
+			fn read_network<R: NetworkReader>(reader: &mut R) -> Result<$int, Error> {
+				reader.$r_fn()
+			}
+		}
+
+		impl DBWriteable for $int {
+			fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+				writer.$w_fn(*self)
+			}
+		}
+
+		impl DBReadable for $int {
+			fn read_db<R: DBReader>(reader: &mut R) -> Result<$int, Error> {
 				reader.$r_fn()
 			}
 		}
@@ -1439,134 +1550,220 @@ impl_int!(i32, write_i32, read_i32);
 impl_int!(u64, write_u64, read_u64);
 impl_int!(i64, write_i64, read_i64);
 
-impl<T> Readable for Vec<T>
-where
-	T: Readable,
-{
-	fn read<R: Reader>(reader: &mut R) -> Result<Vec<T>, Error> {
-		let mut buf = Vec::new();
-		loop {
-			let bytes_before = reader.bytes_read();
-			let elem = T::read(reader);
-			match elem {
-				Ok(e) => {
-					if reader.bytes_read() == bytes_before {
-						return Err(Error::CorruptedData(
-							"Vector element read consumed no bytes".to_string(),
-						));
-					}
-					if buf.len() as u64 >= READ_VEC_SIZE_LIMIT {
-						return Err(Error::TooLargeReadErr(format!(
-							"Try to read more than {} items, limit is 100K",
-							READ_VEC_SIZE_LIMIT
-						)));
-					}
-					buf.push(e);
-				}
-				Err(Error::IOErr(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-					if reader.bytes_read() == bytes_before {
-						if reader.has_pending_data() {
-							return Err(io::Error::new(
-								io::ErrorKind::UnexpectedEof,
-								"Unexpected EOF while reading vector element",
-							)
-							.into());
-						}
-						break;
-					}
-					return Err(io::Error::new(
-						io::ErrorKind::UnexpectedEof,
-						"Unexpected EOF while reading vector element",
-					)
-					.into());
-				}
-				Err(e) => return Err(e),
-			}
-		}
-		Ok(buf)
+impl<T: NetworkReadable> NetworkReadable for Vec<T> {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
+		read_network_vec(reader)
 	}
 }
 
-impl<T> Writeable for Vec<T>
+impl<T: DBReadable> DBReadable for Vec<T> {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, Error> {
+		let count = reader.read_u64()?;
+		read_multi_db(reader, count)
+	}
+}
+
+// The containing value provides the end of an uncounted vector. EOF is
+// valid only between complete elements, including before the first one.
+fn read_network_vec<T: NetworkReadable, R: NetworkReader>(reader: &mut R) -> Result<Vec<T>, Error> {
+	let mut buf = Vec::new();
+	loop {
+		let bytes_before = reader.bytes_read();
+		let elem = T::read_network(reader);
+		match elem {
+			Ok(e) => {
+				if reader.bytes_read() == bytes_before {
+					return Err(Error::CorruptedData(
+						"Vector element read consumed no bytes".to_string(),
+					));
+				}
+				if buf.len() as u64 >= READ_VEC_SIZE_LIMIT {
+					return Err(Error::TooLargeReadErr(format!(
+						"Try to read more than {} items, limit is 100K",
+						READ_VEC_SIZE_LIMIT
+					)));
+				}
+				buf.push(e);
+			}
+			Err(Error::IOErr(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+				if reader.bytes_read() == bytes_before {
+					if reader.has_pending_data() {
+						return Err(io::Error::new(
+							io::ErrorKind::UnexpectedEof,
+							"Unexpected EOF while reading vector element",
+						)
+						.into());
+					}
+					break;
+				}
+				return Err(io::Error::new(
+					io::ErrorKind::UnexpectedEof,
+					"Unexpected EOF while reading vector element",
+				)
+				.into());
+			}
+			Err(e) => return Err(e),
+		}
+	}
+	Ok(buf)
+}
+
+impl<T> NetworkWriteable for Vec<T>
 where
-	T: Writeable,
+	T: NetworkWriteable,
 {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		for elmt in self {
-			elmt.write(writer)?;
+			elmt.write_network(writer)?;
 		}
 		Ok(())
 	}
 }
 
-impl<'a, A: Writeable> Writeable for &'a A {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		Writeable::write(*self, writer)
+impl<T> DBWriteable for Vec<T>
+where
+	T: DBWriteable,
+{
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		let count = self.len() as u64;
+		if count > READ_VEC_SIZE_LIMIT {
+			return Err(Error::TooLargeWriteErr(format!(
+				"Database vector length {count} exceeds limit {READ_VEC_SIZE_LIMIT}"
+			)));
+		}
+		writer.write_u64(count)?;
+		write_multi_db(writer, self)
 	}
 }
 
-impl<A: Writeable, B: Writeable> Writeable for (A, B) {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		Writeable::write(&self.0, writer)?;
-		Writeable::write(&self.1, writer)
+impl<'a, A: NetworkWriteable> NetworkWriteable for &'a A {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		NetworkWriteable::write_network(*self, writer)
 	}
 }
 
-impl<A: Readable, B: Readable> Readable for (A, B) {
-	fn read<R: Reader>(reader: &mut R) -> Result<(A, B), Error> {
-		Ok((Readable::read(reader)?, Readable::read(reader)?))
+impl<'a, A: DBWriteable> DBWriteable for &'a A {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		DBWriteable::write_db(*self, writer)
 	}
 }
 
-impl<A: Writeable, B: Writeable, C: Writeable> Writeable for (A, B, C) {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		Writeable::write(&self.0, writer)?;
-		Writeable::write(&self.1, writer)?;
-		Writeable::write(&self.2, writer)
+impl<A: NetworkWriteable, B: NetworkWriteable> NetworkWriteable for (A, B) {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		NetworkWriteable::write_network(&self.0, writer)?;
+		NetworkWriteable::write_network(&self.1, writer)
 	}
 }
 
-impl<A: Writeable, B: Writeable, C: Writeable, D: Writeable> Writeable for (A, B, C, D) {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		Writeable::write(&self.0, writer)?;
-		Writeable::write(&self.1, writer)?;
-		Writeable::write(&self.2, writer)?;
-		Writeable::write(&self.3, writer)
+impl<A: DBWriteable, B: DBWriteable> DBWriteable for (A, B) {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		DBWriteable::write_db(&self.0, writer)?;
+		DBWriteable::write_db(&self.1, writer)
 	}
 }
 
-impl<A: Readable, B: Readable, C: Readable> Readable for (A, B, C) {
-	fn read<R: Reader>(reader: &mut R) -> Result<(A, B, C), Error> {
+impl<A: NetworkReadable, B: NetworkReadable> NetworkReadable for (A, B) {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<(A, B), Error> {
 		Ok((
-			Readable::read(reader)?,
-			Readable::read(reader)?,
-			Readable::read(reader)?,
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
 		))
 	}
 }
 
-impl<A: Readable, B: Readable, C: Readable, D: Readable> Readable for (A, B, C, D) {
-	fn read<R: Reader>(reader: &mut R) -> Result<(A, B, C, D), Error> {
+impl<A: DBReadable, B: DBReadable> DBReadable for (A, B) {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<(A, B), Error> {
+		Ok((DBReadable::read_db(reader)?, DBReadable::read_db(reader)?))
+	}
+}
+
+impl<A: NetworkWriteable, B: NetworkWriteable, C: NetworkWriteable> NetworkWriteable for (A, B, C) {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		NetworkWriteable::write_network(&self.0, writer)?;
+		NetworkWriteable::write_network(&self.1, writer)?;
+		NetworkWriteable::write_network(&self.2, writer)
+	}
+}
+
+impl<A: DBWriteable, B: DBWriteable, C: DBWriteable> DBWriteable for (A, B, C) {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		DBWriteable::write_db(&self.0, writer)?;
+		DBWriteable::write_db(&self.1, writer)?;
+		DBWriteable::write_db(&self.2, writer)
+	}
+}
+
+impl<A: NetworkWriteable, B: NetworkWriteable, C: NetworkWriteable, D: NetworkWriteable>
+	NetworkWriteable for (A, B, C, D)
+{
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		NetworkWriteable::write_network(&self.0, writer)?;
+		NetworkWriteable::write_network(&self.1, writer)?;
+		NetworkWriteable::write_network(&self.2, writer)?;
+		NetworkWriteable::write_network(&self.3, writer)
+	}
+}
+
+impl<A: DBWriteable, B: DBWriteable, C: DBWriteable, D: DBWriteable> DBWriteable for (A, B, C, D) {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		DBWriteable::write_db(&self.0, writer)?;
+		DBWriteable::write_db(&self.1, writer)?;
+		DBWriteable::write_db(&self.2, writer)?;
+		DBWriteable::write_db(&self.3, writer)
+	}
+}
+
+impl<A: NetworkReadable, B: NetworkReadable, C: NetworkReadable> NetworkReadable for (A, B, C) {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<(A, B, C), Error> {
 		Ok((
-			Readable::read(reader)?,
-			Readable::read(reader)?,
-			Readable::read(reader)?,
-			Readable::read(reader)?,
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
+		))
+	}
+}
+
+impl<A: DBReadable, B: DBReadable, C: DBReadable> DBReadable for (A, B, C) {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<(A, B, C), Error> {
+		Ok((
+			DBReadable::read_db(reader)?,
+			DBReadable::read_db(reader)?,
+			DBReadable::read_db(reader)?,
+		))
+	}
+}
+
+impl<A: NetworkReadable, B: NetworkReadable, C: NetworkReadable, D: NetworkReadable> NetworkReadable
+	for (A, B, C, D)
+{
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<(A, B, C, D), Error> {
+		Ok((
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
+			NetworkReadable::read_network(reader)?,
+		))
+	}
+}
+
+impl<A: DBReadable, B: DBReadable, C: DBReadable, D: DBReadable> DBReadable for (A, B, C, D) {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<(A, B, C, D), Error> {
+		Ok((
+			DBReadable::read_db(reader)?,
+			DBReadable::read_db(reader)?,
+			DBReadable::read_db(reader)?,
+			DBReadable::read_db(reader)?,
 		))
 	}
 }
 
 /// Trait for types that can be added to a PMMR.
-pub trait PMMRable: Writeable + Clone + Debug + DefaultHashable {
-	/// The type of element actually stored in the MMR data file.
-	/// This allows us to store Hash elements in the header MMR for variable size BlockHeaders.
-	type E: Readable + Writeable + Debug;
+pub trait PMMRable: Clone + Debug + DefaultHashable {
+	/// The stored leaf type. For example, the header PMMR stores a HeaderEntry.
+	type E: Debug;
 
-	/// Convert the pmmrable into the element to be stored in the MMR data file.
+	/// Convert the value into its stored leaf representation.
 	fn as_elmt(&self) -> Result<Self::E, Error>;
-
-	/// Size of each element if "fixed" size. Elements are "variable" size if None.
-	fn elmt_size() -> Option<u16>;
 }
 
 /// Generic trait to ensure PMMR elements can be hashed with an index
@@ -1587,11 +1784,11 @@ mod tests {
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 
 	#[derive(Debug)]
-	struct EmptyReadable;
+	struct EmptyNetworkReadable;
 
-	impl Readable for EmptyReadable {
-		fn read<R: Reader>(_reader: &mut R) -> Result<Self, Error> {
-			Ok(EmptyReadable)
+	impl NetworkReadable for EmptyNetworkReadable {
+		fn read_network<R: NetworkReader>(_reader: &mut R) -> Result<Self, Error> {
+			Ok(EmptyNetworkReadable)
 		}
 	}
 
@@ -1599,7 +1796,11 @@ mod tests {
 	fn commitment_read_rejects_invalid_pedersen_commitment() {
 		let bytes = [1u8; PEDERSEN_COMMITMENT_SIZE];
 
-		match deserialize_default::<Commitment, _>(0, &mut &bytes[..], true) {
+		assert!(matches!(
+			deserialize_db::<Commitment>(0, &bytes),
+			Err(Error::CorruptedData(msg)) if msg.contains("Pedersen commitment")
+		));
+		match deserialize_network_default::<Commitment, _>(0, &mut &bytes[..], true) {
 			Err(Error::CorruptedData(msg)) => {
 				assert!(msg.contains("Pedersen commitment"), "{}", msg);
 			}
@@ -1611,10 +1812,12 @@ mod tests {
 	fn commitment_read_accepts_valid_pedersen_commitment() {
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(1).unwrap();
+		let stored = serialize_db(0, &commit).unwrap();
+		assert_eq!(deserialize_db::<Commitment>(0, &stored).unwrap(), commit);
 		let mut bytes = vec![];
 
-		serialize_default(0, &mut bytes, &commit, true).unwrap();
-		let decoded: Commitment = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		serialize_network_default(0, &mut bytes, &commit, true).unwrap();
+		let decoded: Commitment = deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 
 		assert_eq!(decoded, commit);
 	}
@@ -1624,10 +1827,11 @@ mod tests {
 		let sig = AggSigSignature::blank();
 		let mut bytes = vec![];
 
-		serialize_default(0, &mut bytes, &sig, true).unwrap();
+		serialize_network_default(0, &mut bytes, &sig, true).unwrap();
 		assert_eq!(bytes, [0; AGG_SIGNATURE_SIZE]);
 
-		let decoded: AggSigSignature = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		let decoded: AggSigSignature =
+			deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 		assert_eq!(decoded, sig);
 		assert!(!decoded.is_valid(&Secp256k1::without_caps().unwrap()));
 	}
@@ -1637,7 +1841,9 @@ mod tests {
 		let mut bytes = [0; AGG_SIGNATURE_SIZE];
 		bytes[AGG_SIGNATURE_SIZE - 1] = 1;
 
-		assert!(deserialize_default::<AggSigSignature, _>(0, &mut &bytes[..], true).is_err());
+		assert!(
+			deserialize_network_default::<AggSigSignature, _>(0, &mut &bytes[..], true).is_err()
+		);
 	}
 
 	#[test]
@@ -1658,18 +1864,19 @@ mod tests {
 		let sig = AggSigSignature::from_compact(&secp, &compact).unwrap();
 		let mut bytes = vec![];
 
-		serialize_default(0, &mut bytes, &sig, true).unwrap();
+		serialize_network_default(0, &mut bytes, &sig, true).unwrap();
 		assert_eq!(bytes, canonical);
 
-		let decoded: AggSigSignature = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		let decoded: AggSigSignature =
+			deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 		assert_eq!(decoded, sig);
 	}
 
 	#[test]
-	fn deserialize_rejects_trailing_bytes() {
+	fn deserialize_network_rejects_trailing_bytes() {
 		let bytes = [7u8, 8u8];
 
-		match deserialize_default::<u8, _>(0, &mut &bytes[..], true) {
+		match deserialize_network_default::<u8, _>(0, &mut &bytes[..], true) {
 			Err(Error::CorruptedData(msg)) => {
 				assert!(msg.contains("Trailing bytes"), "{}", msg);
 			}
@@ -1681,7 +1888,7 @@ mod tests {
 	fn read_len_prefix_rejects_oversized_u64_before_cast() {
 		let bytes = u64::MAX.to_be_bytes();
 		let mut source = &bytes[..];
-		let mut reader = BinReader::new(&mut source, ProtocolVersion::local(), 0, true);
+		let mut reader = BinNetworkReader::new(&mut source, ProtocolVersion::local(), 0, true);
 
 		match reader.read_bytes_len_prefix() {
 			Err(Error::TooLargeReadErr(_)) => {}
@@ -1690,9 +1897,10 @@ mod tests {
 	}
 
 	#[test]
-	fn streaming_reader_rejects_oversized_fixed_read_before_allocation() {
+	fn streaming_network_reader_rejects_oversized_fixed_read_before_allocation() {
 		let mut source = io::empty();
-		let mut reader = StreamingReader::new(&mut source, ProtocolVersion::local(), 0, true);
+		let mut reader =
+			StreamingNetworkReader::new(&mut source, ProtocolVersion::local(), 0, true);
 
 		match reader.read_fixed_bytes(READ_CHUNK_LIMIT + 1) {
 			Err(Error::TooLargeReadErr(_)) => {}
@@ -1702,8 +1910,9 @@ mod tests {
 
 	#[test]
 	fn rangeproof_pmmr_read_rejects_oversized_lengths() {
-		let bytes = ((MAX_PROOF_SIZE + 1) as u64).to_be_bytes();
-		let err = deserialize_default::<RangeProofPmmr, _>(0, &mut &bytes[..], true).unwrap_err();
+		let mut bytes = vec![1];
+		bytes.extend_from_slice(&((MAX_PROOF_SIZE + 1) as u64).to_be_bytes());
+		let err = deserialize_db::<RangeProofPmmr>(0, &bytes).unwrap_err();
 		assert!(matches!(err, Error::TooLargeReadErr(_)));
 	}
 
@@ -1720,15 +1929,16 @@ mod tests {
 	fn rangeproof_pmmr_serialization_pads_to_fixed_size() {
 		let mut proof = RangeProof::from_bytes(&[1, 2, 3]).unwrap();
 		proof.proof[3..].fill(9);
-		let mut bytes = vec![];
+		let bytes = serialize_db(0, &proof.as_elmt().unwrap()).unwrap();
 
-		serialize_default(0, &mut bytes, &proof.as_elmt().unwrap(), true).unwrap();
+		assert_eq!(bytes[0], 1);
+		let payload = &bytes[1..];
+		assert_eq!(payload.len(), 8 + MAX_PROOF_SIZE);
+		assert_eq!(&payload[..8], &3u64.to_be_bytes());
+		assert_eq!(&payload[8..11], &[1, 2, 3]);
+		assert!(payload[11..].iter().all(|&b| b == 0));
 
-		assert_eq!(bytes.len(), 8 + MAX_PROOF_SIZE);
-		assert_eq!(&bytes[8..11], &[1, 2, 3]);
-		assert!(bytes[11..].iter().all(|&b| b == 0));
-
-		let decoded: RangeProofPmmr = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		let decoded: RangeProofPmmr = deserialize_db(0, &bytes).unwrap();
 		assert_eq!(
 			decoded.into_inner(),
 			RangeProof::from_bytes(&[1, 2, 3]).unwrap()
@@ -1737,13 +1947,13 @@ mod tests {
 
 	#[test]
 	fn rangeproof_pmmr_read_rejects_nonzero_padding() {
-		let mut bytes = vec![];
+		let mut bytes = vec![1];
 		bytes.extend_from_slice(&3u64.to_be_bytes());
 		bytes.extend_from_slice(&[1, 2, 3]);
 		bytes.extend_from_slice(&vec![0; MAX_PROOF_SIZE - 4]);
 		bytes.push(1);
 
-		match deserialize_default::<RangeProofPmmr, _>(0, &mut &bytes[..], true) {
+		match deserialize_db::<RangeProofPmmr>(0, &bytes) {
 			Err(Error::CorruptedData(msg)) => {
 				assert!(msg.contains("non-zero padding"), "{}", msg);
 			}
@@ -1764,10 +1974,47 @@ mod tests {
 	}
 
 	#[test]
+	fn db_vec_leaves_following_fields_for_their_own_readers() {
+		let record = (vec![vec![1u16, 2], vec![], vec![3]], 42u64);
+		let bytes = serialize_db(0, &record).unwrap();
+		let decoded: (Vec<Vec<u16>>, u64) = deserialize_db(0, &bytes).unwrap();
+		assert_eq!(decoded, record);
+	}
+
+	#[test]
+	fn db_vec_rejects_missing_or_extra_elements() {
+		let mut bytes = serialize_db(0, &vec![1u16, 2]).unwrap();
+		for missing in 1..=2 {
+			assert!(matches!(
+				deserialize_db::<Vec<u16>>(0, &bytes[..bytes.len() - missing]),
+				Err(Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof
+			));
+		}
+		bytes.extend_from_slice(&3u16.to_be_bytes());
+		assert!(matches!(
+			deserialize_db::<Vec<u16>>(0, &bytes),
+			Err(Error::CorruptedData(_))
+		));
+	}
+
+	#[test]
+	fn db_vec_enforces_the_same_count_limit_on_reads_and_writes() {
+		let count = READ_VEC_SIZE_LIMIT + 1;
+		assert!(matches!(
+			deserialize_db::<Vec<u8>>(0, &count.to_be_bytes()),
+			Err(Error::TooLargeReadErr(_))
+		));
+		assert!(matches!(
+			serialize_db(0, &vec![0u8; count as usize]),
+			Err(Error::TooLargeWriteErr(_))
+		));
+	}
+
+	#[test]
 	fn vec_read_accepts_clean_eof_after_complete_elements() {
 		let bytes = [0u8, 1u8, 0u8, 2u8];
 
-		let decoded: Vec<u16> = deserialize_default(0, &mut &bytes[..], true).unwrap();
+		let decoded: Vec<u16> = deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 
 		assert_eq!(decoded, vec![1, 2]);
 	}
@@ -1776,7 +2023,7 @@ mod tests {
 	fn vec_read_rejects_partial_final_element() {
 		let bytes = [0u8];
 
-		match deserialize_default::<Vec<u16>, _>(0, &mut &bytes[..], true) {
+		match deserialize_network_default::<Vec<u16>, _>(0, &mut &bytes[..], true) {
 			Err(Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {}
 			other => panic!(
 				"expected truncated vector element rejection, got {:?}",
@@ -1786,12 +2033,12 @@ mod tests {
 	}
 
 	#[test]
-	fn vec_read_rejects_partial_final_element_with_buf_reader() {
+	fn vec_read_rejects_partial_final_element_with_buffered_network_reader() {
 		let bytes = [0u8];
 		let mut source = &bytes[..];
-		let mut reader = BufReader::new(&mut source, ProtocolVersion::local(), 0, true);
+		let mut reader = BufferedNetworkReader::new(&mut source, ProtocolVersion::local(), 0, true);
 
-		match Vec::<u16>::read(&mut reader) {
+		match Vec::<u16>::read_network(&mut reader) {
 			Err(Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {}
 			other => panic!(
 				"expected truncated vector element rejection, got {:?}",
@@ -1804,7 +2051,8 @@ mod tests {
 	fn vec_read_rejects_zero_byte_elements() {
 		let bytes = [1u8];
 
-		match deserialize_default::<Vec<EmptyReadable>, _>(0, &mut &bytes[..], true) {
+		match deserialize_network_default::<Vec<EmptyNetworkReadable>, _>(0, &mut &bytes[..], true)
+		{
 			Err(Error::CorruptedData(msg)) => {
 				assert!(msg.contains("consumed no bytes"), "{}", msg);
 			}
@@ -1816,7 +2064,7 @@ mod tests {
 	fn vec_read_rejects_too_many_elements() {
 		let bytes = vec![0u8; READ_VEC_SIZE_LIMIT as usize + 1];
 
-		match deserialize_default::<Vec<u8>, _>(0, &mut &bytes[..], true) {
+		match deserialize_network_default::<Vec<u8>, _>(0, &mut &bytes[..], true) {
 			Err(Error::TooLargeReadErr(msg)) => {
 				assert!(msg.contains("limit is 100K"), "{}", msg);
 			}

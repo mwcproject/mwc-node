@@ -15,7 +15,9 @@
 use mwc_chain::pibd_params;
 use mwc_chain::txhashset::{BitmapAccumulator, BitmapChunk, BitmapSegment};
 use mwc_core::core::pmmr::segment::{Segment, SegmentIdentifier};
-use mwc_core::ser::{BinReader, BinWriter, ProtocolVersion, Readable, Writeable};
+use mwc_core::ser::{
+	BinNetworkReader, BinNetworkWriter, NetworkReadable, NetworkWriteable, ProtocolVersion,
+};
 use mwc_crates::croaring::Bitmap;
 use mwc_crates::rand::rng;
 use mwc_crates::rand::RngExt;
@@ -68,13 +70,13 @@ fn test_roundtrip(entries: usize) {
 
 	// Serialize `BitmapSegment`
 	let mut cursor = Cursor::new(Vec::<u8>::new());
-	let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
-	Writeable::write(&bms, &mut writer).unwrap();
+	let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+	NetworkWriteable::write_network(&bms, &mut writer).unwrap();
 
 	// Read `BitmapSegment`
 	cursor.set_position(0);
-	let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-	let bms2: BitmapSegment = Readable::read(&mut reader).unwrap();
+	let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+	let bms2: BitmapSegment = NetworkReadable::read_network(&mut reader).unwrap();
 	assert_eq!(bms, bms2);
 
 	// Convert back to `Segment`

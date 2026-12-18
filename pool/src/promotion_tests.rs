@@ -88,14 +88,14 @@ impl BlockChain for TestChain {
 	}
 }
 
-struct Fixture {
+struct PromotionFixture {
 	pool: RecursiveRwLock<TransactionPool<TestChain, NoopPoolAdapter>>,
 	chain: Arc<TestChain>,
 	keychain: ExtKeychain,
 	secp: Secp256k1,
 }
 
-impl Fixture {
+impl PromotionFixture {
 	fn new() -> Self {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
@@ -200,7 +200,7 @@ impl Fixture {
 
 #[test]
 fn expiry_promotions_avoid_repeated_reconciliation_fallback() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(16);
 	fixture.chain.validate_calls.store(0, Ordering::Relaxed);
 	let mut budget = PromotionBudget::new();
@@ -223,7 +223,7 @@ fn expiry_budget_defers_without_evicting_or_resetting_embargo() {
 	// Exercise both exhaustion before authentication and refusal of another
 	// full-pool operation after authentication has consumed part of the budget.
 	for limit in [19, 30] {
-		let mut fixture = Fixture::new();
+		let mut fixture = PromotionFixture::new();
 		let txs = fixture.independent_stems(3);
 		let timestamp = fixture.stem_timestamp(&txs[1]);
 		let mut budget = PromotionBudget::with_work_limit(limit);
@@ -256,7 +256,7 @@ fn expiry_budget_defers_without_evicting_or_resetting_embargo() {
 
 #[test]
 fn expiry_budget_allows_one_oversized_pool_operation_to_make_progress() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(3);
 	// The standalone transaction fits, but even the first pool aggregate does
 	// not. Each pass must still progress, without granting a second exception.
@@ -278,7 +278,7 @@ fn expiry_budget_allows_one_oversized_pool_operation_to_make_progress() {
 
 #[test]
 fn expiry_reconciliation_fallback_spends_the_shared_budget() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(3);
 	let timestamp = fixture.stem_timestamp(&txs[2]);
 	// Simulate a chain change invalidating another retained stem entry.
@@ -311,7 +311,7 @@ fn expiry_reconciliation_fallback_spends_the_shared_budget() {
 
 #[test]
 fn expiry_finishes_committed_admission_when_invalid_fallback_exceeds_budget() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(3);
 	*fixture.chain.rejected_output.lock() = Some(txs[1].outputs()[0].commitment());
 	let mut budget = PromotionBudget::with_work_limit(18);
@@ -329,7 +329,7 @@ fn expiry_finishes_committed_admission_when_invalid_fallback_exceeds_budget() {
 
 #[test]
 fn failed_public_admission_does_not_remove_the_stem_entry() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(1);
 	let timestamp = fixture.stem_timestamp(&txs[0]);
 	*fixture.chain.rejected_output.lock() = Some(txs[0].outputs()[0].commitment());
@@ -343,7 +343,7 @@ fn failed_public_admission_does_not_remove_the_stem_entry() {
 
 #[test]
 fn promoting_parent_preserves_dependent_stem_for_later_promotion() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let parent = fixture.transaction(1_000, 1);
 	let child = fixture.transaction(990, 2);
 	fixture.fund(&parent);
@@ -367,7 +367,7 @@ fn promoting_parent_preserves_dependent_stem_for_later_promotion() {
 
 #[test]
 fn aggregate_promotion_filters_overlapping_stems_and_keeps_unrelated_entries() {
-	let mut fixture = Fixture::new();
+	let mut fixture = PromotionFixture::new();
 	let txs = fixture.independent_stems(3);
 	let timestamp = fixture.stem_timestamp(&txs[2]);
 	let aggregate = transaction::aggregate(0, &txs[..2], &fixture.secp).unwrap();

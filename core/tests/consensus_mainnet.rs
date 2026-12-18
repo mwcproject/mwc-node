@@ -17,6 +17,10 @@
 //! Setting global::mining_mode() changes global shared state so automated tests should only use one
 //! mining mode/chain type per test file to avoid non-deterministic behaviour.
 
+#[path = "common/difficulty.rs"]
+mod difficulty;
+use difficulty::{repeat, repeat_offs};
+
 use mwc_core::consensus::*;
 use mwc_core::core::block::HeaderVersion;
 use mwc_core::global;
@@ -27,7 +31,7 @@ use std::fmt::{self, Display};
 /// Last n blocks for difficulty calculation purposes
 /// (copied from stats in server crate)
 #[derive(Clone, Debug)]
-pub struct DiffBlock {
+pub struct MainnetDiffBlock {
 	/// Block number (can be negative for a new chain)
 	pub block_number: i64,
 	/// Block network difficulty
@@ -41,11 +45,11 @@ pub struct DiffBlock {
 /// Stats on the last WINDOW blocks and the difficulty calculation
 /// (Copied from stats in server crate)
 #[derive(Clone)]
-pub struct DiffStats {
+pub struct MainnetDiffStats {
 	/// latest height
 	pub height: u64,
 	/// Last WINDOW block data
-	pub last_blocks: Vec<DiffBlock>,
+	pub last_blocks: Vec<MainnetDiffBlock>,
 	/// Average block time for last WINDOW blocks
 	pub average_block_time: u64,
 	/// Average WINDOW difficulty
@@ -64,7 +68,7 @@ pub struct DiffStats {
 	pub ts_delta: u64,
 }
 
-impl Display for DiffBlock {
+impl Display for MainnetDiffBlock {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let output = format!(
 			"Block Number: {} Difficulty: {}, Time: {}, Duration: {}",
@@ -74,43 +78,11 @@ impl Display for DiffBlock {
 	}
 }
 
-// Builds an iterator for next difficulty calculation with the provided
-// constant time interval, difficulty and total length.
-fn repeat(
-	interval: u64,
-	diff: HeaderDifficultyInfo,
-	len: u64,
-	cur_time: Option<u64>,
-) -> Vec<HeaderDifficultyInfo> {
-	let cur_time = match cur_time {
-		Some(t) => t,
-		None => Utc::now().timestamp() as u64,
-	};
-	// watch overflow here, length shouldn't be ridiculous anyhow
-	assert!(len < usize::MAX as u64);
-	let diffs = vec![diff.difficulty.clone(); len as usize];
-	let times = (0..(len as usize)).map(|n| n * interval as usize).rev();
-	let pairs = times.zip(diffs.iter());
-	pairs
-		.enumerate()
-		.map(|(index, (t, d))| {
-			HeaderDifficultyInfo::new(
-				index as u64,
-				diff.hash,
-				cur_time + t as u64,
-				d.clone(),
-				diff.secondary_scaling,
-				diff.is_secondary,
-			)
-		})
-		.collect::<Vec<_>>()
-}
-
 // Creates a new chain with a genesis at a simulated difficulty
 fn create_chain_sim(
 	diff: u64,
 	cache_values: &mut DifficultyCache,
-) -> Vec<(HeaderDifficultyInfo, DiffStats)> {
+) -> Vec<(HeaderDifficultyInfo, MainnetDiffStats)> {
 	println!(
 		"adding create: {}, {}",
 		Utc::now().timestamp(),
@@ -135,7 +107,7 @@ fn create_chain_sim(
 fn get_diff_stats(
 	chain_sim: &[HeaderDifficultyInfo],
 	cache_values: &mut DifficultyCache,
-) -> DiffStats {
+) -> MainnetDiffStats {
 	// Fill out some difficulty stats for convenience
 	let diff_iter = chain_sim.to_vec();
 	let last_blocks: Vec<HeaderDifficultyInfo> =
@@ -157,7 +129,7 @@ fn get_diff_stats(
 			.take(DIFFICULTY_ADJUST_WINDOW as usize)
 			.collect();
 
-	let sum_entries: Vec<DiffBlock> = sum_blocks
+	let sum_entries: Vec<MainnetDiffBlock> = sum_blocks
 		.iter()
 		//.skip(1)
 		.map(|n| {
@@ -165,7 +137,7 @@ fn get_diff_stats(
 			let height = earliest_block_height + i + 1;
 			i += 1;
 			last_time = n.timestamp;
-			DiffBlock {
+			MainnetDiffBlock {
 				block_number: height,
 				difficulty: n.difficulty.to_num(),
 				time: n.timestamp,
@@ -180,7 +152,7 @@ fn get_diff_stats(
 	i = 1;
 	last_time = last_blocks[0].clone().timestamp;
 
-	let diff_entries: Vec<DiffBlock> = last_blocks
+	let diff_entries: Vec<MainnetDiffBlock> = last_blocks
 		.iter()
 		.skip(1)
 		.map(|n| {
@@ -188,7 +160,7 @@ fn get_diff_stats(
 			let height = earliest_block_height + i;
 			i += 1;
 			last_time = n.timestamp;
-			DiffBlock {
+			MainnetDiffBlock {
 				block_number: height,
 				difficulty: n.difficulty.to_num(),
 				time: n.timestamp,
@@ -197,7 +169,7 @@ fn get_diff_stats(
 		})
 		.collect();
 
-	DiffStats {
+	MainnetDiffStats {
 		height: tip_height as u64,
 		last_blocks: diff_entries,
 		average_block_time: block_time_sum / (DIFFICULTY_ADJUST_WINDOW),
@@ -215,9 +187,9 @@ fn get_diff_stats(
 // from the difficulty adjustment at interval seconds from the previous block
 fn add_block(
 	interval: u64,
-	chain_sim: Vec<(HeaderDifficultyInfo, DiffStats)>,
+	chain_sim: Vec<(HeaderDifficultyInfo, MainnetDiffStats)>,
 	cache_values: &mut DifficultyCache,
-) -> Vec<(HeaderDifficultyInfo, DiffStats)> {
+) -> Vec<(HeaderDifficultyInfo, MainnetDiffStats)> {
 	let mut ret_chain_sim = chain_sim.clone();
 	let mut return_chain: Vec<HeaderDifficultyInfo> =
 		chain_sim.clone().iter().map(|e| e.0.clone()).collect();
@@ -243,10 +215,10 @@ fn add_block(
 // Adds another n 'blocks' to the iterator, with difficulty calculated
 fn add_block_repeated(
 	interval: u64,
-	chain_sim: Vec<(HeaderDifficultyInfo, DiffStats)>,
+	chain_sim: Vec<(HeaderDifficultyInfo, MainnetDiffStats)>,
 	iterations: usize,
 	cache_values: &mut DifficultyCache,
-) -> Vec<(HeaderDifficultyInfo, DiffStats)> {
+) -> Vec<(HeaderDifficultyInfo, MainnetDiffStats)> {
 	let mut return_chain = chain_sim;
 	for _ in 0..iterations {
 		return_chain = add_block(interval, return_chain.clone(), cache_values);
@@ -256,7 +228,7 @@ fn add_block_repeated(
 
 // Prints the contents of the iterator and its difficulties.. useful for
 // tweaking
-fn print_chain_sim(chain_sim: Vec<(HeaderDifficultyInfo, DiffStats)>) {
+fn print_chain_sim(chain_sim: Vec<(HeaderDifficultyInfo, MainnetDiffStats)>) {
 	let mut chain_sim = chain_sim;
 	chain_sim.reverse();
 	let mut last_time = 0;
@@ -294,15 +266,6 @@ fn print_chain_sim(chain_sim: Vec<(HeaderDifficultyInfo, DiffStats)>) {
 		}
 		last_time = block.timestamp;
 	});
-}
-
-fn repeat_offs(from: u64, interval: u64, diff: u64, len: u64) -> Vec<HeaderDifficultyInfo> {
-	repeat(
-		interval,
-		HeaderDifficultyInfo::from_ts_diff(0, 1, Difficulty::from_num(diff)),
-		len,
-		Some(from),
-	)
 }
 
 /// Checks different next_target adjustments and difficulty boundaries
@@ -449,10 +412,10 @@ fn next_target_adjustment() {
 	let sec = DIFFICULTY_ADJUST_WINDOW / 2;
 	let mut s1 = repeat(BLOCK_TIME_SEC, hi.clone(), sec, Some(cur_time));
 	let mut s2 = repeat_offs(
-		cur_time + (sec * BLOCK_TIME_SEC) as u64,
 		BLOCK_TIME_SEC,
 		1500,
-		DIFFICULTY_ADJUST_WINDOW / 2,
+		sec,
+		cur_time + (sec * BLOCK_TIME_SEC) as u64,
 	);
 	s2.append(&mut s1);
 	assert_eq!(

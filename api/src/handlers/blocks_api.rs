@@ -112,15 +112,20 @@ impl BlockHandler {
 	) -> Result<BlockPrintable, Error> {
 		let chain = w(&self.chain)?;
 		chain.with_output_read_snapshot(|snapshot| {
-			let header = snapshot.get_block_header(h).map_err(|e| {
+			let header = snapshot.get_block_header_in_batch(h).map_err(|e| {
 				let msg = format!("Block header for hash {}, {}", h, e);
 				Error::chain_read_error(e, msg)
 			})?;
-			self.get_block_for_header(snapshot, &header, include_proof, include_merkle_proof)
+			self.get_block_for_header_in_batch(
+				snapshot,
+				&header,
+				include_proof,
+				include_merkle_proof,
+			)
 		})
 	}
 
-	fn get_block_for_header(
+	fn get_block_for_header_in_batch(
 		&self,
 		snapshot: &mwc_chain::OutputReadSnapshot<'_>,
 		header: &BlockHeader,
@@ -128,11 +133,13 @@ impl BlockHandler {
 		include_merkle_proof: bool,
 	) -> Result<BlockPrintable, Error> {
 		let h = header.hash(snapshot.get_context_id())?;
-		let block = snapshot.get_block_for_header(header).map_err(|e| {
-			let msg = format!("Block for hash {}, {}", h, e);
-			Error::chain_read_error(e, msg)
-		})?;
-		BlockPrintable::from_block_snapshot(&block, snapshot, include_proof, include_merkle_proof)
+		let block = snapshot
+			.get_block_for_header_in_batch(header)
+			.map_err(|e| {
+				let msg = format!("Block for hash {}, {}", h, e);
+				Error::chain_read_error(e, msg)
+			})?;
+		BlockPrintable::from_block_in_batch(&block, snapshot, include_proof, include_merkle_proof)
 			.map_err(|e| {
 				Error::Internal(format!("chain error, broken block for hash {}. {}", h, e))
 			})
@@ -156,7 +163,7 @@ impl BlockHandler {
 		chain.with_output_read_snapshot(|snapshot| {
 			let mut start_height = start_height;
 			let tail_height = snapshot
-				.get_tail()
+				.get_tail_in_batch()
 				.map_err(|e| Error::chain_read_error(e, "Tail not found".to_string()))?
 				.height;
 			let orig_start_height = start_height;
@@ -176,7 +183,7 @@ impl BlockHandler {
 			};
 			let mut block_count = 0;
 			for h in start_height..=end_height {
-				let header = match snapshot.get_body_header_by_height(h).map_err(|e| {
+				let header = match snapshot.get_body_header_by_height_in_batch(h).map_err(|e| {
 					let msg = format!("Header for height {}, {}", h, e);
 					Error::chain_read_error(e, msg)
 				}) {
@@ -190,7 +197,7 @@ impl BlockHandler {
 					Ok(header) => header,
 				};
 
-				let block_res = self.get_block_for_header(
+				let block_res = self.get_block_for_header_in_batch(
 					snapshot,
 					&header,
 					include_proof == Some(true),
@@ -261,27 +268,11 @@ impl BlockHandler {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::handlers::utils::unique_test_dir;
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_util::ToHex;
 	use std::fs;
 	use std::sync::Arc;
-	use std::time::{SystemTime, UNIX_EPOCH};
-
-	fn unique_test_dir(test_name: &str) -> String {
-		let unique = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.unwrap()
-			.as_nanos();
-		std::env::temp_dir()
-			.join(format!(
-				"mwc_api_{}_{}_{}",
-				test_name,
-				std::process::id(),
-				unique
-			))
-			.to_string_lossy()
-			.into_owned()
-	}
 
 	#[test]
 	fn height_queries_follow_body_head_during_header_sync_and_reorg() {
@@ -549,12 +540,17 @@ mod tests {
 		drop(chain);
 		mwc_chain::pipe::release_context_data(0);
 
-		let store = mwc_chain::ChainStore::new(0, &chain_dir).unwrap();
+		let store = mwc_chain::ChainStateStore::new(0, &chain_dir).unwrap();
 		let batch = store.batch_write().unwrap();
-		let mut wrong_key = Vec::with_capacity(Hash::LEN + 2);
-		wrong_key.extend_from_slice(b"h:");
-		wrong_key.extend_from_slice(wrong_hash.as_bytes());
-		batch.db.put_ser(&wrong_key, &header).unwrap();
+		// Bypass header validation to simulate a record stored under the wrong hash.
+		batch
+			.db
+			.set(
+				mwc_chain::store::Table::HEADERS,
+				wrong_hash.as_bytes(),
+				&header,
+			)
+			.unwrap();
 		batch.commit().unwrap();
 		drop(store);
 

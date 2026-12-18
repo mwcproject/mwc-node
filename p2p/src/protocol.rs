@@ -23,7 +23,7 @@ use crate::msg::{
 	OutputBitmapSegmentResponse, OutputSegmentResponse, PeerAddrs, PibdSyncState, Pong,
 	SegmentRequest, SegmentResponse, StartHeadersHashResponse, Type,
 };
-use crate::serv::Server;
+use crate::serv::P2PServer;
 use crate::tor::arti::is_valid_onion_v3;
 use crate::tracker::EventType;
 use crate::tracker_message::TrackerMessage;
@@ -39,11 +39,15 @@ use std::time::{Duration, Instant};
 pub struct Protocol {
 	peer: Weak<Peer>,
 	adapter: Arc<dyn NetAdapter>,
-	server: Server,
+	server: P2PServer,
 }
 
 impl Protocol {
-	pub(super) fn new(peer: Weak<Peer>, adapter: Arc<dyn NetAdapter>, server: Server) -> Protocol {
+	pub(super) fn new(
+		peer: Weak<Peer>,
+		adapter: Arc<dyn NetAdapter>,
+		server: P2PServer,
+	) -> Protocol {
 		Protocol {
 			peer,
 			adapter,
@@ -320,7 +324,7 @@ impl MessageHandler for Protocol {
 			// "header first" block propagation - if we have not yet seen this block
 			// we can go request it from some of our peers
 			Message::Header(header) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
+				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(50));
 				let header: mwc_core::core::BlockHeader = header.into();
 				let hash = header
 					.hash(self.server.get_context_id())
@@ -570,7 +574,7 @@ impl MessageHandler for Protocol {
 				Consumed::None
 			}
 			Message::GetHeadersHashesSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(150));
+				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(300));
 				let SegmentRequest {
 					block_hash: header_hashes_root,
 					identifier,
@@ -770,7 +774,7 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetOutputSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
+				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -816,7 +820,7 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetRangeProofSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
+				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -859,7 +863,7 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetKernelSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
+				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,

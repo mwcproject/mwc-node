@@ -24,7 +24,6 @@ use mwc_crates::croaring::Bitmap;
 use crate::core::hash::{Hash, ZERO_HASH};
 use crate::core::merkle_proof::MerkleProof;
 use crate::core::pmmr::{Backend, Error, ReadonlyPMMR};
-use crate::core::BlockHeader;
 use crate::ser::{PMMRIndexHashable, PMMRable};
 
 /// Trait with common methods for reading from a PMMR
@@ -43,7 +42,7 @@ pub trait ReadablePMMR {
 	/// Get the data element at provided position in the MMR.
 	fn get_data(&self, pos: u64) -> Result<Option<Self::Item>, Error>;
 
-	/// Get the hash from the underlying MMR file (ignores the remove log).
+	/// Read a stored hash even if the leaf is spent.
 	fn get_from_file(&self, pos: u64) -> Result<Option<Hash>, Error>;
 
 	/// Get the hash for the provided peak pos.
@@ -52,7 +51,7 @@ pub trait ReadablePMMR {
 	/// guarantee does not extend to nodes that were peaks at an earlier size.
 	fn get_peak_from_file(&self, pos: u64) -> Result<Option<Hash>, Error>;
 
-	/// Get the data element at provided position in the MMR (ignores the remove log).
+	/// Read a stored leaf even if it is spent.
 	fn get_data_from_file(&self, pos: u64) -> Result<Option<Self::Item>, Error>;
 
 	/// Total size of the tree, including intermediary nodes and ignoring any pruning.
@@ -409,25 +408,6 @@ where
 		Ok(())
 	}
 
-	/// Reset prune list
-	pub fn reset_prune_list(&mut self) -> Result<(), Error> {
-		self.backend.reset_prune_list()
-	}
-
-	// Remove the specified position from the leaf set
-	// DON'T USE IS, use prune instead
-	/*pub fn remove_from_leaf_set(&mut self, pos0: u64) {
-		self.backend.remove_from_leaf_set(pos0);
-	}*/
-
-	/// Saves a snapshot of the MMR tagged with the block hash.
-	/// Specifically - snapshots the utxo file as we need this rewound before
-	/// sending the txhashset zip file to another node for fast-sync.
-	pub fn snapshot(&mut self, header: &BlockHeader) -> Result<(), Error> {
-		self.backend.snapshot(header)?;
-		Ok(())
-	}
-
 	/// Rewind the PMMR to a previous position, as if all push operations after
 	/// that had been canceled. Expects a position in the PMMR to rewind and
 	/// bitmaps representing the positions added and removed that we want to
@@ -691,7 +671,7 @@ where
 
 	/// Debugging utility to print information about the MMRs. Short version
 	/// only prints the last 8 nodes.
-	/// Looks in the underlying hash file and so ignores the remove log.
+	/// Includes retained hashes for spent leaves.
 	pub fn dump_from_file(&self, short: bool) -> Result<(), Error> {
 		let sz = self.unpruned_size();
 		if sz > 2000 && !short {
@@ -739,7 +719,7 @@ where
 			// If we are a leaf then get hash from the backend.
 			self.backend.get_hash(pos0)
 		} else {
-			// If we are not a leaf get hash ignoring the remove log.
+			// Internal nodes are independent of leaf membership.
 			match self.backend.get_from_file(pos0)? {
 				Some(hash) => Ok(Some(hash)),
 				None if self.backend.is_compacted(pos0)? => Ok(None),

@@ -16,8 +16,9 @@
 #[path = "../src/tests/chain_test_helper.rs"]
 mod chain_test_helper;
 
-use self::chain_test_helper::build;
-use self::chain_test_helper::{clean_output_dir, genesis_block, init_chain};
+use self::chain_test_helper::{
+	build, clean_output_dir, genesis_block, init_chain, GlobalChainConfigGuard,
+};
 use mwc_chain::{Chain, Options};
 use mwc_core::core::{Block, KernelFeatures, NRDRelativeHeight, OutputFeatures, Transaction};
 use mwc_core::libtx::{reward, ProofBuilder};
@@ -27,40 +28,6 @@ use mwc_crates::rand::rngs::SysRng;
 use mwc_crates::secp::{ContextFlag, Secp256k1, SecretKey};
 use mwc_keychain::{ExtKeychain, ExtKeychainPath, Identifier, Keychain};
 use std::convert::TryInto;
-use std::sync::{Mutex, MutexGuard};
-
-const TEST_CHAIN_CONFIG_CONTEXT_ID: u32 = 0;
-static GLOBAL_CHAIN_CONFIG_LOCK: Mutex<()> = Mutex::new(());
-
-struct GlobalChainConfigGuard {
-	context_id: u32,
-	_lock: MutexGuard<'static, ()>,
-}
-
-impl GlobalChainConfigGuard {
-	fn automated_testing_with_nrd_enabled() -> Self {
-		let lock = GLOBAL_CHAIN_CONFIG_LOCK
-			.lock()
-			.unwrap_or_else(|poisoned| poisoned.into_inner());
-		global::release_context_data(TEST_CHAIN_CONFIG_CONTEXT_ID);
-		global::init_global_chain_type(
-			TEST_CHAIN_CONFIG_CONTEXT_ID,
-			global::ChainTypes::AutomatedTesting,
-		)
-		.unwrap();
-		global::init_global_nrd_enabled(TEST_CHAIN_CONFIG_CONTEXT_ID, true).unwrap();
-		GlobalChainConfigGuard {
-			context_id: TEST_CHAIN_CONFIG_CONTEXT_ID,
-			_lock: lock,
-		}
-	}
-}
-
-impl Drop for GlobalChainConfigGuard {
-	fn drop(&mut self) {
-		global::release_context_data(self.context_id);
-	}
-}
 
 fn build_block<K>(chain: &Chain, keychain: &K, key_id: &Identifier, txs: Vec<Transaction>) -> Block
 where

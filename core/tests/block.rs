@@ -27,7 +27,7 @@ use mwc_core::core::transaction::{
 };
 use mwc_core::core::{Committed, CompactBlock, CompactBlockBody, Inputs, UntrustedCompactBlock};
 use mwc_core::libtx::{reward, ProofBuilder};
-use mwc_core::ser::{Writeable, Writer};
+use mwc_core::ser::{NetworkWriteable, Writer};
 use mwc_core::{global, pow, ser};
 use mwc_crates::chrono::Duration;
 use mwc_crates::rand::rngs::SysRng;
@@ -470,17 +470,18 @@ fn remove_coinbase_kernel_flag() {
 #[test]
 fn serialize_deserialize_header_version() {
 	let mut vec1 = Vec::new();
-	ser::serialize_default(0, &mut vec1, &1_u16, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec1, &1_u16, true).expect("serialization failed");
 
 	let mut vec2 = Vec::new();
-	ser::serialize_default(0, &mut vec2, &HeaderVersion(1), true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec2, &HeaderVersion(1), true)
+		.expect("serialization failed");
 
 	// Check that a header_version serializes to a
 	// single u16 value with no extraneous bytes wrapping it.
 	assert_eq!(vec1, vec2);
 
 	// Check we can successfully deserialize a header_version.
-	let version: HeaderVersion = ser::deserialize_default(0, &mut &vec2[..], true).unwrap();
+	let version: HeaderVersion = ser::deserialize_network_default(0, &mut &vec2[..], true).unwrap();
 	assert_eq!(version.0, 1)
 }
 
@@ -498,8 +499,8 @@ fn serialize_deserialize_block_header() {
 	let header1 = b.header;
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &header1, true).expect("serialization failed");
-	let header2: BlockHeader = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	ser::serialize_network_default(0, &mut vec, &header1, true).expect("serialization failed");
+	let header2: BlockHeader = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 
 	assert_eq!(header1.hash(0).unwrap(), header2.hash(0).unwrap());
 	assert_eq!(header1, header2);
@@ -515,7 +516,7 @@ fn block_header_rejects_subsecond_timestamp_precision() {
 	assert!(matches!(precision_err, ser::Error::CorruptedData(_)));
 
 	let mut header_buf = vec![];
-	let mut writer = ser::BinWriter::default(0, &mut header_buf, true);
+	let mut writer = ser::BinNetworkWriter::default(0, &mut header_buf, true);
 	let pre_pow_err = header.write_pre_pow(&mut writer).unwrap_err();
 	assert!(matches!(pre_pow_err, ser::Error::CorruptedData(_)));
 
@@ -555,8 +556,9 @@ fn deserialize_untrusted_header_weight() {
 	set_pow(&mut b.header);
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b.header, true).expect("serialization failed");
-	let res: Result<UntrustedBlockHeader, _> = ser::deserialize_default(0, &mut &vec[..], true);
+	ser::serialize_network_default(0, &mut vec, &b.header, true).expect("serialization failed");
+	let res: Result<UntrustedBlockHeader, _> =
+		ser::deserialize_network_default(0, &mut &vec[..], true);
 	assert!(matches!(
 		res,
 		Err(ser::Error::CorruptedData(ref msg)) if msg == "Tx global weight is exceed the limit"
@@ -568,8 +570,9 @@ fn deserialize_untrusted_header_weight() {
 	set_pow(&mut b.header);
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b.header, true).expect("serialization failed");
-	let res: Result<UntrustedBlockHeader, _> = ser::deserialize_default(0, &mut &vec[..], true);
+	ser::serialize_network_default(0, &mut vec, &b.header, true).expect("serialization failed");
+	let res: Result<UntrustedBlockHeader, _> =
+		ser::deserialize_network_default(0, &mut &vec[..], true);
 	assert!(matches!(
 		res,
 		Err(ser::Error::CorruptedData(ref msg)) if msg == "Tx global weight is exceed the limit"
@@ -581,8 +584,9 @@ fn deserialize_untrusted_header_weight() {
 	set_pow(&mut b.header);
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b.header, true).expect("serialization failed");
-	let res: Result<UntrustedBlockHeader, _> = ser::deserialize_default(0, &mut &vec[..], true);
+	ser::serialize_network_default(0, &mut vec, &b.header, true).expect("serialization failed");
+	let res: Result<UntrustedBlockHeader, _> =
+		ser::deserialize_network_default(0, &mut &vec[..], true);
 	assert!(res.is_ok());
 }
 
@@ -600,8 +604,8 @@ fn serialize_deserialize_block() {
 	let b = new_block(&[tx1], &keychain, &builder, &prev, &key_id);
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b, true).expect("serialization failed");
-	let b2: Block = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	ser::serialize_network_default(0, &mut vec, &b, true).expect("serialization failed");
+	let b2: Block = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 
 	assert_eq!(b.hash(0).unwrap(), b2.hash(0).unwrap());
 	assert_eq!(b.header, b2.header);
@@ -622,7 +626,7 @@ fn empty_block_serialized_size() {
 	let key_id = ExtKeychain::derive_key_id(1, 1, 0, 0, 0).unwrap();
 	let b = new_block(&[], &keychain, &builder, &prev, &key_id);
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &b, true).expect("serialization failed");
 	assert_eq!(vec.len(), 1_096);
 }
 
@@ -641,12 +645,13 @@ fn block_single_tx_serialized_size() {
 
 	// Default protocol version (3)
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &b, true).expect("serialization failed");
 	assert_eq!(vec.len(), 2_669);
 
 	// Protocol version 3
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(3), 0, &b, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(3), 0, &b, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 2_669);
 
 	// Protocol version 2.
@@ -677,23 +682,26 @@ fn block_single_tx_serialized_size() {
 
 	// Protocol version 2
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(2), 0, &b, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(2), 0, &b, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 2_670);
 
 	// Protocol version 1 (fixed size kernels)
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(1), 0, &b, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(1), 0, &b, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 2_694);
 
 	// Check we can also serialize a v2 compatibility block in v3 protocol version
 	// without needing to explicitly convert the block.
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(3), 0, &b, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(3), 0, &b, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 2_669);
 
 	// Default protocol version (3) for completeness
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &b, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &b, true).expect("serialization failed");
 	assert_eq!(vec.len(), 2_669);
 }
 
@@ -710,7 +718,7 @@ fn empty_compact_block_serialized_size() {
 	let b = new_block(&[], &keychain, &builder, &prev, &key_id);
 	let cb: CompactBlock = CompactBlock::from(b).unwrap();
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &cb, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &cb, true).expect("serialization failed");
 	assert_eq!(vec.len(), 1_104);
 }
 
@@ -728,7 +736,7 @@ fn compact_block_single_tx_serialized_size() {
 	let b = new_block(&[tx1], &keychain, &builder, &prev, &key_id);
 	let cb: CompactBlock = CompactBlock::from(b).unwrap();
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &cb, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &cb, true).expect("serialization failed");
 	assert_eq!(vec.len(), 1_110);
 }
 
@@ -752,7 +760,7 @@ fn block_4_tx_serialized_size() {
 
 	{
 		let mut vec = Vec::new();
-		ser::serialize_default(0, &mut vec, &b, true).expect("serialization failed");
+		ser::serialize_network_default(0, &mut vec, &b, true).expect("serialization failed");
 		assert_eq!(vec.len(), 7_388);
 	}
 }
@@ -776,7 +784,7 @@ fn compact_block_10_tx_serialized_size() {
 	let b = new_block(&txs, &keychain, &builder, &prev, &key_id);
 	let cb: CompactBlock = CompactBlock::from(b).unwrap();
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &cb, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &cb, true).expect("serialization failed");
 	assert_eq!(vec.len(), 1_164);
 }
 
@@ -877,7 +885,7 @@ fn serialize_deserialize_compact_block() {
 	let mut cb1: CompactBlock = CompactBlock::from(b.into()).unwrap();
 
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &cb1, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &cb1, true).expect("serialization failed");
 
 	// After header serialization, timestamp will lose 'nanos' info, that's the designed behavior.
 	// To suppress 'nanos' difference caused assertion fail, we force b.header also lose 'nanos'.
@@ -885,7 +893,7 @@ fn serialize_deserialize_compact_block() {
 	cb1.header.timestamp =
 		origin_ts - Duration::nanoseconds(origin_ts.timestamp_subsec_nanos() as i64);
 
-	let cb2: CompactBlock = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	let cb2: CompactBlock = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 
 	assert_eq!(cb1.header, cb2.header);
 	assert!(ser::slices_equal_by_hash(0, cb1.kern_ids(), cb2.kern_ids()).unwrap());
@@ -894,17 +902,17 @@ fn serialize_deserialize_compact_block() {
 fn serialize_compact_block_with_body(cb: &CompactBlock, body: &CompactBlockBody) -> Vec<u8> {
 	let mut vec = Vec::new();
 	{
-		let mut writer = ser::BinWriter::default(0, &mut vec, true);
-		cb.header.write(&mut writer).unwrap();
+		let mut writer = ser::BinNetworkWriter::default(0, &mut vec, true);
+		cb.header.write_network(&mut writer).unwrap();
 		writer.write_u64(cb.nonce).unwrap();
-		body.write(&mut writer).unwrap();
+		body.write_network(&mut writer).unwrap();
 	}
 	vec
 }
 
 fn serialize_compact_block_body(body: &CompactBlockBody) -> Vec<u8> {
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, body, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, body, true).expect("serialization failed");
 	vec
 }
 
@@ -916,8 +924,8 @@ fn serialize_compact_block_with_body_counts(
 ) -> Vec<u8> {
 	let mut vec = Vec::new();
 	{
-		let mut writer = ser::BinWriter::default(0, &mut vec, true);
-		cb.header.write(&mut writer).unwrap();
+		let mut writer = ser::BinNetworkWriter::default(0, &mut vec, true);
+		cb.header.write_network(&mut writer).unwrap();
 		writer.write_u64(cb.nonce).unwrap();
 		writer.write_u64(out_full_len).unwrap();
 		writer.write_u64(kern_full_len).unwrap();
@@ -949,7 +957,7 @@ fn compact_block_body_read_rejects_non_coinbase_full_output() {
 	};
 	let vec = serialize_compact_block_body(&body);
 
-	match ser::deserialize_default::<CompactBlockBody, _>(0, &mut &vec[..], true) {
+	match ser::deserialize_network_default::<CompactBlockBody, _>(0, &mut &vec[..], true) {
 		Err(ser::Error::CorruptedData(msg)) => {
 			assert!(
 				msg.contains("non-coinbase full output"),
@@ -989,7 +997,7 @@ fn compact_block_body_read_rejects_non_coinbase_full_kernel() {
 	};
 	let vec = serialize_compact_block_body(&body);
 
-	match ser::deserialize_default::<CompactBlockBody, _>(0, &mut &vec[..], true) {
+	match ser::deserialize_network_default::<CompactBlockBody, _>(0, &mut &vec[..], true) {
 		Err(ser::Error::CorruptedData(msg)) => {
 			assert!(
 				msg.contains("non-coinbase full kernel"),
@@ -1022,7 +1030,7 @@ fn untrusted_compact_block_rejects_overweight_body_before_payload() {
 	assert!(overweight_kernel_ids <= ser::READ_VEC_SIZE_LIMIT);
 	let vec = serialize_compact_block_with_body_counts(&cb, 0, 0, overweight_kernel_ids);
 
-	match ser::deserialize_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
+	match ser::deserialize_network_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
 		Err(ser::Error::TooLargeReadErr(msg)) => {
 			assert!(
 				msg.contains("CompactBlockBody weight"),
@@ -1060,7 +1068,7 @@ fn untrusted_compact_block_rejects_non_coinbase_full_output() {
 	};
 	let vec = serialize_compact_block_with_body(&cb, &body);
 
-	match ser::deserialize_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
+	match ser::deserialize_network_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
 		Err(ser::Error::CorruptedData(msg)) => {
 			assert!(
 				msg.contains("non-coinbase full output"),
@@ -1100,7 +1108,7 @@ fn untrusted_compact_block_rejects_non_coinbase_full_kernel() {
 	};
 	let vec = serialize_compact_block_with_body(&cb, &body);
 
-	match ser::deserialize_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
+	match ser::deserialize_network_default::<UntrustedCompactBlock, _>(0, &mut &vec[..], true) {
 		Err(ser::Error::CorruptedData(msg)) => {
 			assert!(
 				msg.contains("non-coinbase full kernel"),
@@ -1254,7 +1262,7 @@ fn validate_header_proof() {
 
 	let mut header_buf = vec![];
 	{
-		let mut writer = ser::BinWriter::default(0, &mut header_buf, true);
+		let mut writer = ser::BinNetworkWriter::default(0, &mut header_buf, true);
 		b.header.write_pre_pow(&mut writer).unwrap();
 		b.header.pow.write_pre_pow(&mut writer).unwrap();
 	}
@@ -1282,7 +1290,7 @@ fn validate_header_proof() {
 
 	// The pre-PoW prefix must not already contain nonce/proof data.
 	let mut full_header = vec![];
-	ser::serialize_default(0, &mut full_header, &b.header, true).unwrap();
+	ser::serialize_network_default(0, &mut full_header, &b.header, true).unwrap();
 	assert!(BlockHeader::from_pre_pow_and_proof(
 		0,
 		full_header.to_hex(),

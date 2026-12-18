@@ -25,16 +25,11 @@ use mwc_crates::secp::{ContextFlag, Secp256k1, SecretKey};
 use mwc_keychain::{ExtKeychain, ExtKeychainPath, Keychain};
 use std::collections::HashSet;
 use std::convert::TryInto;
-use std::fs;
 use std::sync::Arc;
 
 #[path = "../src/tests/chain_test_helper.rs"]
 mod chain_test_helper;
-use self::chain_test_helper::build;
-
-fn clean_output_dir(dir_name: &str) {
-	let _ = fs::remove_dir_all(dir_name);
-}
+use self::chain_test_helper::{build, clean_output_dir};
 
 #[test]
 fn test_coinbase_maturity() {

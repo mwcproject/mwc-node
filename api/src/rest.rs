@@ -34,6 +34,7 @@ use mwc_crates::hyper_util::server::conn::auto::Builder as AutoBuilder;
 use mwc_crates::hyper_util::server::graceful::GracefulShutdown;
 use mwc_crates::log::{debug, error, info, warn};
 use mwc_crates::parking_lot::Mutex;
+use mwc_crates::rustls::crypto::aws_lc_rs;
 use mwc_crates::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use mwc_crates::rustls::ServerConfig;
 use mwc_crates::rustls_pemfile;
@@ -224,8 +225,8 @@ fn server_config_with_single_cert_zeroized(
 	mut key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, rustls::Error> {
 	// Keep ownership of the plaintext DER so we can wipe it immediately after
-	// rustls/ring has parsed it into an owned signing key.
-	let signing_key = rustls::crypto::ring::sign::any_supported_type(&key);
+	// AWS-LC has parsed it into an owned signing key.
+	let signing_key = aws_lc_rs::sign::any_supported_type(&key);
 	key.zeroize();
 	let signing_key = signing_key?;
 
@@ -236,7 +237,7 @@ fn server_config_with_single_cert_zeroized(
 	}
 
 	Ok(
-		ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+		ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
 			.with_safe_default_protocol_versions()?
 			.with_no_client_auth()
 			.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(

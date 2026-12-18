@@ -949,10 +949,7 @@ impl HeadersPibdHashSync {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn test_hash(value: u8) -> Hash {
-		Hash::from_vec(&[value; Hash::LEN])
-	}
+	use crate::mwc::sync::test_hash;
 
 	#[test]
 	fn select_headers_root_rejects_single_response() {
@@ -1040,7 +1037,7 @@ mod task_tests {
 		DummyAdapter, P2PConfig, Peers,
 	};
 
-	struct Fixture {
+	struct HeaderHashesSyncFixture {
 		sync: HeadersPibdHashSync,
 		peers: Arc<Peers>,
 		backend: VecBackend<Hash>,
@@ -1050,7 +1047,7 @@ mod task_tests {
 		_peer_dir: TempDir,
 	}
 
-	impl Fixture {
+	impl HeaderHashesSyncFixture {
 		fn new(leaves: u64) -> Self {
 			global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 			global::set_local_nrd_enabled(false);
@@ -1096,7 +1093,7 @@ mod task_tests {
 			)));
 			let peer_dir = TempDir::new().unwrap();
 			let peers = Arc::new(Peers::new(
-				mwc_p2p::store::PeerStore::new(0, peer_dir.path().to_str().unwrap()).unwrap(),
+				mwc_p2p::store::PeerDataStore::new(0, peer_dir.path().to_str().unwrap()).unwrap(),
 				Arc::new(DummyAdapter {}),
 				&P2PConfig::default(),
 				Arc::new(NodeSyncStatus::new(false)),
@@ -1161,7 +1158,7 @@ mod task_tests {
 
 	#[test]
 	fn out_of_order_responses_wait_for_the_prefix_and_duplicates_are_ignored() {
-		let mut f = Fixture::new(8193);
+		let mut f = HeaderHashesSyncFixture::new(8193);
 		let (first, _first_messages) = f.peer(1, f.root);
 		let (second, _second_messages) = f.peer(2, f.root);
 		f.schedule();
@@ -1232,7 +1229,7 @@ mod task_tests {
 
 	#[test]
 	fn scheduler_caps_assignments_and_retries_only_expired_work() {
-		let mut f = Fixture::new(1);
+		let mut f = HeaderHashesSyncFixture::new(1);
 		// Scheduling depends on the segment layout, so a large synthetic target
 		// exercises resource limits without allocating its checkpoint payloads.
 		let interval = global::txhashset_archive_interval(0);
@@ -1318,7 +1315,7 @@ mod task_tests {
 
 	#[test]
 	fn reconnect_cancels_checkpoint_requests_but_keeps_root_commitments() {
-		let mut f = Fixture::new(1);
+		let mut f = HeaderHashesSyncFixture::new(1);
 		let (peer, messages) = f.peer(1, f.root);
 		let supplier = f.peers.get_connected_peer(&peer).unwrap();
 		let height = supplier.get_info().get_height_and_difficulty().0;
@@ -1364,13 +1361,13 @@ mod task_tests {
 		assert!(!f.peers.is_banned(&peer).unwrap());
 		assert_eq!(
 			f.peers.get_peer(&peer).unwrap().flags,
-			mwc_p2p::State::Healthy
+			mwc_p2p::PeerState::Healthy
 		);
 	}
 
 	#[test]
 	fn repeated_timeouts_mark_the_supplier_defunct() {
-		let mut f = Fixture::new(1);
+		let mut f = HeaderHashesSyncFixture::new(1);
 		let (peer, messages) = f.peer(1, f.root);
 		f.schedule();
 		assert_eq!(messages.try_iter().count(), 1);
@@ -1384,7 +1381,7 @@ mod task_tests {
 			f.peers.apply_tracker_cleanup();
 			assert!(f.peers.get_banned_peers().is_empty());
 			assert_eq!(
-				f.peers.get_peer(&peer).unwrap().flags == mwc_p2p::State::Defunct,
+				f.peers.get_peer(&peer).unwrap().flags == mwc_p2p::PeerState::Defunct,
 				failure == 5
 			);
 			assert_eq!(f.peers.get_connected_peer(&peer).is_some(), failure < 5);

@@ -30,17 +30,17 @@ use std::collections::BTreeSet;
 
 /// Readonly view of the UTXO set (based on output MMR).
 pub struct UTXOView<'a> {
-	header_pmmr: ReadonlyPMMR<'a, BlockHeader, PMMRBackend<BlockHeader>>,
-	output_pmmr: ReadonlyPMMR<'a, OutputIdentifier, PMMRBackend<OutputIdentifier>>,
-	rproof_pmmr: ReadonlyPMMR<'a, RangeProof, PMMRBackend<RangeProof>>,
+	header_pmmr: ReadonlyPMMR<'a, BlockHeader, PMMRBackend<'a, BlockHeader>>,
+	output_pmmr: ReadonlyPMMR<'a, OutputIdentifier, PMMRBackend<'a, OutputIdentifier>>,
+	rproof_pmmr: ReadonlyPMMR<'a, RangeProof, PMMRBackend<'a, RangeProof>>,
 }
 
 impl<'a> UTXOView<'a> {
 	/// Build a new UTXO view.
-	pub fn new(
-		header_pmmr: ReadonlyPMMR<'a, BlockHeader, PMMRBackend<BlockHeader>>,
-		output_pmmr: ReadonlyPMMR<'a, OutputIdentifier, PMMRBackend<OutputIdentifier>>,
-		rproof_pmmr: ReadonlyPMMR<'a, RangeProof, PMMRBackend<RangeProof>>,
+	pub fn new_in_batch(
+		header_pmmr: ReadonlyPMMR<'a, BlockHeader, PMMRBackend<'a, BlockHeader>>,
+		output_pmmr: ReadonlyPMMR<'a, OutputIdentifier, PMMRBackend<'a, OutputIdentifier>>,
+		rproof_pmmr: ReadonlyPMMR<'a, RangeProof, PMMRBackend<'a, RangeProof>>,
 	) -> UTXOView<'a> {
 		UTXOView {
 			header_pmmr,
@@ -211,7 +211,7 @@ impl<'a> UTXOView<'a> {
 	}
 
 	/// Retrieves an unspent output using its PMMR position
-	pub fn get_unspent_output_at(&self, pos0: u64) -> Result<Output, Error> {
+	pub fn get_unspent_output_at_in_batch(&self, pos0: u64) -> Result<Output, Error> {
 		match self.output_pmmr.get_data(pos0)? {
 			Some(output_id) => match self.rproof_pmmr.get_data(pos0)? {
 				Some(rproof) => Ok(output_id.into_output(rproof.into())),
@@ -275,7 +275,7 @@ impl<'a> UTXOView<'a> {
 	}
 
 	/// Get the header hash for the specified pos from the underlying MMR backend.
-	fn get_header_hash(&self, pos1: u64) -> Result<Option<Hash>, Error> {
+	fn get_header_hash_in_batch(&self, pos1: u64) -> Result<Option<Hash>, Error> {
 		let pos0 = pos1.checked_sub(1).ok_or_else(|| {
 			Error::DataOverflow(format!("UTXOView::get_header_hash, pos1={}", pos1))
 		})?;
@@ -299,7 +299,7 @@ impl<'a> UTXOView<'a> {
 			.ok_or_else(|| {
 				Error::DataOverflow(format!("UTXOView::get_header_by_height, height={}", height))
 			})?;
-		if let Some(hash) = self.get_header_hash(pos1)? {
+		if let Some(hash) = self.get_header_hash_in_batch(pos1)? {
 			let header = batch.get_block_header(&hash)?;
 			Ok(header)
 		} else {
@@ -311,63 +311,35 @@ impl<'a> UTXOView<'a> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::store::ChainStore;
+	use crate::store::ChainStateStore;
 	use mwc_core::core::pmmr::PMMR;
 	use mwc_core::core::{CommitWrapper, Input, OutputFeatures, TransactionBody};
-	use mwc_core::ser::ProtocolVersion;
+
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
-	use mwc_store::types::VariableSizeMetadataValidation;
+	use mwc_store::pmmr::Tree;
 	use std::fs;
-	use std::path::Path;
 
 	#[test]
 	fn get_header_hash_rejects_zero_position() {
 		let chain_dir = "target/get_header_hash_rejects_zero_position";
 		let _ = fs::remove_dir_all(chain_dir);
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, 0);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
 
-			let err = utxo.get_header_hash(0).unwrap_err();
+			let err = utxo.get_header_hash_in_batch(0).unwrap_err();
 			match err {
 				Error::DataOverflow(msg) => {
 					assert!(msg.contains("UTXOView::get_header_hash"), "{}", msg);
@@ -385,7 +357,7 @@ mod tests {
 		let chain_dir =
 			"target/validate_block_rejects_duplicate_output_commitments_with_distinct_identifiers";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(42).unwrap();
@@ -403,47 +375,18 @@ mod tests {
 		};
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, 0);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-			let batch = store.batch_read().unwrap();
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
 
 			let err = utxo.validate_block(&block, &batch).unwrap_err();
 			match err {
@@ -462,7 +405,7 @@ mod tests {
 		let chain_dir =
 			"target/validate_tx_rejects_duplicate_output_commitments_with_distinct_identifiers";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(42).unwrap();
@@ -479,47 +422,18 @@ mod tests {
 			.unwrap();
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, 0);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-			let batch = store.batch_read().unwrap();
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
 
 			let err = utxo.validate_tx(&tx, &batch).unwrap_err();
 			match err {
@@ -537,62 +451,31 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_output_reports_missing_indexed_output_as_txhashset_error";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(42).unwrap();
 		let output = Output::new(OutputFeatures::Plain, commit, RangeProof::zero());
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			{
-				let batch = store.batch_write().unwrap();
 				batch
 					.save_output_pos_height(&commit, CommitPos { pos: 1, height: 0 })
 					.unwrap();
-				batch.commit().unwrap();
 			}
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, 0);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-			let batch = store.batch_read().unwrap();
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
 
 			let err = utxo.validate_output(&output, &batch).unwrap_err();
 			match &err {
@@ -614,47 +497,19 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_inputs_rejects_duplicate_input_commitments";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(42).unwrap();
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let mut output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let mut output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			let output = OutputIdentifier::new(OutputFeatures::Plain, &commit);
 			let output_size = {
@@ -664,18 +519,15 @@ mod tests {
 			};
 
 			{
-				let batch = store.batch_write().unwrap();
 				batch
 					.save_output_pos_height(&commit, CommitPos { pos: 1, height: 0 })
 					.unwrap();
-				batch.commit().unwrap();
 			}
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, output_size);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-			let batch = store.batch_read().unwrap();
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
 
 			let input = Input::new(OutputFeatures::Plain, commit);
 			let inputs = Inputs::FeaturesAndCommit(vec![input, input]);
@@ -703,47 +555,19 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let chain_dir = "target/validate_inputs_classifies_feature_mismatch_as_bad_data";
 		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStore::new(0, chain_dir).unwrap();
+		let store = ChainStateStore::new(0, chain_dir).unwrap();
 
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let commit = secp.commit_value(42).unwrap();
 
 		{
-			let root = Path::new(chain_dir);
-			let header_dir = root.join("header");
-			let output_dir = root.join("output");
-			let rproof_dir = root.join("rangeproof");
-			fs::create_dir_all(&header_dir).unwrap();
-			fs::create_dir_all(&output_dir).unwrap();
-			fs::create_dir_all(&rproof_dir).unwrap();
-
-			let header_backend = PMMRBackend::<BlockHeader>::new(
-				&header_dir,
-				false,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let mut output_backend = PMMRBackend::<OutputIdentifier>::new(
-				&output_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
-			let rproof_backend = PMMRBackend::<RangeProof>::new(
-				&rproof_dir,
-				true,
-				ProtocolVersion(2),
-				0,
-				None,
-				VariableSizeMetadataValidation::Full,
-			)
-			.unwrap();
+			let batch = store.batch_write().unwrap();
+			let header_backend =
+				PMMRBackend::<BlockHeader>::from_batch(&batch.db, Tree::Header).unwrap();
+			let mut output_backend =
+				PMMRBackend::<OutputIdentifier>::from_batch(&batch.db, Tree::Output).unwrap();
+			let rproof_backend =
+				PMMRBackend::<RangeProof>::from_batch(&batch.db, Tree::RangeProof).unwrap();
 
 			let output = OutputIdentifier::new(OutputFeatures::Plain, &commit);
 			let output_size = {
@@ -753,18 +577,16 @@ mod tests {
 			};
 
 			{
-				let batch = store.batch_write().unwrap();
 				batch
 					.save_output_pos_height(&commit, CommitPos { pos: 1, height: 0 })
 					.unwrap();
-				batch.commit().unwrap();
 			}
 
 			let header_pmmr = ReadonlyPMMR::at(&header_backend, 0);
 			let output_pmmr = ReadonlyPMMR::at(&output_backend, output_size);
 			let rproof_pmmr = ReadonlyPMMR::at(&rproof_backend, 0);
-			let utxo = UTXOView::new(header_pmmr, output_pmmr, rproof_pmmr);
-			let batch = store.batch_read().unwrap();
+			let utxo = UTXOView::new_in_batch(header_pmmr, output_pmmr, rproof_pmmr);
+
 			let inputs =
 				Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Coinbase, commit)]);
 

@@ -17,13 +17,12 @@
 
 use self::build::{feature_input, height_tagged_output};
 use keychain::{Identifier, Keychain};
-use mwc_core::core::hash::{DefaultHashable, Hashed};
+use mwc_core::core::hash::Hashed;
 use mwc_core::core::{Block, BlockHeader, Transaction};
 use mwc_core::core::{Inputs, KernelFeatures, OutputFeatures, OutputIdentifier};
 use mwc_core::libtx::proof::ProofBuilder;
 use mwc_core::libtx::{proof::ProofBuild, reward};
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::{self, Error, PMMRable, Readable, Reader, Writeable, Writer};
 use mwc_crates::rand::rngs::SysRng;
 use mwc_crates::secp::SecretKey;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
@@ -250,42 +249,4 @@ where
 		builder,
 	)
 	.unwrap()
-}
-
-#[allow(dead_code)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct TestElem(pub [u32; 4]);
-
-impl DefaultHashable for TestElem {}
-
-impl PMMRable for TestElem {
-	type E = Self;
-
-	fn as_elmt(&self) -> Result<Self::E, Error> {
-		Ok(*self)
-	}
-
-	fn elmt_size() -> Option<u16> {
-		Some(16)
-	}
-}
-
-impl Writeable for TestElem {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		writer.write_u32(self.0[0])?;
-		writer.write_u32(self.0[1])?;
-		writer.write_u32(self.0[2])?;
-		writer.write_u32(self.0[3])
-	}
-}
-
-impl Readable for TestElem {
-	fn read<R: Reader>(reader: &mut R) -> Result<TestElem, ser::Error> {
-		Ok(TestElem([
-			reader.read_u32()?,
-			reader.read_u32()?,
-			reader.read_u32()?,
-			reader.read_u32()?,
-		]))
-	}
 }

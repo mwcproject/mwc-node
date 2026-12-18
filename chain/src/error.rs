@@ -143,33 +143,6 @@ pub enum Error {
 	/// Error with the txhashset
 	#[error("TxHashSetErr: {0}")]
 	TxHashSetErr(String),
-	/// A PMMR sync failed after durable persistence may already have begun.
-	#[error("{context}: PMMR sync failed after persistence may have begun: {source}")]
-	PmmrSyncStateUncertain {
-		/// Sync stage for diagnostics.
-		context: String,
-		/// Underlying I/O failure.
-		#[source]
-		source: io::Error,
-	},
-	/// A readonly or rollback txhashset/header PMMR operation failed to discard changes.
-	#[error("{context}: failed to discard txhashset/header PMMR changes: {discard}")]
-	TxHashSetDiscard {
-		/// Operation context for diagnostics.
-		context: String,
-		/// Discard/cleanup error.
-		discard: Box<Error>,
-	},
-	/// The primary operation failed and the follow-up discard also failed.
-	#[error("{context}: primary error: {primary}; additionally failed to discard txhashset/header PMMR changes: {discard}")]
-	TxHashSetDiscardAfterError {
-		/// Operation context for diagnostics.
-		context: String,
-		/// Primary operation error.
-		primary: Box<Error>,
-		/// Discard/cleanup error.
-		discard: Box<Error>,
-	},
 	/// PMMR error
 	#[error("PMMR Error, {0}")]
 	PMMRErr(#[from] mwc_core::core::pmmr::Error),
@@ -271,27 +244,6 @@ pub enum Error {
 	/// Persisted chain metadata or header ancestry is internally inconsistent.
 	#[error("Invalid persisted chain state: {0}")]
 	InvalidPersistedChainState(String),
-	/// A durable database head requires PMMR entries no longer present in the backend files.
-	///
-	/// Rewind-only reconciliation cannot manufacture the missing entries. Startup
-	/// must stop with the pending operation marker intact so an operator can reset
-	/// or resynchronize chain state explicitly.
-	#[error(
-		"Automatic PMMR recovery stopped before mutation: {0}. The pending chain-operation marker was retained; reset or resynchronize chain state before restarting"
-	)]
-	PmmrRecoveryRequired(String),
-	/// Durable chain state was committed, but the follow-up recovery failed.
-	///
-	/// The nested error describes a node-local post-commit failure and must not
-	/// be used to attribute bad data to the peer that supplied the accepted data.
-	#[error("{context}: chain state was committed, but recovery failed: {source}")]
-	CommittedRecoveryFailed {
-		/// Operation whose durable commit preceded the recovery failure.
-		context: String,
-		/// Underlying recovery failure, retained for diagnostics.
-		#[source]
-		source: Box<Error>,
-	},
 	/// Desegmenter creation error
 	#[error("Unable to create desegmenter, {0}")]
 	DesegmenterCreationError(String),
@@ -307,15 +259,6 @@ pub enum Error {
 }
 
 impl Error {
-	/// Preserve the post-commit phase when exposing a recovery failure through
-	/// the public chain error type.
-	pub(crate) fn committed_recovery_failed(context: impl Into<String>, source: Error) -> Self {
-		Self::CommittedRecoveryFailed {
-			context: context.into(),
-			source: Box::new(source),
-		}
-	}
-
 	/// Whether the error is due to a block that was intrinsically wrong
 	pub fn is_bad_data(&self) -> bool {
 		match self {
@@ -378,16 +321,12 @@ impl Error {
 			| Error::Keychain(_)
 			| Error::StoreErr(_, _)
 			| Error::InvalidPersistedChainState(_)
-			| Error::PmmrRecoveryRequired(_)
-			| Error::CommittedRecoveryFailed { .. }
 			| Error::FileReadErr(_)
 			| Error::IOErr(_)
 			| Error::SerErr(_)
 			| Error::KernelPosIndexIncomplete
 			| Error::SpentCommitmentIndexIncomplete
 			| Error::TxHashSetErr(_)
-			| Error::PmmrSyncStateUncertain { .. }
-			| Error::TxHashSetDiscard { .. }
 			| Error::PMMRErr(_)
 			| Error::RewindBeyondHorizon { .. }
 			| Error::GenesisBlockRequired
@@ -404,7 +343,6 @@ impl Error {
 			| Error::ChainInSync
 			| Error::EmptyMMR => false,
 
-			Error::TxHashSetDiscardAfterError { primary, .. } => primary.is_bad_data(),
 		}
 	}
 
@@ -421,22 +359,6 @@ impl Error {
 			),
 			_ => false,
 		}
-	}
-
-	/// Whether the error means PMMR rollback/discard cleanup failed.
-	pub fn is_txhashset_discard_failure(&self) -> bool {
-		matches!(
-			self,
-			Error::TxHashSetDiscard { .. } | Error::TxHashSetDiscardAfterError { .. }
-		)
-	}
-
-	/// Whether a pending chain-operation marker must be retained for recovery.
-	pub fn requires_chain_recovery(&self) -> bool {
-		matches!(
-			self,
-			Error::PmmrSyncStateUncertain { .. } | Error::CommittedRecoveryFailed { .. }
-		) || self.is_txhashset_discard_failure()
 	}
 
 	/// Whether this error represents missing chain data.
@@ -500,7 +422,6 @@ mod tests {
 	fn is_bad_data_returns_false_for_local_internal_errors() {
 		let local_errors = vec![
 			Error::FileReadErr("append-only file read failed".into()),
-			Error::PmmrRecoveryRequired("durable HEAD is ahead of output PMMR".into()),
 			Error::ChainRestartRequired,
 			Error::Stopped,
 			Error::Bitmap,
@@ -511,10 +432,6 @@ mod tests {
 				minimum_height: 30,
 			},
 			Error::Other("generic local failure".into()),
-			Error::PmmrSyncStateUncertain {
-				context: "header_extending sync".into(),
-				source: io::Error::new(io::ErrorKind::Other, "forced sync failure"),
-			},
 			Error::SyncError("sync state unavailable".into()),
 			Error::AbortingPIBDError,
 			Error::ChainInSyncing("headers are still syncing".into()),
@@ -554,23 +471,6 @@ mod tests {
 	}
 
 	#[test]
-	fn committed_recovery_failure_is_never_bad_peer_data() {
-		let err = Error::committed_recovery_failed(
-			"process_block_header committed marker cleanup",
-			Error::InvalidRoot("forced local recovery mismatch".into()),
-		);
-
-		assert!(!err.is_bad_data(), "{:?}", err);
-		assert!(err.requires_chain_recovery());
-		assert!(matches!(
-			&err,
-			Error::CommittedRecoveryFailed { context, source }
-				if context == "process_block_header committed marker cleanup"
-					&& matches!(source.as_ref(), Error::InvalidRoot(_))
-		));
-	}
-
-	#[test]
 	fn known_block_errors_are_classified_separately() {
 		assert!(Error::OldBlock.is_known_block());
 		assert!(Error::Unfit("already known in head".into()).is_known_block());
@@ -579,34 +479,6 @@ mod tests {
 
 		assert!(!Error::Unfit("conflicting full block inputs".into()).is_known_block());
 		assert!(!Error::InvalidPow.is_known_block());
-	}
-
-	#[test]
-	fn txhashset_discard_after_error_preserves_primary_bad_data_classification() {
-		let err = Error::TxHashSetDiscardAfterError {
-			context: "applying block".into(),
-			primary: Box::new(Error::InvalidPow),
-			discard: Box::new(Error::TxHashSetErr("discard failed".into())),
-		};
-
-		assert!(err.is_bad_data(), "{:?}", err);
-	}
-
-	#[test]
-	fn uncertain_pmmr_sync_and_discard_failures_require_chain_recovery() {
-		let sync_err = Error::PmmrSyncStateUncertain {
-			context: "header_extending sync".into(),
-			source: io::Error::new(io::ErrorKind::Other, "forced sync failure"),
-		};
-		assert!(sync_err.requires_chain_recovery());
-
-		let discard_err = Error::TxHashSetDiscard {
-			context: "header_extending rollback".into(),
-			discard: Box::new(Error::TxHashSetErr("forced discard failure".into())),
-		};
-		assert!(discard_err.requires_chain_recovery());
-
-		assert!(!Error::InvalidRoot("pre-sync validation failure".into()).requires_chain_recovery());
 	}
 
 	#[test]

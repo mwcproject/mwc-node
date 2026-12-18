@@ -17,7 +17,10 @@ use crate::consensus::{graph_weight, MIN_DIFFICULTY, SECOND_POW_EDGE_BITS};
 use crate::core::hash::{DefaultHashable, Hashed};
 use crate::global;
 use crate::pow::error::Error;
-use crate::ser::{self, Readable, Reader, Writeable, Writer};
+use crate::ser::{
+	self, DBReadable, DBReader, DBWriteable, DBWriter, NetworkReadable, NetworkReader,
+	NetworkWriteable, NetworkWriter, Reader, Writer,
+};
 use mwc_crates::rand::rngs::SysRng;
 use mwc_crates::rand::TryRng;
 use mwc_crates::serde::{self, de, Deserialize, Deserializer, Serialize, Serializer};
@@ -172,14 +175,20 @@ impl Div<Difficulty> for Difficulty {
 	}
 }
 
-impl Writeable for Difficulty {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for Difficulty {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u64(self.num)
 	}
 }
 
-impl Readable for Difficulty {
-	fn read<R: Reader>(reader: &mut R) -> Result<Difficulty, ser::Error> {
+impl DBWriteable for Difficulty {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u64(self.num)
+	}
+}
+
+impl Difficulty {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<Difficulty, ser::Error> {
 		let data = reader.read_u64()?;
 		if data == 0 {
 			return Err(ser::Error::CorruptedData(
@@ -187,6 +196,18 @@ impl Readable for Difficulty {
 			));
 		}
 		Ok(Difficulty { num: data })
+	}
+}
+
+impl NetworkReadable for Difficulty {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Difficulty, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
+impl DBReadable for Difficulty {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Difficulty, ser::Error> {
+		Self::read_fields(reader)
 	}
 }
 
@@ -266,29 +287,38 @@ pub struct ProofOfWork {
 	pub proof: Proof,
 }
 
-impl Writeable for ProofOfWork {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		if writer.serialization_mode() != ser::SerializationMode::Hash {
-			self.write_pre_pow(writer)?;
-			writer.write_u64(self.nonce)?;
-		}
-		self.proof.write(writer)?;
-		Ok(())
-	}
-}
-
-impl Readable for ProofOfWork {
-	fn read<R: Reader>(reader: &mut R) -> Result<ProofOfWork, ser::Error> {
-		let total_difficulty = Difficulty::read(reader)?;
+impl ProofOfWork {
+	pub(crate) fn read_fields<R: Reader>(reader: &mut R) -> Result<ProofOfWork, ser::Error> {
+		let total_difficulty = Difficulty::read_fields(reader)?;
 		let secondary_scaling = reader.read_u32()?;
 		let nonce = reader.read_u64()?;
-		let proof = Proof::read(reader)?;
+		let proof = Proof::read_fields(reader)?;
 		Ok(ProofOfWork {
 			total_difficulty,
 			secondary_scaling,
 			nonce,
 			proof,
 		})
+	}
+
+	pub(crate) fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		if writer.serialization_mode() != ser::SerializationMode::Hash {
+			self.write_pre_pow(writer)?;
+			writer.write_u64(self.nonce)?;
+		}
+		self.proof.write_fields(writer)
+	}
+}
+
+impl NetworkWriteable for ProofOfWork {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl NetworkReadable for ProofOfWork {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<ProofOfWork, ser::Error> {
+		Self::read_fields(reader)
 	}
 }
 
@@ -306,12 +336,8 @@ impl ProofOfWork {
 
 	/// Write the pre-hash portion of the header
 	pub fn write_pre_pow<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		ser_multiwrite!(
-			writer,
-			[write_u64, self.total_difficulty.to_num()],
-			[write_u32, self.secondary_scaling]
-		);
-		Ok(())
+		writer.write_u64(self.total_difficulty.to_num())?;
+		writer.write_u32(self.secondary_scaling)
 	}
 
 	/// Maximum difficulty this proof of work can achieve
@@ -560,8 +586,8 @@ fn read_number(bits: &[u8], bit_start: usize, bit_count: usize) -> u64 {
 	}
 }
 
-impl Readable for Proof {
-	fn read<R: Reader>(reader: &mut R) -> Result<Proof, ser::Error> {
+impl Proof {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<Proof, ser::Error> {
 		let edge_bits = reader.read_u8()?;
 		if edge_bits == 0 || edge_bits > 63 {
 			return Err(ser::Error::CorruptedData(format!(
@@ -603,10 +629,8 @@ impl Readable for Proof {
 		proof.validate_packable()?;
 		Ok(proof)
 	}
-}
 
-impl Writeable for Proof {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let writer_context_id = writer.get_context_id();
 		if self.context_id != writer_context_id {
 			return Err(ser::Error::CorruptedData(format!(
@@ -622,10 +646,22 @@ impl Writeable for Proof {
 	}
 }
 
+impl NetworkReadable for Proof {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Proof, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
+impl NetworkWriteable for Proof {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::ser::{self, BinReader, BinWriter, ProtocolVersion};
+	use crate::ser::{self, BinNetworkReader, BinNetworkWriter, ProtocolVersion};
 	use mwc_crates::rand::{rng, RngExt};
 	use std::io::Cursor;
 
@@ -637,13 +673,13 @@ mod tests {
 			let mut proof = Proof::new(0, gen_proof(edge_bits as u32));
 			proof.edge_bits = edge_bits;
 			let mut buf = Cursor::new(Vec::new());
-			let mut w = BinWriter::new(&mut buf, ProtocolVersion::local(), 0, true);
-			if let Err(e) = proof.write(&mut w) {
+			let mut w = BinNetworkWriter::new(&mut buf, ProtocolVersion::local(), 0, true);
+			if let Err(e) = proof.write_network(&mut w) {
 				panic!("failed to write proof {:?}", e);
 			}
 			buf.set_position(0);
-			let mut r = BinReader::new(&mut buf, ProtocolVersion::local(), 0, true);
-			match Proof::read(&mut r) {
+			let mut r = BinNetworkReader::new(&mut buf, ProtocolVersion::local(), 0, true);
+			match Proof::read_network(&mut r) {
 				Err(e) => panic!("failed to read proof: {:?}", e),
 				Ok(p) => assert_eq!(p, proof),
 			}
@@ -654,16 +690,18 @@ mod tests {
 	fn difficulty_read_rejects_zero() {
 		let bytes = [0; Difficulty::LEN];
 
-		let err = ser::deserialize_default::<Difficulty, _>(0, &mut &bytes[..], true).unwrap_err();
+		let err = ser::deserialize_network_default::<Difficulty, _>(0, &mut &bytes[..], true)
+			.unwrap_err();
 		assert!(matches!(err, ser::Error::CorruptedData(_)));
 	}
 
 	#[test]
 	fn difficulty_read_accepts_nonzero() {
 		let mut bytes = Vec::new();
-		ser::serialize_default(0, &mut bytes, &42_u64, true).unwrap();
+		ser::serialize_network_default(0, &mut bytes, &42_u64, true).unwrap();
 
-		let difficulty: Difficulty = ser::deserialize_default(0, &mut &bytes[..], true).unwrap();
+		let difficulty: Difficulty =
+			ser::deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 		assert_eq!(difficulty.to_num(), 42);
 	}
 
@@ -737,15 +775,15 @@ mod tests {
 
 	fn write_proof_bytes(proof: &Proof) -> Result<Vec<u8>, ser::Error> {
 		let mut buf = Vec::new();
-		let mut w = BinWriter::new(&mut buf, ProtocolVersion::local(), 0, true);
-		proof.write(&mut w)?;
+		let mut w = BinNetworkWriter::new(&mut buf, ProtocolVersion::local(), 0, true);
+		proof.write_network(&mut w)?;
 		Ok(buf)
 	}
 
 	fn read_proof(bytes: &[u8]) -> Result<Proof, ser::Error> {
 		let mut cursor = Cursor::new(bytes);
-		let mut r = BinReader::new(&mut cursor, ProtocolVersion::local(), 0, true);
-		Proof::read(&mut r)
+		let mut r = BinNetworkReader::new(&mut cursor, ProtocolVersion::local(), 0, true);
+		Proof::read_network(&mut r)
 	}
 
 	fn gen_proof(bits: u32) -> Vec<u64> {

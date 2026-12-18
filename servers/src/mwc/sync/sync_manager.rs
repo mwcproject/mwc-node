@@ -442,13 +442,13 @@ mod pibd_successor_flow {
 	use mwc_crates::tempfile::TempDir;
 	use mwc_keychain::{ExtKeychain, Keychain};
 	use mwc_p2p::msg::Type;
-	use mwc_p2p::{store::PeerStore, DummyAdapter, P2PConfig, Peers};
+	use mwc_p2p::{store::PeerDataStore, DummyAdapter, P2PConfig, Peers};
 	use std::collections::HashSet;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 	const ARCHIVE_HEIGHT: u64 = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL;
 
-	struct Fixture {
+	struct SyncManagerFixture {
 		manager: SyncManager,
 		chain: Arc<Chain>,
 		block: Block,
@@ -465,7 +465,7 @@ mod pibd_successor_flow {
 		))
 	}
 
-	impl Fixture {
+	impl SyncManagerFixture {
 		fn new(context_id: u32) -> Self {
 			Self::build(context_id, ARCHIVE_HEIGHT, false, false)
 		}
@@ -581,7 +581,7 @@ mod pibd_successor_flow {
 			);
 			let peer_dir = TempDir::new().unwrap();
 			let peers = Arc::new(Peers::new(
-				PeerStore::new(context_id, peer_dir.path().to_str().unwrap()).unwrap(),
+				PeerDataStore::new(context_id, peer_dir.path().to_str().unwrap()).unwrap(),
 				Arc::new(DummyAdapter {}),
 				&P2PConfig::default(),
 				manager.sync_state.clone(),
@@ -632,7 +632,7 @@ mod pibd_successor_flow {
 	}
 
 	fn connect_sync_supplier(
-		fixture: &Fixture,
+		fixture: &SyncManagerFixture,
 		id: u8,
 		better: bool,
 	) -> mwc_crates::crossbeam::channel::Receiver<mwc_p2p::msg::Msg> {
@@ -645,7 +645,7 @@ mod pibd_successor_flow {
 	}
 
 	fn connect_supplier(
-		fixture: &Fixture,
+		fixture: &SyncManagerFixture,
 		id: u8,
 		better: bool,
 		capabilities: Capabilities,
@@ -679,7 +679,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn reconnect_starts_fresh_and_sync_and_protocol_share_one_score() {
-		let f = Fixture::new(961_117);
+		let f = SyncManagerFixture::new(961_117);
 		let addr = peer(1);
 		let _old = connect_sync_supplier(&f, 1, true);
 		f.peers
@@ -705,7 +705,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn regular_headers_and_bodies_wait_for_verified_snapshot() {
-		let fixture = Fixture::new(961_109);
+		let fixture = SyncManagerFixture::new(961_109);
 		let body_rx = connect_sync_supplier(&fixture, 1, false);
 		let header_rx = connect_sync_supplier(&fixture, 2, true);
 		// PIBD announcements do not create ordinary header tasks.
@@ -768,7 +768,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn archive_sync_starts_from_genesis_with_one_history_peer() {
-		let f = Fixture::build(961_134, 0, false, true);
+		let f = SyncManagerFixture::build(961_134, 0, false, true);
 		// Even before activation, a peer without block extras cannot take a
 		// download slot. Ask for a capable supplier before requesting headers.
 		let legacy = connect_supplier(
@@ -824,7 +824,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn archive_sync_uses_one_outbound_median_for_headers_and_blocks() {
-		let f = Fixture::build(961_133, ARCHIVE_HEIGHT, false, true);
+		let f = SyncManagerFixture::build(961_133, ARCHIVE_HEIGHT, false, true);
 		let poll = || f.manager.sync_request(&f.peers).unwrap();
 		let regular_rx = connect_sync_supplier(&f, 1, false);
 		let archive_rx = connect_supplier(
@@ -969,7 +969,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn unsupported_work_claim_cannot_displace_a_peer_at_our_tip() {
-		let mut f = Fixture::new(961_131);
+		let mut f = SyncManagerFixture::new(961_131);
 		f.deliver(1, true);
 		let tip = f.chain.head().unwrap();
 		let poll = || {
@@ -1036,7 +1036,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn header_only_branch_does_not_displace_a_peer_at_our_body_tip() {
-		let f = Fixture::new(961_132);
+		let f = SyncManagerFixture::new(961_132);
 		let body = f.chain.head_header().unwrap();
 		let headers = f.chain.header_head().unwrap();
 		assert!(f
@@ -1086,7 +1086,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn peer_sync_uses_median_height_and_stays_running_across_task_reset() {
-		let fixture = Fixture::new(961_130);
+		let fixture = SyncManagerFixture::new(961_130);
 		let header_rx = connect_sync_supplier(&fixture, 1, true);
 		let tip = fixture.chain.header_head().unwrap();
 		let body_height = fixture.chain.head().unwrap().height;
@@ -1215,7 +1215,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn failed_header_send_does_not_stop_other_headers_or_body_sync() {
-		let fixture = Fixture::new(961_114);
+		let fixture = SyncManagerFixture::new(961_114);
 		let body_rx = connect_sync_supplier(&fixture, 1, false);
 		let failed_rx = connect_sync_supplier(&fixture, 2, true);
 		let header_rx = connect_sync_supplier(&fixture, 3, true);
@@ -1263,7 +1263,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn incomplete_snapshot_does_not_start_either_regular_downloader() {
-		let fixture = Fixture::new(961_112);
+		let fixture = SyncManagerFixture::new(961_112);
 		let body_rx = connect_sync_supplier(&fixture, 1, false);
 		let header_rx = connect_sync_supplier(&fixture, 2, true);
 		fixture.manager.state.reset_desegmenter_data();
@@ -1287,7 +1287,7 @@ mod pibd_successor_flow {
 	// requests from the previous sync must be discarded before the next poll.
 	#[test]
 	fn snapshot_validation_cancels_outstanding_body_requests() {
-		let fixture = Fixture::new(961_115);
+		let fixture = SyncManagerFixture::new(961_115);
 		let rx = connect_sync_supplier(&fixture, 1, false);
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
@@ -1339,7 +1339,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn regular_headers_and_bodies_start_only_after_validation() {
-		let fixture = Fixture::new(961_113);
+		let fixture = SyncManagerFixture::new(961_113);
 		let best_height = ARCHIVE_HEIGHT
 			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
 		let header_rx = connect_sync_supplier(&fixture, 1, true);
@@ -1376,30 +1376,49 @@ mod pibd_successor_flow {
 		assert_eq!(body_rx.try_iter().count(), 1);
 	}
 
-	fn snapshot_ready_for_validation(context_id: u32) -> Fixture {
+	fn snapshot_ready_for_validation(context_id: u32) -> SyncManagerFixture {
 		use mwc_chain::txhashset::StateSegment;
 		use mwc_core::core::SegmentType;
 		use mwc_p2p::msg::Type;
 
 		let best_height = ARCHIVE_HEIGHT + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
-		let mut fixture = Fixture::build(context_id, best_height, true, false);
+		let mut fixture = SyncManagerFixture::build(context_id, best_height, true, false);
 		// Keep the first block after the snapshot for ordinary successor validation.
 		let successor = fixture
 			.chain
 			.get_header_by_height(ARCHIVE_HEIGHT + 1)
 			.unwrap();
 		fixture.block = fixture.chain.get_block_for_header(&successor).unwrap();
-		// Save a real snapshot before resetting this chain to act as the receiver.
-		// Applying only its bitmap to the planner derives the remaining layouts
-		// without changing the source txhashset.
+		// Plan requests using a separate receiver. Starting PIBD clears its body.
 		let (root, archive_hash, bitmap, output, rangeproof, kernel) = {
 			let segmenter = fixture.chain.segmenter().unwrap();
 			assert_eq!(segmenter.header().height, ARCHIVE_HEIGHT);
 			let root = segmenter.bitmap_root().unwrap();
-			let planner = fixture
-				.chain
-				.init_desegmenter(ARCHIVE_HEIGHT, root)
-				.unwrap();
+			let dir = TempDir::new().unwrap();
+			let receiver = Chain::init(
+				&fixture.secp,
+				context_id,
+				dir.path().to_str().unwrap().to_string(),
+				Arc::new(NoopAdapter {}),
+				fixture
+					.chain
+					.get_block_for_header(&fixture.chain.genesis())
+					.unwrap(),
+				pow::verify_size,
+				false,
+				HashSet::new(),
+				None,
+				None,
+				false,
+			)
+			.unwrap();
+			for height in 1..=ARCHIVE_HEIGHT {
+				let header = fixture.chain.get_header_by_height(height).unwrap();
+				receiver
+					.process_block_header(&header, mwc_chain::Options::NONE)
+					.unwrap();
+			}
+			let planner = receiver.init_desegmenter(ARCHIVE_HEIGHT, root).unwrap();
 			let next_id = |kind| {
 				let ids = planner.next_segments(&kind, 0, usize::MAX).unwrap();
 				assert_eq!(ids.len(), 1);
@@ -1491,7 +1510,7 @@ mod pibd_successor_flow {
 
 	#[test]
 	fn manual_head_reset_rechecks_the_same_snapshot_target() {
-		let fixture = Fixture::new(961_136);
+		let fixture = SyncManagerFixture::new(961_136);
 		let header = fixture.chain.head_header().unwrap();
 		assert_eq!(
 			fixture.poll(ARCHIVE_HEIGHT).response,

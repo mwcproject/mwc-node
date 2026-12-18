@@ -16,17 +16,8 @@
 #[path = "../src/tests/chain_test_helper.rs"]
 mod chain_test_helper;
 
-use self::chain_test_helper::{clean_output_dir, mine_chain};
-use mwc_chain::{ChainStore, Error};
+use self::chain_test_helper::{assert_data_overflow, clean_output_dir, mine_chain};
 use mwc_util::secp_static;
-
-fn assert_data_overflow<T>(result: Result<T, Error>) {
-	match result {
-		Err(Error::DataOverflow(_)) => {}
-		Err(other) => panic!("expected data overflow error, got {:?}", other),
-		Ok(_) => panic!("expected data overflow error, got Ok"),
-	}
-}
 
 #[test]
 fn test_get_kernel_height() {
@@ -86,18 +77,6 @@ fn test_get_kernel_height() {
 		.unwrap()
 		.unwrap();
 	assert_eq!(located.1, 2);
-
-	let store = ChainStore::new(0, chain_dir).unwrap();
-	{
-		let batch = store.batch_write().unwrap();
-		batch.set_kernel_pos_index_complete(false).unwrap();
-		batch.commit().unwrap();
-	}
-	match chain.get_kernel_height(&block.kernels()[0].excess, None, None) {
-		Err(Error::KernelPosIndexIncomplete) => {}
-		other => panic!("expected incomplete kernel index error, got {:?}", other),
-	}
-	drop(store);
 
 	clean_output_dir(chain_dir);
 }

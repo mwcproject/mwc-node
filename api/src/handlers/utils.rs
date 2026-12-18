@@ -65,7 +65,7 @@ pub(super) fn parse_commitment(id: &str) -> Result<Commitment, Error> {
 pub fn get_output(
 	chain: &Weak<mwc_chain::Chain>,
 	id: &str,
-) -> Result<Option<(Output, OutputIdentifier)>, Error> {
+) -> Result<Option<(ApiOutput, OutputIdentifier)>, Error> {
 	let chain = w(chain)?;
 	let (out, pos) = match get_unspent(&chain, id)? {
 		Some(x) => x,
@@ -73,7 +73,7 @@ pub fn get_output(
 	};
 
 	Ok(Some((
-		Output::new(&out.commitment(), pos.height, pos.pos),
+		ApiOutput::new(&out.commitment(), pos.height, pos.pos),
 		out,
 	)))
 }
@@ -144,4 +144,22 @@ mod tests {
 			other => panic!("expected argument error, got {:?}", other),
 		}
 	}
+}
+
+#[cfg(test)]
+pub(crate) fn unique_test_dir(test_name: &str) -> String {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	let unique = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_nanos();
+	std::env::temp_dir()
+		.join(format!(
+			"mwc_api_{}_{}_{}",
+			test_name,
+			std::process::id(),
+			unique
+		))
+		.to_string_lossy()
+		.into_owned()
 }

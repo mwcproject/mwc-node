@@ -22,13 +22,12 @@ use crate::types::HEADERS_PER_BATCH;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr::{self, ReadablePMMR, ReadonlyPMMR, VecBackend};
 use mwc_core::core::{BlockHeader, OutputIdentifier, Segment, SegmentIdentifier, TxKernel};
-use mwc_core::ser::PMMRable;
 use mwc_crates::croaring::Bitmap;
 use mwc_crates::log::debug;
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::RangeProof;
 use std::convert::TryFrom;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -260,7 +259,6 @@ pub struct Segmenter {
 	bitmap_snapshot: Arc<BitmapAccumulator>,
 	bitmap: Arc<Bitmap>,
 	header: BlockHeader,
-	requires_init_recovery: Arc<AtomicBool>,
 	state_generation: Arc<AtomicU64>,
 	created_at_state_generation: u64,
 }
@@ -278,7 +276,6 @@ impl Segmenter {
 			txhashset,
 			bitmap_snapshot,
 			header,
-			Arc::new(AtomicBool::new(false)),
 			Arc::new(AtomicU64::new(0)),
 			0,
 		)
@@ -291,7 +288,6 @@ impl Segmenter {
 		txhashset: Arc<RecursiveRwLock<TxHashSet>>,
 		bitmap_snapshot: BitmapAccumulator,
 		header: BlockHeader,
-		requires_init_recovery: Arc<AtomicBool>,
 		state_generation: Arc<AtomicU64>,
 		created_at_state_generation: u64,
 	) -> Result<Segmenter, Error> {
@@ -305,14 +301,12 @@ impl Segmenter {
 			bitmap_snapshot: Arc::new(bitmap_snapshot),
 			bitmap: Arc::new(bitmap),
 			header,
-			requires_init_recovery,
 			state_generation,
 			created_at_state_generation,
 		})
 	}
 
-	/// Whether this instance has been explicitly invalidated by chain recovery
-	/// or a state-reset operation.
+	/// Whether this instance is still valid after a reset or PIBD session change.
 	///
 	/// Ordinary body reorgs deliberately do not invalidate Segmenters. The PIBD
 	/// archive point is kept at least `state_sync_threshold` blocks behind HEAD
@@ -323,8 +317,7 @@ impl Segmenter {
 	/// restart against the new canonical archive header; invalid state cannot be
 	/// accepted.
 	pub(crate) fn is_current(&self) -> bool {
-		!self.requires_init_recovery.load(Ordering::SeqCst)
-			&& self.state_generation.load(Ordering::SeqCst) == self.created_at_state_generation
+		self.state_generation.load(Ordering::SeqCst) == self.created_at_state_generation
 	}
 
 	fn ensure_current(&self) -> Result<(), Error> {
@@ -332,7 +325,7 @@ impl Segmenter {
 			Ok(())
 		} else {
 			Err(Error::Other(
-				"PIBD segmenter is stale because chain state changed or recovery is pending".into(),
+				"PIBD segmenter is stale because chain state changed".into(),
 			))
 		}
 	}
@@ -419,14 +412,13 @@ impl Segmenter {
 	) -> Result<Segment<OutputIdentifier>, Error> {
 		self.ensure_current()?;
 		let now = Instant::now();
-		let txhashset = self.txhashset.read();
-		// A writer may have failed while this request waited for txhashset.
+		let trees = self.txhashset.read();
 		self.ensure_current()?;
+		let batch = trees.read_batch()?;
+		let txhashset = trees.snapshot(&batch)?;
 		let output_pmmr = txhashset.output_pmmr_at(&self.header);
 		validate_prunable_segment_scan_span("output_segment", id, output_pmmr.unpruned_size())?;
-		let leaf_size = OutputIdentifier::elmt_size()
-			.map(usize::from)
-			.ok_or_else(|| Error::Other("OutputIdentifier size must be fixed".into()))?;
+		let leaf_size = pibd_params::OUTPUT_LEAF_SIZE;
 		validate_prunable_minimum(id, &self.bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT)?;
 		let segment = Segment::<OutputIdentifier>::from_pmmr(
 			id,
@@ -451,9 +443,10 @@ impl Segmenter {
 	pub fn kernel_segment(&self, id: SegmentIdentifier) -> Result<Segment<TxKernel>, Error> {
 		self.ensure_current()?;
 		let now = Instant::now();
-		let txhashset = self.txhashset.read();
-		// A writer may have failed while this request waited for txhashset.
+		let trees = self.txhashset.read();
 		self.ensure_current()?;
+		let batch = trees.read_batch()?;
+		let txhashset = trees.snapshot(&batch)?;
 		let kernel_pmmr = txhashset.kernel_pmmr_at(&self.header);
 		let segment = Segment::<TxKernel>::from_pmmr(
 			id,
@@ -478,14 +471,13 @@ impl Segmenter {
 	pub fn rangeproof_segment(&self, id: SegmentIdentifier) -> Result<Segment<RangeProof>, Error> {
 		self.ensure_current()?;
 		let now = Instant::now();
-		let txhashset = self.txhashset.read();
-		// A writer may have failed while this request waited for txhashset.
+		let trees = self.txhashset.read();
 		self.ensure_current()?;
+		let batch = trees.read_batch()?;
+		let txhashset = trees.snapshot(&batch)?;
 		let pmmr = txhashset.rangeproof_pmmr_at(&self.header);
 		validate_prunable_segment_scan_span("rangeproof_segment", id, pmmr.unpruned_size())?;
-		let leaf_size = RangeProof::elmt_size()
-			.map(usize::from)
-			.ok_or_else(|| Error::Other("RangeProof size must be fixed".into()))?;
+		let leaf_size = pibd_params::RANGEPROOF_LEAF_SIZE;
 		validate_prunable_minimum(id, &self.bitmap, leaf_size, PRUNABLE_PAYLOAD_LIMIT)?;
 		let segment = Segment::<RangeProof>::from_pmmr(
 			id,
@@ -520,11 +512,11 @@ mod tests {
 			bitmap.add(bit);
 		}
 		let mmr_size = pmmr::insertion_to_pmmr_index(leaves).unwrap();
-		let proof_size = usize::from(RangeProof::elmt_size().unwrap());
+		let proof_size = pibd_params::RANGEPROOF_LEAF_SIZE;
 		for (planning_size, leaf_size) in [
 			(
 				mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE,
-				usize::from(OutputIdentifier::elmt_size().unwrap()),
+				pibd_params::OUTPUT_LEAF_SIZE,
 			),
 			(proof_size, proof_size),
 		] {

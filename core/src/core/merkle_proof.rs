@@ -18,7 +18,9 @@
 use crate::core::hash::Hash;
 use crate::core::pmmr;
 use crate::ser;
-use crate::ser::{PMMRIndexHashable, Readable, Reader, Writeable, Writer};
+use crate::ser::{
+	NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter, PMMRIndexHashable,
+};
 use mwc_crates::serde::{self, Deserialize, Serialize};
 use util::ToHex;
 
@@ -47,8 +49,8 @@ pub struct MerkleProof {
 	pub path: Vec<Hash>,
 }
 
-impl Writeable for MerkleProof {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for MerkleProof {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		MerkleProof::validate_path_len(
 			self.mmr_size,
 			self.path.len() as u64,
@@ -56,19 +58,19 @@ impl Writeable for MerkleProof {
 		)?;
 		writer.write_u64(self.mmr_size)?;
 		writer.write_u64(self.path.len() as u64)?;
-		self.path.write(writer)?;
+		self.path.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for MerkleProof {
-	fn read<R: Reader>(reader: &mut R) -> Result<MerkleProof, ser::Error> {
+impl NetworkReadable for MerkleProof {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<MerkleProof, ser::Error> {
 		let mmr_size = reader.read_u64()?;
 		let path_len = reader.read_u64()?;
 		MerkleProof::validate_path_len(mmr_size, path_len, ser::Error::TooLargeReadErr)?;
 		let mut path = Vec::with_capacity(path_len as usize);
 		for _ in 0..path_len {
-			let hash = Hash::read(reader)?;
+			let hash = Hash::read_network(reader)?;
 			path.push(hash);
 		}
 
@@ -147,7 +149,7 @@ impl MerkleProof {
 	/// Serialize the Merkle proof as a hex string (for api json endpoints)
 	pub fn to_hex(&self, context_id: u32) -> Result<String, MerkleProofError> {
 		let mut vec = Vec::new();
-		match ser::serialize_default(context_id, &mut vec, &self, true) {
+		match ser::serialize_network_default(context_id, &mut vec, &self, true) {
 			Ok(_) => Ok(vec.to_hex()),
 			Err(e) => Err(MerkleProofError::Generic(format!(
 				"serializetion error, {}",
@@ -161,7 +163,7 @@ impl MerkleProof {
 		let bytes = util::from_hex(hex)
 			.map_err(|e| MerkleProofError::Generic(format!("MerkleProof::from_hex, {}", e)))?;
 		let mut input = &bytes[..];
-		let res = ser::deserialize_default(context_id, &mut input, true).map_err(|e| {
+		let res = ser::deserialize_network_default(context_id, &mut input, true).map_err(|e| {
 			MerkleProofError::Generic(format!("MerkleProof::from_hex, deserialize failed, {}", e))
 		})?;
 		if !input.is_empty() {

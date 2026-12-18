@@ -455,7 +455,7 @@ pub fn start_arti(
 	}
 
 	if rustls::crypto::CryptoProvider::get_default().is_none()
-		&& rustls::crypto::ring::default_provider()
+		&& rustls::crypto::aws_lc_rs::default_provider()
 			.install_default()
 			.is_err()
 		&& rustls::crypto::CryptoProvider::get_default().is_none()

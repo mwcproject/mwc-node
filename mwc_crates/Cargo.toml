@@ -58,7 +58,7 @@ http = "1.4"
 hyper = { version = "1.8", features = ["full"] }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["full"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 rustls_native_certs = { package = "rustls-native-certs", version = "0.8" }
 rustls_pemfile = { package = "rustls-pemfile", version = "2.2" }
 tokio = { version = "1", features = ["full"] }
@@ -71,7 +71,8 @@ url = "2.5"
 easy_jsonrpc_mwc = { package = "easy-jsonrpc-mwc", git = "https://github.com/mwcproject/easy-jsonrpc-mwc.git", branch = "master"}
 #easy_jsonrpc_mwc = { package = "easy-jsonrpc-mwc", path = "../../easy-jsonrpc-mwc"}
 reqwest = { version = "0.13", default-features = false, features = ["http2", "system-proxy", "default-tls", "rustls", "socks", "blocking", "json", "form"] }
-ureq = "3"
+# ureq 3.6 switched its default Rustls provider to AWS-LC.
+ureq = "3.6"
 
 # CLI / TUI and operator-facing tools used by the node binaries.
 # The embedded YAML command schemas are loaded by mwc_util::cli.
@@ -102,8 +103,6 @@ uuid = { version = "1.22", features = ["serde", "v4"] }
 # Storage, filesystem, and process-environment helpers for chain state and packaging.
 croaring = "2.5"
 fs2 = "0.4"
-lmdb_zero = { package = "lmdb-zero", version = "0.4.4" }
-memmap2 = "0.9"
 remove_dir_all = "1.0"
 same-file = "1"
 tempfile = "3.27"

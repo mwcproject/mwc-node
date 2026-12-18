@@ -21,8 +21,8 @@
 //! forces us to go through some additional gymnastic to loop over the async
 //! stream and make sure we get the right number of bytes out.
 
-use crate::codec::{Codec, BODY_IO_TIMEOUT};
-use crate::msg::{write_message, Consumed, Message, Msg};
+use crate::codec::{NetworkCodec, BODY_IO_TIMEOUT};
+use crate::msg::{write_network_message, Consumed, Message, Msg};
 use crate::tor::tcp_data_stream::TcpDataStream;
 use crate::tracker::Tracker;
 use crate::types::Error;
@@ -350,7 +350,7 @@ where
 				stopped: reader_stopped.clone(),
 			};
 			debug!("Started peer_read thread for {}", peer_name1);
-			let mut codec = Codec::new(version, context_id, block_extra, reader);
+			let mut codec = NetworkCodec::new(version, context_id, block_extra, reader);
 
 			let mut secp = match Secp256k1::with_caps(ContextFlag::Commit) {
 				Ok(s) => s,
@@ -460,8 +460,8 @@ where
 					match maybe_data {
 						Ok(data) => {
 							let written = try_return!(
-								write_message(&mut writer, &data, Some(&tracker2)),
-								"write_message",
+								write_network_message(&mut writer, &data, Some(&tracker2)),
+								"write_network_message",
 								peer_name
 							);
 							if written.is_none() {

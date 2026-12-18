@@ -23,7 +23,7 @@ use mwc_core::core::hash::{Hash, Hashed, ZERO_HASH};
 use mwc_core::core::{Block, BlockHeader};
 use mwc_core::global;
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::{self, Readable, Reader, Writeable, Writer};
+use mwc_core::ser::{self, DBReadable, DBReader, DBWriteable, DBWriter};
 use mwc_crates::log::{debug, error, info};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::Commitment;
@@ -423,26 +423,26 @@ impl NodeSyncStatus {
 
 	/// Validate transitions under the same lock that serializes all readiness changes.
 	pub fn update_status(&self, mut new_status: SyncStatus) -> Result<(), Error> {
-		use SyncStatus::*;
 		let mut current = self.status.write();
 		// A sync request already in flight can finish during shutdown.
-		if *current == Shutdown {
+		if *current == SyncStatus::Shutdown {
 			return Err(Error::Stopped);
 		}
 		let allowed = match new_status {
-			Initial => *current == Initial,
-			Shutdown | AwaitingPeers | NoSync => true,
+			SyncStatus::Initial => *current == SyncStatus::Initial,
+			SyncStatus::Shutdown | SyncStatus::AwaitingPeers | SyncStatus::NoSync => true,
 			// A running node follows new work in the background until it loses peers.
-			BodySync { .. } => *current != NoSync,
+			SyncStatus::BodySync { .. } => *current != SyncStatus::NoSync,
 			// Archive startup can build local indexes before peer discovery begins.
-			TxHashsetOutputPosIndexBuild { .. } | TxHashsetKernelPosIndexBuild { .. }
+			SyncStatus::TxHashsetOutputPosIndexBuild { .. }
+			| SyncStatus::TxHashsetKernelPosIndexBuild { .. }
 				if self.archive_mode =>
 			{
 				matches!(
 					*current,
-					Initial
-						| TxHashsetOutputPosIndexBuild { .. }
-						| TxHashsetKernelPosIndexBuild { .. }
+					SyncStatus::Initial
+						| SyncStatus::TxHashsetOutputPosIndexBuild { .. }
+						| SyncStatus::TxHashsetKernelPosIndexBuild { .. }
 				)
 			}
 			_ => !self.is_state_ready(),
@@ -492,7 +492,9 @@ impl NodeSyncStatus {
 			return Ok(());
 		}
 		*current = new_status;
-		if matches!(new_status, NoSync | BodySync { .. }) && !self.is_state_ready() {
+		if matches!(new_status, SyncStatus::NoSync | SyncStatus::BodySync { .. })
+			&& !self.is_state_ready()
+		{
 			self.pibd_is_done.store(true, Ordering::Release);
 		}
 		// Logging callbacks may read the sync state synchronously.
@@ -769,16 +771,22 @@ pub struct CommitPos {
 	pub height: u64,
 }
 
-impl Readable for CommitPos {
-	fn read<R: Reader>(reader: &mut R) -> Result<CommitPos, ser::Error> {
+impl CommitPos {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBReadable for CommitPos {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<CommitPos, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		let pos = reader.read_u64()?;
 		let height = reader.read_u64()?;
 		Ok(CommitPos { pos, height })
 	}
 }
 
-impl Writeable for CommitPos {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl DBWriteable for CommitPos {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		writer.write_u64(self.pos)?;
 		writer.write_u64(self.height)?;
 		Ok(())
@@ -798,19 +806,25 @@ pub struct SpentOutput {
 	pub position: CommitPos,
 }
 
-impl Readable for SpentOutput {
-	fn read<R: Reader>(reader: &mut R) -> Result<SpentOutput, ser::Error> {
+impl SpentOutput {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBReadable for SpentOutput {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<SpentOutput, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		Ok(SpentOutput {
-			commitment: Commitment::read(reader)?,
-			position: CommitPos::read(reader)?,
+			commitment: Commitment::read_db(reader)?,
+			position: CommitPos::read_db(reader)?,
 		})
 	}
 }
 
-impl Writeable for SpentOutput {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.commitment.write(writer)?;
-		self.position.write(writer)
+impl DBWriteable for SpentOutput {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.commitment.write_db(writer)?;
+		self.position.write_db(writer)
 	}
 }
 
@@ -823,16 +837,22 @@ pub struct KernelPos {
 	pub height: u64,
 }
 
-impl Readable for KernelPos {
-	fn read<R: Reader>(reader: &mut R) -> Result<KernelPos, ser::Error> {
+impl KernelPos {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBReadable for KernelPos {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<KernelPos, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		let pos = reader.read_u64()?;
 		let height = reader.read_u64()?;
 		Ok(KernelPos { pos, height })
 	}
 }
 
-impl Writeable for KernelPos {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl DBWriteable for KernelPos {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		writer.write_u64(self.pos)?;
 		writer.write_u64(self.height)?;
 		Ok(())
@@ -848,18 +868,18 @@ pub struct HashHeight {
 	pub height: u64,
 }
 
-impl Readable for HashHeight {
-	fn read<R: Reader>(reader: &mut R) -> Result<HashHeight, ser::Error> {
-		let hash = Hash::read(reader)?;
+impl DBReadable for HashHeight {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<HashHeight, ser::Error> {
+		let hash = Hash::read_db(reader)?;
 		let height = reader.read_u64()?;
 
 		Ok(HashHeight { hash, height })
 	}
 }
 
-impl Writeable for HashHeight {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.hash.write(writer)?;
+impl DBWriteable for HashHeight {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.hash.write_db(writer)?;
 		writer.write_u64(self.height)?;
 		Ok(())
 	}
@@ -879,19 +899,25 @@ pub struct SpentCommitmentRecord {
 	pub spent_output: CommitPos,
 }
 
-impl Readable for SpentCommitmentRecord {
-	fn read<R: Reader>(reader: &mut R) -> Result<SpentCommitmentRecord, ser::Error> {
+impl SpentCommitmentRecord {
+	const DB_VERSION: u8 = 1;
+}
+
+impl DBReadable for SpentCommitmentRecord {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<SpentCommitmentRecord, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		Ok(SpentCommitmentRecord {
-			spending_block: HashHeight::read(reader)?,
-			spent_output: CommitPos::read(reader)?,
+			spending_block: HashHeight::read_db(reader)?,
+			spent_output: CommitPos::read_db(reader)?,
 		})
 	}
 }
 
-impl Writeable for SpentCommitmentRecord {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.spending_block.write(writer)?;
-		self.spent_output.write(writer)?;
+impl DBWriteable for SpentCommitmentRecord {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.spending_block.write_db(writer)?;
+		self.spent_output.write_db(writer)?;
 		Ok(())
 	}
 }
@@ -914,6 +940,8 @@ pub struct Tip {
 }
 
 impl Tip {
+	const DB_VERSION: u8 = 1;
+
 	/// Creates a new tip based on provided header, propagating hash errors.
 	pub fn try_from_header(header: &BlockHeader) -> Result<Tip, Error> {
 		Ok(Tip {
@@ -944,21 +972,23 @@ impl Default for Tip {
 }
 
 /// Serialization of a tip, required to save to datastore.
-impl ser::Writeable for Tip {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::DBWriteable for Tip {
+	fn write_db<W: ser::DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
 		writer.write_u64(self.height)?;
 		writer.write_fixed_bytes(&self.last_block_h)?;
 		writer.write_fixed_bytes(&self.prev_block_h)?;
-		self.total_difficulty.write(writer)
+		self.total_difficulty.write_db(writer)
 	}
 }
 
-impl ser::Readable for Tip {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Tip, ser::Error> {
+impl ser::DBReadable for Tip {
+	fn read_db<R: ser::DBReader>(reader: &mut R) -> Result<Tip, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
 		let height = reader.read_u64()?;
-		let last = Hash::read(reader)?;
-		let prev = Hash::read(reader)?;
-		let diff = Difficulty::read(reader)?;
+		let last = Hash::read_db(reader)?;
+		let prev = Hash::read_db(reader)?;
+		let diff = Difficulty::read_db(reader)?;
 		Ok(Tip {
 			height: height,
 			last_block_h: last,

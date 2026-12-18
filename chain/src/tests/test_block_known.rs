@@ -14,31 +14,21 @@
 // limitations under the License.
 
 use super::chain_test_helper::{clean_output_dir, init_chain, mine_chain};
-use mwc_chain::store::PendingChainOperation;
+use super::{accept_test_pow, reject_pow};
 use mwc_chain::types::NoopAdapter;
 use mwc_chain::Chain;
 use mwc_chain::Error;
 use mwc_chain::Options;
 use mwc_chain::Tip;
 use mwc_core::core::hash::{Hash, Hashed};
-use mwc_core::core::{block, BlockHeader, Inputs};
+use mwc_core::core::{block, Inputs};
 use mwc_core::{genesis, global, pow};
 use mwc_crates::chrono::Duration;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
 use std::collections::HashSet;
-use std::fs;
+
 use std::path::Path;
 use std::sync::Arc;
-
-fn accept_pow(_: u32, _: &BlockHeader) -> Result<(), pow::Error> {
-	Ok(())
-}
-
-fn reject_pow(_: u32, _: &BlockHeader) -> Result<(), pow::Error> {
-	Err(pow::Error::Verification(
-		"forced genesis PoW failure".into(),
-	))
-}
 
 #[test]
 fn check_known() {
@@ -104,14 +94,11 @@ fn check_known() {
 	// reset chain head to earlier state
 	{
 		let chain = init_chain(&secp, chain_dir, genesis.clone());
-		let store = chain.get_store_for_tests();
-		let batch = store.batch_write().unwrap();
 		let head_header = chain.head_header().unwrap();
-		let prev = batch.get_previous_header(&head_header).unwrap();
-		batch
-			.save_body_head(&Tip::try_from_header(&prev).unwrap())
+		let prev = chain.get_block_header(&head_header.prev_hash).unwrap();
+		chain
+			.reset_chain_head(&secp, &prev, mwc_chain::ChainHeadReset::Body)
 			.unwrap();
-		batch.commit().unwrap();
 	}
 
 	// reprocess latest block and check the updated head
@@ -197,7 +184,7 @@ fn sync_headers_rejects_known_hash_with_different_header() {
 }
 
 #[test]
-fn reset_to_genesis_rebuilds_missing_genesis_body_mmrs() {
+fn reset_to_genesis_preserves_genesis_body_mmrs() {
 	let chain_dir = ".mwc.reset_genesis_rebuild_mmrs";
 	mwc_util::init_test_logger().unwrap();
 	clean_output_dir(chain_dir);
@@ -210,21 +197,8 @@ fn reset_to_genesis_rebuilds_missing_genesis_body_mmrs() {
 	assert!(genesis.header.output_mmr_size > 0);
 	assert!(genesis.header.kernel_mmr_size > 0);
 
-	{
-		let chain = init_chain(&secp, chain_dir, genesis.clone());
-		chain
-			.get_store_for_tests()
-			.set_pending_chain_operation(&PendingChainOperation::ResetToGenesis)
-			.unwrap();
-		chain
-			.get_txhashset_for_test()
-			.write()
-			.release_backend_files();
-	}
-
-	fs::remove_dir_all(Path::new(chain_dir).join("txhashset")).unwrap();
-
 	let chain = init_chain(&secp, chain_dir, genesis.clone());
+	chain.reset_chain_head_to_genesis().unwrap();
 	let genesis_header = chain.genesis();
 	let roots = chain.get_txhashset_for_test().read().roots().unwrap();
 	roots.validate(&genesis_header).unwrap();
@@ -241,11 +215,6 @@ fn reset_to_genesis_rebuilds_missing_genesis_body_mmrs() {
 		)
 	);
 	assert_eq!(chain.head().unwrap().last_block_h, genesis_hash);
-	assert!(chain
-		.get_store_for_tests()
-		.pending_chain_operation()
-		.unwrap()
-		.is_none());
 
 	clean_output_dir(chain_dir);
 }
@@ -488,7 +457,7 @@ fn rejects_production_genesis_with_mutated_txhashset_commitments() {
 		chain_dir.to_string(),
 		Arc::new(NoopAdapter {}),
 		invalid_genesis,
-		accept_pow,
+		accept_test_pow,
 		false,
 		HashSet::new(),
 		None,
@@ -541,7 +510,7 @@ fn rejects_genesis_hash_mismatch_with_existing_chain_data() {
 		chain_dir.to_string(),
 		Arc::new(NoopAdapter {}),
 		invalid_genesis,
-		accept_pow,
+		accept_test_pow,
 		false,
 		HashSet::new(),
 		None,

@@ -13,17 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "../../tests/common/pmmr.rs"]
+mod test_pmmr;
+use test_pmmr::TestElem;
+
 use mwc_core::core::hash::DefaultHashable;
 use mwc_core::core::pmmr;
 use mwc_core::core::pmmr::segment::{Segment, SegmentIdentifier};
 use mwc_core::core::pmmr::{Backend, ReadablePMMR, ReadonlyPMMR, PMMR};
 use mwc_core::ser::{
-	BinReader, BinWriter, Error, PMMRable, ProtocolVersion, Readable, Reader, Writeable, Writer,
+	BinNetworkReader, BinNetworkWriter, DBReadable, DBReader, DBWriteable, DBWriter, Error,
+	NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter, PMMRable, ProtocolVersion,
 };
 use mwc_crates::chrono::Utc;
 use mwc_crates::croaring::Bitmap;
 use mwc_store::pmmr::PMMRBackend;
-use mwc_store::types::VariableSizeMetadataValidation;
 use std::fs;
 use std::io::Cursor;
 
@@ -38,15 +42,9 @@ fn prunable_mmr() {
 	fs::create_dir_all(&data_dir).unwrap();
 
 	let n_leaves = 64 + 8 + 4 + 2 + 1;
-	let mut ba = PMMRBackend::new(
-		&data_dir,
-		true,
-		ProtocolVersion(1),
-		0,
-		None,
-		VariableSizeMetadataValidation::Full,
-	)
-	.unwrap();
+	let store = mwc_store::ChainStore::new(0, &data_dir).unwrap();
+	let tx = store.batch_write().unwrap();
+	let mut ba = PMMRBackend::from_batch(&tx, mwc_store::pmmr::Tree::Output).unwrap();
 	let mut mmr = PMMR::new(&mut ba);
 	for i in 0..n_leaves {
 		mmr.push(&TestElem([i / 7, i / 5, i / 3, i])).unwrap();
@@ -71,9 +69,8 @@ fn prunable_mmr() {
 	// Prune a few leaves
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[8, 9, 13]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -87,9 +84,8 @@ fn prunable_mmr() {
 	// Prune more
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[10, 11]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -103,9 +99,8 @@ fn prunable_mmr() {
 	// Prune all but 1
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[14, 15]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -119,9 +114,8 @@ fn prunable_mmr() {
 	// Prune all
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[12]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
 	assert!(Segment::<TestElem>::from_pmmr(id, &mmr, Some(&bitmap), 1, usize::MAX).is_ok());
@@ -136,9 +130,8 @@ fn prunable_mmr() {
 	// Prune second and third to last leaves (a full peak in the MMR)
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[76, 77]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -148,9 +141,8 @@ fn prunable_mmr() {
 	// Prune final element
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[78]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -172,15 +164,9 @@ fn pruned_segment() {
 	fs::create_dir_all(&data_dir).unwrap();
 
 	let n_leaves = 16;
-	let mut ba = PMMRBackend::new(
-		&data_dir,
-		true,
-		ProtocolVersion(1),
-		0,
-		None,
-		VariableSizeMetadataValidation::Full,
-	)
-	.unwrap();
+	let store = mwc_store::ChainStore::new(0, &data_dir).unwrap();
+	let tx = store.batch_write().unwrap();
+	let mut ba = PMMRBackend::from_batch(&tx, mwc_store::pmmr::Tree::Output).unwrap();
 	let mut mmr = PMMR::new(&mut ba);
 	for i in 0..n_leaves {
 		mmr.push(&TestElem([i / 7, i / 5, i / 3, i])).unwrap();
@@ -193,9 +179,8 @@ fn pruned_segment() {
 
 	// Prune all leaves of segment 1
 	prune(&mut mmr, &mut bitmap, &[4, 5, 6, 7]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate the empty segment 1
 	let id = SegmentIdentifier { height: 2, idx: 1 };
@@ -215,9 +200,8 @@ fn pruned_segment() {
 	// Prune all leaves of segment 0
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[0, 1, 2, 3]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate the empty segment 1 again
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -237,9 +221,8 @@ fn pruned_segment() {
 	// Prune all leaves of segment 2 & 3
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[8, 9, 10, 11, 12, 13, 14, 15]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate the empty segment 1 again
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -268,9 +251,8 @@ fn pruned_segment() {
 	// Prune all leaves of segment 4
 	// The root of this segment is a direct peak of the full MMR
 	prune(&mut mmr, &mut bitmap, &[16, 17, 18, 19]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate segment 4
 	let id = SegmentIdentifier { height: 2, idx: 4 };
@@ -305,9 +287,8 @@ fn pruned_segment() {
 	// Prune final leaf (a peak)
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[22]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Segment 5 should be unchanged
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -318,9 +299,8 @@ fn pruned_segment() {
 	// Prune other peak of segment 5
 	let mut mmr = PMMR::at(&mut ba, last_pos);
 	prune(&mut mmr, &mut bitmap, &[20, 21]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	// Validate segment 5 again
 	let mmr = ReadonlyPMMR::at(&mut ba, last_pos);
@@ -342,7 +322,7 @@ fn pruned_segment() {
 }
 
 #[test]
-fn segment_proof_reads_pruned_leaf_sibling_from_hash_file() {
+fn segment_proof_reads_pruned_leaf_sibling_from_hash_table() {
 	let t = Utc::now();
 	let data_dir = format!(
 		"./target/tmp/{}.{}-segment_proof_pruned_leaf_sibling",
@@ -352,15 +332,9 @@ fn segment_proof_reads_pruned_leaf_sibling_from_hash_file() {
 	fs::create_dir_all(&data_dir).unwrap();
 
 	let n_leaves = 2;
-	let mut ba = PMMRBackend::new(
-		&data_dir,
-		true,
-		ProtocolVersion(1),
-		0,
-		None,
-		VariableSizeMetadataValidation::Full,
-	)
-	.unwrap();
+	let store = mwc_store::ChainStore::new(0, &data_dir).unwrap();
+	let tx = store.batch_write().unwrap();
+	let mut ba = PMMRBackend::from_batch(&tx, mwc_store::pmmr::Tree::Output).unwrap();
 	let mut mmr = PMMR::new(&mut ba);
 	for i in 0..n_leaves {
 		mmr.push(&TestElem([i / 7, i / 5, i / 3, i])).unwrap();
@@ -373,7 +347,6 @@ fn segment_proof_reads_pruned_leaf_sibling_from_hash_file() {
 	bitmap.add_range(0..n_leaves);
 
 	prune(&mut mmr, &mut bitmap, &[0]);
-	ba.sync().unwrap();
 
 	assert_eq!(ba.get_hash(0).unwrap(), None);
 	assert_eq!(ba.get_from_file(0).unwrap(), Some(pruned_leaf_hash));
@@ -412,35 +385,37 @@ fn compacted_segment_leaf_clones_are_linear() {
 		fn as_elmt(&self) -> Result<Self, Error> {
 			Ok(Self(self.0))
 		}
+	}
 
-		fn elmt_size() -> Option<u16> {
-			TestElem::elmt_size()
+	impl NetworkWriteable for CountedElem {
+		fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+			self.0.write_network(writer)
 		}
 	}
 
-	impl Writeable for CountedElem {
-		fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-			self.0.write(writer)
+	impl NetworkReadable for CountedElem {
+		fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
+			Ok(Self(TestElem::read_network(reader)?))
 		}
 	}
 
-	impl Readable for CountedElem {
-		fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
-			Ok(Self(TestElem::read(reader)?))
+	impl DBWriteable for CountedElem {
+		fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), Error> {
+			self.0.write_db(writer)
+		}
+	}
+
+	impl DBReadable for CountedElem {
+		fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, Error> {
+			Ok(Self(TestElem::read_db(reader)?))
 		}
 	}
 
 	for height in [12, 13] {
 		let data_dir = mwc_crates::tempfile::tempdir().unwrap();
-		let mut backend = PMMRBackend::new(
-			data_dir.path(),
-			true,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap();
+		let store = mwc_store::ChainStore::new(0, data_dir.path().to_str().unwrap()).unwrap();
+		let tx = store.batch_write().unwrap();
+		let mut backend = PMMRBackend::from_batch(&tx, mwc_store::pmmr::Tree::Output).unwrap();
 		let n_leaves = 1u32 << height;
 		let mut bitmap = Bitmap::new();
 		let mut mmr = PMMR::new(&mut backend);
@@ -462,9 +437,10 @@ fn compacted_segment_leaf_clones_are_linear() {
 				bitmap.add(i);
 			}
 		}
-		backend.sync().unwrap();
-		backend.check_compact(mmr_size, &Bitmap::new()).unwrap();
-		backend.sync().unwrap();
+
+		backend
+			.check_compact_in_batch(mmr_size, &Bitmap::new())
+			.unwrap();
 
 		let mmr = ReadonlyPMMR::at(&backend, mmr_size);
 		assert!(mmr.get_data_from_file(0).unwrap().is_none());
@@ -474,8 +450,8 @@ fn compacted_segment_leaf_clones_are_linear() {
 			SegmentIdentifier { height, idx: 0 },
 			&mmr,
 			Some(&bitmap),
-			usize::from(TestElem::elmt_size().unwrap()),
-			2 * 256 * 1034,
+			16, // TestElem encodes four u32 values.
+			2 * 256 * 1024,
 		)
 		.unwrap();
 		let clones = LEAF_CLONES.load(Ordering::Relaxed);
@@ -501,15 +477,9 @@ fn ser_round_trip() {
 	fs::create_dir_all(&data_dir).unwrap();
 
 	let n_leaves = 32;
-	let mut ba = PMMRBackend::new(
-		&data_dir,
-		true,
-		ProtocolVersion(1),
-		0,
-		None,
-		VariableSizeMetadataValidation::Full,
-	)
-	.unwrap();
+	let store = mwc_store::ChainStore::new(0, &data_dir).unwrap();
+	let tx = store.batch_write().unwrap();
+	let mut ba = PMMRBackend::from_batch(&tx, mwc_store::pmmr::Tree::Output).unwrap();
 	let mut mmr = pmmr::PMMR::new(&mut ba);
 	for i in 0..n_leaves {
 		mmr.push(&TestElem([i / 7, i / 5, i / 3, i])).unwrap();
@@ -519,25 +489,24 @@ fn ser_round_trip() {
 	let last_pos = mmr.unpruned_size();
 
 	prune(&mut mmr, &mut bitmap, &[0, 1]);
-	ba.sync().unwrap();
-	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
-	ba.sync().unwrap();
+
+	ba.check_compact_in_batch(last_pos, &Bitmap::new()).unwrap();
 
 	let mmr = ReadonlyPMMR::at(&ba, last_pos);
 	let id = SegmentIdentifier { height: 3, idx: 0 };
 	let segment = Segment::<TestElem>::from_pmmr(id, &mmr, Some(&bitmap), 1, usize::MAX).unwrap();
 
 	let mut cursor = Cursor::new(Vec::<u8>::new());
-	let mut writer = BinWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
-	Writeable::write(&segment, &mut writer).unwrap();
+	let mut writer = BinNetworkWriter::new(&mut cursor, ProtocolVersion(1), 0, true);
+	NetworkWriteable::write_network(&segment, &mut writer).unwrap();
 	assert_eq!(
 		cursor.position(),
 		(9) + (8 + 1 * (8 + 32)) + (8 + 6 * (8 + 16)) + (8 + 2 * 32)
 	);
 	cursor.set_position(0);
 
-	let mut reader = BinReader::new(&mut cursor, ProtocolVersion(1), 0, true);
-	let segment2: Segment<TestElem> = Readable::read(&mut reader).unwrap();
+	let mut reader = BinNetworkReader::new(&mut cursor, ProtocolVersion(1), 0, true);
+	let segment2: Segment<TestElem> = NetworkReadable::read_network(&mut reader).unwrap();
 	assert_eq!(segment, segment2);
 
 	std::mem::drop(ba);
@@ -553,42 +522,5 @@ where
 		mmr.prune(pmmr::insertion_to_pmmr_index(leaf_idx).unwrap())
 			.unwrap();
 		bitmap.remove(leaf_idx as u32);
-	}
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct TestElem(pub [u32; 4]);
-
-impl DefaultHashable for TestElem {}
-
-impl PMMRable for TestElem {
-	type E = Self;
-
-	fn as_elmt(&self) -> Result<TestElem, Error> {
-		Ok(*self)
-	}
-
-	fn elmt_size() -> Option<u16> {
-		Some(16)
-	}
-}
-
-impl Writeable for TestElem {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		writer.write_u32(self.0[0])?;
-		writer.write_u32(self.0[1])?;
-		writer.write_u32(self.0[2])?;
-		writer.write_u32(self.0[3])
-	}
-}
-
-impl Readable for TestElem {
-	fn read<R: Reader>(reader: &mut R) -> Result<TestElem, Error> {
-		Ok(TestElem([
-			reader.read_u32()?,
-			reader.read_u32()?,
-			reader.read_u32()?,
-			reader.read_u32()?,
-		]))
 	}
 }

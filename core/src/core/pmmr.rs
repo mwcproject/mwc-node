@@ -32,7 +32,7 @@
 //! position of siblings, parents, etc. As all those functions only rely on
 //! binary operations, they're extremely fast.
 //! 2. The implementation of a prunable MMR tree using the above. Each leaf
-//! is required to be Writeable (which implements Hashed). Tree roots can be
+//! implements `PMMRable` so it can be hashed with its index. Tree roots can be
 //! trivially and efficiently calculated without materializing the full tree.
 //! The underlying Hashes are stored in a Backend implementation that can
 //! either be a simple Vec or a database.

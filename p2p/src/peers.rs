@@ -26,9 +26,9 @@ use mwc_crates::rand::prelude::*;
 
 use crate::msg::PeerAddrs;
 use crate::peer::Peer;
-use crate::store::{PeerData, PeerStore, State};
+use crate::store::{PeerData, PeerDataStore, PeerState};
 use crate::types::{
-	BroadcastError, Capabilities, ChainAdapter, Error, NetAdapter, P2PConfig, PeerAddr,
+	BroadcastError, Capabilities, Error, NetAdapter, P2PChainAdapter, P2PConfig, PeerAddr,
 	PeerAdvertised, PeerInfo, ReasonForBan, MAX_PEER_ADDRS,
 };
 use mwc_chain;
@@ -126,14 +126,14 @@ impl PeerCleanupSummary {
 }
 
 pub struct Peers {
-	pub adapter: Arc<dyn ChainAdapter>,
-	store: PeerStore,
+	pub adapter: Arc<dyn P2PChainAdapter>,
+	store: PeerDataStore,
 	peers: RecursiveRwLock<HashMap<PeerAddr, Arc<Peer>>>,
 	last_outbound_eviction: Mutex<Instant>,
 	config: P2PConfig,
 	// Peers removed from the live map but whose connection threads still need
 	// to be joined. Holding them here preserves the StopHandle until the reader
-	// thread drops its Codec and any Tor read-half active object.
+	// thread drops its NetworkCodec and any Tor read-half active object.
 	stopped_peers: Mutex<Vec<Arc<Peer>>>,
 	sync_state: Arc<NodeSyncStatus>,
 	sync_peer_requirements: RecursiveRwLock<SyncPeerRequirements>,
@@ -144,8 +144,8 @@ pub struct Peers {
 
 impl Peers {
 	pub fn new(
-		store: PeerStore,
-		adapter: Arc<dyn ChainAdapter>,
+		store: PeerDataStore,
+		adapter: Arc<dyn P2PChainAdapter>,
 		config: &P2PConfig,
 		sync_state: Arc<NodeSyncStatus>,
 	) -> Peers {
@@ -211,7 +211,7 @@ impl Peers {
 			addr: pi.addr.clone(),
 			capabilities: pi.capabilities,
 			user_agent: pi.user_agent.clone(),
-			flags: State::Healthy,
+			flags: PeerState::Healthy,
 			last_banned: 0,
 			ban_reason: ReasonForBan::None,
 			last_connected: Utc::now().timestamp(),
@@ -219,7 +219,7 @@ impl Peers {
 		};
 		info!("Adding newly connected Healthy peer {}.", peer_data.addr);
 		{
-			// Scope for peers vector lock - dont hold the peers lock while adding to lmdb
+			// Release the peers lock before writing to MDBX.
 			let mut peers = self.peers.write();
 			if peers.contains_key(&peer_data.addr) {
 				return Err(Error::ConnectionClose(format!(
@@ -281,7 +281,7 @@ impl Peers {
 				addr: peer.addr,
 				capabilities: peer.capabilities,
 				user_agent: peer.user_agent,
-				flags: State::Banned,
+				flags: PeerState::Banned,
 				last_banned: Utc::now().timestamp(),
 				ban_reason,
 				last_connected: peer.last_connected,
@@ -291,7 +291,7 @@ impl Peers {
 				addr: addr.clone(),
 				capabilities: Capabilities::UNKNOWN,
 				user_agent: "".to_string(),
-				flags: State::Banned,
+				flags: PeerState::Banned,
 				last_banned: Utc::now().timestamp(),
 				ban_reason,
 				// A failed first handshake is not a successful connection. Keep this
@@ -444,7 +444,7 @@ impl Peers {
 
 	pub fn is_banned(&self, peer_addr: &PeerAddr) -> Result<bool, Error> {
 		match self.store.get_peer(peer_addr) {
-			Ok(peer) => Ok(peer.flags == State::Banned),
+			Ok(peer) => Ok(peer.flags == PeerState::Banned),
 			Err(e) if e.store_error_is_not_found() => Ok(false),
 			Err(e) => Err(e.into()),
 		}
@@ -496,8 +496,8 @@ impl Peers {
 		// does not verify it is still Banned, so a concurrent ban can be
 		// overwritten by this unban. Peer ban state is local connection policy,
 		// not consensus-critical state, so this narrow race is acceptable here.
-		if peer.flags == State::Banned {
-			self.update_state(peer_addr, State::Healthy)
+		if peer.flags == PeerState::Banned {
+			self.update_state(peer_addr, PeerState::Healthy)
 		} else {
 			Err(Error::PeerNotBanned)
 		}
@@ -706,7 +706,7 @@ impl Peers {
 	}
 
 	/// Find peers in store (not necessarily connected) and return their data
-	pub fn find_peers(&self, state: State, cap: Capabilities) -> Result<Vec<PeerData>, Error> {
+	pub fn find_peers(&self, state: PeerState, cap: Capabilities) -> Result<Vec<PeerData>, Error> {
 		self.store.find_peers(state, cap).map_err(From::from)
 	}
 
@@ -717,7 +717,7 @@ impl Peers {
 		cap: Capabilities,
 		eligible: impl Fn(&PeerAddr) -> bool,
 	) -> Result<Vec<PeerData>, Error> {
-		let mut candidates = self.find_peers(State::Healthy, cap)?;
+		let mut candidates = self.find_peers(PeerState::Healthy, cap)?;
 		candidates.retain(|peer| eligible(&peer.addr));
 		if candidates
 			.iter()
@@ -761,7 +761,7 @@ impl Peers {
 	}
 
 	/// Updates the state of a peer in store
-	pub fn update_state(&self, peer_addr: &PeerAddr, new_state: State) -> Result<(), Error> {
+	pub fn update_state(&self, peer_addr: &PeerAddr, new_state: PeerState) -> Result<(), Error> {
 		self.store
 			.update_state(peer_addr, new_state)
 			.map_err(From::from)
@@ -777,8 +777,8 @@ impl Peers {
 		// Peer state is local connection policy rather than consensus-critical state,
 		// so this narrow race is accepted to keep the peer-store API simple.
 		for peer in self.all_peer_data(Capabilities::UNKNOWN)? {
-			if peer.flags == State::Defunct && peer.last_connected >= connection_time_limit {
-				if let Err(e) = self.update_state(&peer.addr, State::Healthy) {
+			if peer.flags == PeerState::Defunct && peer.last_connected >= connection_time_limit {
+				if let Err(e) = self.update_state(&peer.addr, PeerState::Healthy) {
 					error!(
 						"failed to restore peer {} from Defunct to Healthy: {}",
 						peer.addr, e
@@ -808,7 +808,7 @@ impl Peers {
 
 	fn update_removed_peer_state(&self, peer: &Peer) -> Result<(), Error> {
 		if peer.is_defunct() {
-			self.update_state(&peer.get_info().addr, State::Defunct)
+			self.update_state(&peer.get_info().addr, PeerState::Defunct)
 		} else {
 			self.update_stop_healthy_state(&peer.get_info().addr)
 		}
@@ -892,16 +892,16 @@ impl Peers {
 			let reason = if peer.is_banned() {
 				info!("clean_peers {:?}, peer banned", peer.get_info().addr);
 				Some(CleanupReason::Unhealthy)
-			} else if score == State::Banned {
+			} else if score == PeerState::Banned {
 				if let Err(e) = self.add_banned(addr.clone(), ReasonForBan::BadRequest, &comment) {
 					error!("Failed to persist tracker ban for {}: {}", addr, e);
 					summary.record_persistence_failure(e);
 				}
 				peer.set_banned();
 				Some(CleanupReason::Unhealthy)
-			} else if peer.is_defunct() || score == State::Defunct {
+			} else if peer.is_defunct() || score == PeerState::Defunct {
 				info!("clean_peers {}, peer defunct: {}", addr, comment);
-				if let Err(e) = self.update_state(&peer.get_info().addr, State::Defunct) {
+				if let Err(e) = self.update_state(&peer.get_info().addr, PeerState::Defunct) {
 					error!(
 						"failed to mark peer {} defunct: {}",
 						peer.get_info().addr,
@@ -975,7 +975,7 @@ impl Peers {
 						dead_ping,
 						stuck_outbound
 					);
-					if let Err(e) = self.update_state(&peer.get_info().addr, State::Defunct) {
+					if let Err(e) = self.update_state(&peer.get_info().addr, PeerState::Defunct) {
 						error!(
 							"failed to mark peer {} defunct: {}",
 							peer.get_info().addr,
@@ -1239,7 +1239,7 @@ impl Peers {
 				chrono::LocalResult::Single(last_connected) => {
 					let diff = now - last_connected;
 					// global::PEER_EXPIRATION_REMOVE_TIME as i64 is saf because it is a small contant
-					let should_remove = peer.flags == State::Defunct
+					let should_remove = peer.flags == PeerState::Defunct
 						&& diff > Duration::seconds(global::PEER_EXPIRATION_REMOVE_TIME as i64);
 					should_remove
 				}
@@ -1422,7 +1422,7 @@ impl Peers {
 	}
 }
 
-impl ChainAdapter for Peers {
+impl P2PChainAdapter for Peers {
 	fn get_head(&self) -> Result<core::BlockHeader, mwc_chain::Error> {
 		self.adapter.get_head()
 	}
@@ -1699,7 +1699,7 @@ impl NetAdapter for Peers {
 	/// addresses.
 	fn find_peer_addrs(&self, capab: Capabilities) -> Result<Vec<PeerAddr>, Error> {
 		let peers: Vec<PeerData> = self
-			.find_peers(State::Healthy, capab)?
+			.find_peers(PeerState::Healthy, capab)?
 			.into_iter()
 			.filter(|p| p.last_connected > 0) // we want to return peers that this node was used at least once. We don't want spread falsed Healthy peers
 			.take(MAX_PEER_ADDRS as usize)
@@ -1752,7 +1752,7 @@ impl NetAdapter for Peers {
 					addr: pa,
 					capabilities: Capabilities::UNKNOWN,
 					user_agent: "".to_string(),
-					flags: State::Healthy,
+					flags: PeerState::Healthy,
 					last_banned: 0,
 					ban_reason: ReasonForBan::None,
 					// Gossip-only peers are stored as Healthy so the seed
@@ -1937,7 +1937,7 @@ mod tests {
 		)))
 	}
 
-	fn test_peer_data(i: usize, flags: State, last_connected: i64) -> PeerData {
+	fn test_peer_data(i: usize, flags: PeerState, last_connected: i64) -> PeerData {
 		PeerData {
 			addr: test_source_addr(i),
 			capabilities: Capabilities::UNKNOWN,
@@ -1961,7 +1961,7 @@ mod tests {
 			Capabilities::BLOCK_HIST | Capabilities::HEADER_HIST,
 		] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let status = Arc::new(NodeSyncStatus::new(false));
 			status.update_status(SyncStatus::NoSync).unwrap();
 			let peers = Peers::new(
@@ -1970,12 +1970,12 @@ mod tests {
 				&P2PConfig::default(),
 				status,
 			);
-			let mut extra = test_peer_data(1, State::Healthy, 1);
+			let mut extra = test_peer_data(1, PeerState::Healthy, 1);
 			extra.capabilities = stage | Capabilities::BLOCK_EXTRA;
-			let mut legacy = test_peer_data(2, State::Healthy, 2);
+			let mut legacy = test_peer_data(2, PeerState::Healthy, 2);
 			legacy.capabilities = stage;
-			let unknown = test_peer_data(3, State::Healthy, 0);
-			let mut banned = test_peer_data(4, State::Banned, 4);
+			let unknown = test_peer_data(3, PeerState::Healthy, 0);
+			let mut banned = test_peer_data(4, PeerState::Banned, 4);
 			banned.capabilities = extra.capabilities;
 			peers
 				.save_peers(vec![extra.clone(), legacy.clone(), unknown.clone(), banned])
@@ -1998,7 +1998,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
 		let peers = Peers::new(
@@ -2016,7 +2016,7 @@ mod tests {
 
 		assert!(peers.is_banned(&addr).unwrap());
 		let stored = peers.get_peer(&addr).unwrap();
-		assert_eq!(stored.flags, State::Banned);
+		assert_eq!(stored.flags, PeerState::Banned);
 		assert_eq!(stored.ban_reason, ReasonForBan::BadBlock);
 		assert_eq!(stored.last_connected, 0);
 
@@ -2032,7 +2032,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
 		let peers = Peers::new(
@@ -2042,10 +2042,10 @@ mod tests {
 			status,
 		);
 
-		let old_defunct = test_peer_data(1, State::Defunct, 99);
-		let cutoff_defunct = test_peer_data(2, State::Defunct, 100);
-		let newer_defunct = test_peer_data(3, State::Defunct, 101);
-		let healthy = test_peer_data(4, State::Healthy, 101);
+		let old_defunct = test_peer_data(1, PeerState::Defunct, 99);
+		let cutoff_defunct = test_peer_data(2, PeerState::Defunct, 100);
+		let newer_defunct = test_peer_data(3, PeerState::Defunct, 101);
+		let healthy = test_peer_data(4, PeerState::Healthy, 101);
 
 		peers
 			.save_peers(vec![
@@ -2060,17 +2060,20 @@ mod tests {
 
 		assert_eq!(
 			peers.get_peer(&old_defunct.addr).unwrap().flags,
-			State::Defunct
+			PeerState::Defunct
 		);
 		assert_eq!(
 			peers.get_peer(&cutoff_defunct.addr).unwrap().flags,
-			State::Healthy
+			PeerState::Healthy
 		);
 		assert_eq!(
 			peers.get_peer(&newer_defunct.addr).unwrap().flags,
-			State::Healthy
+			PeerState::Healthy
 		);
-		assert_eq!(peers.get_peer(&healthy.addr).unwrap().flags, State::Healthy);
+		assert_eq!(
+			peers.get_peer(&healthy.addr).unwrap().flags,
+			PeerState::Healthy
+		);
 	}
 
 	#[test]
@@ -2078,7 +2081,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
 		let peers = Peers::new(

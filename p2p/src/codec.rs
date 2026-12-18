@@ -28,22 +28,20 @@ use crate::types::{Error, MAX_BLOCK_HEADERS};
 use mwc_core::core::block::{BlockHeader, UntrustedBlockHeader};
 use mwc_core::global::header_size_bytes;
 use mwc_core::ser::Reader;
-use mwc_core::ser::{BufReader, ProtocolVersion, Readable};
+use mwc_core::ser::{BufferedNetworkReader, NetworkReadable, ProtocolVersion};
 use mwc_crates::bytes::{Buf, Bytes, BytesMut};
 use std::cmp::min;
 use std::convert::TryFrom;
 use std::io::{self, Read};
 use std::mem;
 use std::time::{Duration, Instant};
-use MsgHeaderWrapper::*;
-use State::*;
 
 const HEADER_IO_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const BODY_IO_TIMEOUT: Duration = Duration::from_millis(60000);
 const HEADER_BATCH_SIZE: usize = 32;
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
-enum State {
+enum DecodeState {
 	None,
 	Header(MsgHeaderWrapper),
 	BlockHeaders {
@@ -53,27 +51,27 @@ enum State {
 	},
 }
 
-impl State {
+impl DecodeState {
 	fn _is_none(&self) -> bool {
 		match self {
-			State::None => true,
+			DecodeState::None => true,
 			_ => false,
 		}
 	}
 }
 
-pub struct Codec {
+pub struct NetworkCodec {
 	pub version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
 	stream: TcpDataReadHalfStream,
 	buffer: BytesMut,
-	state: State,
+	state: DecodeState,
 	bytes_read: usize,
 	body_deadline: Option<Instant>,
 }
 
-impl Codec {
+impl NetworkCodec {
 	pub fn new(
 		version: ProtocolVersion,
 		context_id: u32,
@@ -86,7 +84,7 @@ impl Codec {
 			block_extra,
 			stream,
 			buffer: BytesMut::with_capacity(8 * 1024),
-			state: None,
+			state: DecodeState::None,
 			bytes_read: 0,
 			body_deadline: Option::None,
 		}
@@ -99,7 +97,7 @@ impl Codec {
 
 	pub fn is_none_state(&self) -> bool {
 		match self.state {
-			None => true,
+			DecodeState::None => true,
 			_ => false,
 		}
 	}
@@ -111,14 +109,14 @@ impl Codec {
 	/// Length of the next item we are expecting, could be msg header, body, block header or attachment chunk
 	fn next_len(&self) -> Result<usize, Error> {
 		match &self.state {
-			None => Ok(MsgHeader::LEN),
-			Header(Known(h)) if h.msg_type == Type::Headers => {
+			DecodeState::None => Ok(MsgHeader::LEN),
+			DecodeState::Header(MsgHeaderWrapper::Known(h)) if h.msg_type == Type::Headers => {
 				// If we are receiving a list of headers, read off the item count first
 				Ok(min(h.msg_len, 2))
 			}
-			Header(Known(header)) => Ok(header.msg_len),
-			Header(Unknown(len, _)) => Ok(*len),
-			BlockHeaders { bytes_left, .. } => {
+			DecodeState::Header(MsgHeaderWrapper::Known(header)) => Ok(header.msg_len),
+			DecodeState::Header(MsgHeaderWrapper::Unknown(len, _)) => Ok(*len),
+			DecodeState::BlockHeaders { bytes_left, .. } => {
 				// The header length varies with the number of edge bits. Therefore we overestimate
 				// its size and only actually read the bytes we need
 				Ok(min(*bytes_left, header_size_bytes(self.context_id, 63)))
@@ -133,7 +131,7 @@ impl Codec {
 	}
 
 	fn read_deadline(&mut self) -> Instant {
-		if matches!(&self.state, State::None) {
+		if matches!(&self.state, DecodeState::None) {
 			Instant::now() + HEADER_IO_TIMEOUT
 		} else {
 			*self
@@ -177,7 +175,7 @@ impl Codec {
 					self.buffer.extend_from_slice(&read_buf[..read]);
 					self.bytes_read = self.bytes_read.checked_add(read).ok_or_else(|| {
 						Error::DataOverflow(format!(
-							"Codec::read_inner, bytes_read={} read={}",
+							"NetworkCodec::read_inner, bytes_read={} read={}",
 							self.bytes_read, read
 						))
 					})?;
@@ -195,20 +193,24 @@ impl Codec {
 			let next_len = self.next_len()?;
 			self.read_until_buffered(next_len)?;
 			match &mut self.state {
-				None => {
+				DecodeState::None => {
 					// Parse header and keep reading
 					let mut raw = self.buffer.split_to(next_len).freeze();
-					let mut reader =
-						BufReader::new(&mut raw, self.version, self.context_id, self.block_extra);
-					let header = MsgHeaderWrapper::read(&mut reader)?;
-					self.state = Header(header);
+					let mut reader = BufferedNetworkReader::new(
+						&mut raw,
+						self.version,
+						self.context_id,
+						self.block_extra,
+					);
+					let header = MsgHeaderWrapper::read_network(&mut reader)?;
+					self.state = DecodeState::Header(header);
 				}
-				Header(Known(header)) => {
+				DecodeState::Header(MsgHeaderWrapper::Known(header)) => {
 					let mut raw = self.buffer.split_to(next_len).freeze();
 					if header.msg_type == Type::Headers {
 						// Special consideration for a list of headers, as we want to verify and process
 						// them as they come in instead of only after the full list has been received
-						let mut reader = BufReader::new(
+						let mut reader = BufferedNetworkReader::new(
 							&mut raw,
 							self.version,
 							self.context_id,
@@ -225,10 +227,10 @@ impl Codec {
 						if items_left == 0 {
 							return Err(Error::BadMessage("Empty headers message".into()));
 						}
-						self.state = BlockHeaders {
+						self.state = DecodeState::BlockHeaders {
 							bytes_left: header.msg_len.checked_sub(2).ok_or_else(|| {
 								Error::DataOverflow(format!(
-									"Codec::read_inner, msg_len={}",
+									"NetworkCodec::read_inner, msg_len={}",
 									header.msg_len
 								))
 							})?,
@@ -237,34 +239,34 @@ impl Codec {
 						};
 					} else {
 						// Return full message
-						let msg = decode_message(
+						let msg = decode_network_message(
 							header,
 							&mut raw,
 							self.version,
 							self.context_id,
 							self.block_extra,
 						);
-						self.state = None;
+						self.state = DecodeState::None;
 						self.body_deadline = Option::None;
 						return msg;
 					}
 				}
-				Header(Unknown(_, msg_type)) => {
+				DecodeState::Header(MsgHeaderWrapper::Unknown(_, msg_type)) => {
 					// Discard body and return
 					let msg_type = *msg_type;
 					self.buffer.advance(next_len);
-					self.state = None;
+					self.state = DecodeState::None;
 					self.body_deadline = Option::None;
 					return Ok(Message::Unknown(msg_type));
 				}
-				BlockHeaders {
+				DecodeState::BlockHeaders {
 					bytes_left,
 					items_left,
 					headers,
 				} => {
 					if *bytes_left == 0 {
 						let items_left = *items_left;
-						self.state = None;
+						self.state = DecodeState::None;
 						self.body_deadline = Option::None;
 						if items_left > 0 {
 							return Err(Error::BadMessage("Headers read error".into()));
@@ -275,16 +277,16 @@ impl Codec {
 						}));
 					}
 
-					let mut reader = BufReader::new(
+					let mut reader = BufferedNetworkReader::new(
 						&mut self.buffer,
 						self.version,
 						self.context_id,
 						self.block_extra,
 					);
-					let header: UntrustedBlockHeader = reader.body()?;
+					let header: UntrustedBlockHeader = reader.read_network_body()?;
 					let bytes_read = usize::try_from(reader.bytes_read()).map_err(|_| {
 						Error::DataOverflow(format!(
-							"Codec::read_inner, bytes_read={}",
+							"NetworkCodec::read_inner, bytes_read={}",
 							reader.bytes_read()
 						))
 					})?;
@@ -292,7 +294,7 @@ impl Codec {
 					*bytes_left = bytes_left.saturating_sub(bytes_read);
 					*items_left = items_left.checked_sub(1).ok_or_else(|| {
 						Error::DataOverflow(format!(
-							"Codec::read_inner, items_left={}",
+							"NetworkCodec::read_inner, items_left={}",
 							*items_left
 						))
 					})?;
@@ -302,7 +304,7 @@ impl Codec {
 						mem::swap(headers, &mut h);
 						if remaining == 0 {
 							let bytes_left = *bytes_left;
-							self.state = None;
+							self.state = DecodeState::None;
 							self.body_deadline = Option::None;
 							if bytes_left > 0 {
 								return Err(Error::BadMessage("Headers read error".into()));
@@ -326,7 +328,7 @@ impl Codec {
 }
 
 // TODO: replace with a macro?
-fn decode_message(
+fn decode_network_message(
 	header: &MsgHeader,
 	body: &mut Bytes,
 	version: ProtocolVersion,
@@ -335,40 +337,56 @@ fn decode_message(
 ) -> Result<Message, Error> {
 	// The handshake selects one wire format for this connection. Never retry
 	// another decoder after a missing opening or any other malformed body.
-	let mut msg = BufReader::new(body, version, context_id, block_extra);
+	let mut msg = BufferedNetworkReader::new(body, version, context_id, block_extra);
 	let c = match header.msg_type {
-		Type::Ping => Message::Ping(msg.body_full()?),
-		Type::Pong => Message::Pong(msg.body_full()?),
-		Type::BanReason => Message::BanReason(msg.body_full()?),
-		Type::TransactionKernel => Message::TransactionKernel(msg.body_full()?),
-		Type::GetTransaction => Message::GetTransaction(msg.body_full()?),
-		Type::Transaction => Message::Transaction(msg.body_full()?),
-		Type::StemTransaction => Message::StemTransaction(msg.body_full()?),
-		Type::GetBlock => Message::GetBlock(msg.body_full()?),
-		Type::Block => Message::Block(msg.body_full()?),
-		Type::GetCompactBlock => Message::GetCompactBlock(msg.body_full()?),
-		Type::CompactBlock => Message::CompactBlock(msg.body_full()?),
-		Type::GetHeaders => Message::GetHeaders(msg.body_full()?),
-		Type::Header => Message::Header(msg.body_full()?),
-		Type::GetPeerAddrs => Message::GetPeerAddrs(msg.body_full()?),
-		Type::PeerAddrs => Message::PeerAddrs(msg.body_full()?),
-		Type::TxHashSetRequest => Message::TxHashSetRequest(msg.body_full()?),
-		Type::TxHashSetArchive => Message::TxHashSetArchive(msg.body_full()?),
-		Type::GetHeadersHashesSegment => Message::GetHeadersHashesSegment(msg.body_full()?),
-		Type::OutputHeadersHashesSegment => Message::OutputHeadersHashesSegment(msg.body_full()?),
-		Type::GetOutputBitmapSegment => Message::GetOutputBitmapSegment(msg.body_full()?),
-		Type::OutputBitmapSegment => Message::OutputBitmapSegment(msg.body_full()?),
-		Type::StartPibdSyncRequest => Message::StartPibdSyncRequest(msg.body_full()?),
-		Type::StartHeadersHashRequest => Message::StartHeadersHashRequest(msg.body_full()?),
-		Type::StartHeadersHashResponse => Message::StartHeadersHashResponse(msg.body_full()?),
-		Type::PibdSyncState => Message::PibdSyncState(msg.body_full()?),
-		Type::GetOutputSegment => Message::GetOutputSegment(msg.body_full()?),
-		Type::OutputSegment => Message::OutputSegment(msg.body_full()?),
-		Type::GetRangeProofSegment => Message::GetRangeProofSegment(msg.body_full()?),
-		Type::RangeProofSegment => Message::RangeProofSegment(msg.body_full()?),
-		Type::GetKernelSegment => Message::GetKernelSegment(msg.body_full()?),
-		Type::KernelSegment => Message::KernelSegment(msg.body_full()?),
-		Type::HasAnotherArchiveHeader => Message::HasAnotherArchiveHeader(msg.body_full()?),
+		Type::Ping => Message::Ping(msg.read_network_body_strict()?),
+		Type::Pong => Message::Pong(msg.read_network_body_strict()?),
+		Type::BanReason => Message::BanReason(msg.read_network_body_strict()?),
+		Type::TransactionKernel => Message::TransactionKernel(msg.read_network_body_strict()?),
+		Type::GetTransaction => Message::GetTransaction(msg.read_network_body_strict()?),
+		Type::Transaction => Message::Transaction(msg.read_network_body_strict()?),
+		Type::StemTransaction => Message::StemTransaction(msg.read_network_body_strict()?),
+		Type::GetBlock => Message::GetBlock(msg.read_network_body_strict()?),
+		Type::Block => Message::Block(msg.read_network_body_strict()?),
+		Type::GetCompactBlock => Message::GetCompactBlock(msg.read_network_body_strict()?),
+		Type::CompactBlock => Message::CompactBlock(msg.read_network_body_strict()?),
+		Type::GetHeaders => Message::GetHeaders(msg.read_network_body_strict()?),
+		Type::Header => Message::Header(msg.read_network_body_strict()?),
+		Type::GetPeerAddrs => Message::GetPeerAddrs(msg.read_network_body_strict()?),
+		Type::PeerAddrs => Message::PeerAddrs(msg.read_network_body_strict()?),
+		Type::TxHashSetRequest => Message::TxHashSetRequest(msg.read_network_body_strict()?),
+		Type::TxHashSetArchive => Message::TxHashSetArchive(msg.read_network_body_strict()?),
+		Type::GetHeadersHashesSegment => {
+			Message::GetHeadersHashesSegment(msg.read_network_body_strict()?)
+		}
+		Type::OutputHeadersHashesSegment => {
+			Message::OutputHeadersHashesSegment(msg.read_network_body_strict()?)
+		}
+		Type::GetOutputBitmapSegment => {
+			Message::GetOutputBitmapSegment(msg.read_network_body_strict()?)
+		}
+		Type::OutputBitmapSegment => Message::OutputBitmapSegment(msg.read_network_body_strict()?),
+		Type::StartPibdSyncRequest => {
+			Message::StartPibdSyncRequest(msg.read_network_body_strict()?)
+		}
+		Type::StartHeadersHashRequest => {
+			Message::StartHeadersHashRequest(msg.read_network_body_strict()?)
+		}
+		Type::StartHeadersHashResponse => {
+			Message::StartHeadersHashResponse(msg.read_network_body_strict()?)
+		}
+		Type::PibdSyncState => Message::PibdSyncState(msg.read_network_body_strict()?),
+		Type::GetOutputSegment => Message::GetOutputSegment(msg.read_network_body_strict()?),
+		Type::OutputSegment => Message::OutputSegment(msg.read_network_body_strict()?),
+		Type::GetRangeProofSegment => {
+			Message::GetRangeProofSegment(msg.read_network_body_strict()?)
+		}
+		Type::RangeProofSegment => Message::RangeProofSegment(msg.read_network_body_strict()?),
+		Type::GetKernelSegment => Message::GetKernelSegment(msg.read_network_body_strict()?),
+		Type::KernelSegment => Message::KernelSegment(msg.read_network_body_strict()?),
+		Type::HasAnotherArchiveHeader => {
+			Message::HasAnotherArchiveHeader(msg.read_network_body_strict()?)
+		}
 		Type::Error | Type::Hand | Type::Shake | Type::Headers => {
 			return Err(Error::UnexpectedMessage(format!(
 				"get message with type {:?} (code {})",
@@ -376,7 +394,7 @@ fn decode_message(
 			)));
 		}
 		// Note, Type::TorAddress is depricated and will be ignored. Keeping here for backward compatibility
-		Type::TorAddress => Message::TorAddress(msg.body_full()?),
+		Type::TorAddress => Message::TorAddress(msg.read_network_body_strict()?),
 	};
 	Ok(c)
 }
@@ -388,11 +406,11 @@ mod tests {
 	use crate::tor::tcp_data_stream::TcpDataStream;
 	use mwc_core::global::{self, ChainTypes};
 	use mwc_core::pow::Difficulty;
-	use mwc_core::ser::{self, BinWriter, Writeable, Writer};
+	use mwc_core::ser::{self, BinNetworkWriter, NetworkWriteable, Writer};
 	use mwc_crates::tokio::io::AsyncWriteExt;
 	use mwc_crates::tokio::net::{TcpListener, TcpStream};
 
-	fn codec_with_input(bytes: Vec<u8>) -> Codec {
+	fn codec_with_input(bytes: Vec<u8>) -> NetworkCodec {
 		let async_rt = mwc_util::global_runtime().unwrap();
 		let (mut client, server) = async_rt.block_on(async {
 			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -405,7 +423,7 @@ mod tests {
 
 		let stream = TcpDataStream::from_tcp(server);
 		let (reader, _) = stream.split().unwrap();
-		Codec::new(ProtocolVersion::local(), 0, false, reader)
+		NetworkCodec::new(ProtocolVersion::local(), 0, false, reader)
 	}
 
 	fn setup() {
@@ -419,42 +437,45 @@ mod tests {
 			height: 42,
 		};
 		let mut bytes = Vec::new();
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
-		ping.write(&mut writer).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		ping.write_network(&mut writer).unwrap();
 		bytes
 	}
 
 	fn headers_message_with_count_only(count: u16) -> Vec<u8> {
 		let header = MsgHeader::new(0, Type::Headers, 2);
-		let mut bytes = ser::ser_vec(0, &header, ProtocolVersion::local(), true).unwrap();
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		let mut bytes =
+			ser::serialize_network_vec(0, &header, ProtocolVersion::local(), true).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
 		writer.write_u16(count).unwrap();
 		bytes
 	}
 
 	fn headers_message_with_len_and_count(msg_len: usize, count: u16) -> Vec<u8> {
 		let header = MsgHeader::new(0, Type::Headers, msg_len);
-		let mut bytes = ser::ser_vec(0, &header, ProtocolVersion::local(), true).unwrap();
-		let mut writer = BinWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		let mut bytes =
+			ser::serialize_network_vec(0, &header, ProtocolVersion::local(), true).unwrap();
+		let mut writer = BinNetworkWriter::new(&mut bytes, ProtocolVersion::local(), 0, true);
 		writer.write_u16(count).unwrap();
 		bytes
 	}
 
 	fn partial_header_bytes() -> Vec<u8> {
 		let header = MsgHeader::new(0, Type::Ping, 0);
-		let mut bytes = ser::ser_vec(0, &header, ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &header, ProtocolVersion::local(), true).unwrap();
 		bytes.truncate(MsgHeader::LEN - 1);
 		bytes
 	}
 
 	#[test]
-	fn decode_message_accepts_exact_body() {
+	fn decode_network_message_accepts_exact_body() {
 		setup();
 		let bytes = ping_body();
 		let header = MsgHeader::new(0, Type::Ping, bytes.len());
 		let mut body = Bytes::from(bytes);
 
-		match decode_message(&header, &mut body, ProtocolVersion::local(), 0, false) {
+		match decode_network_message(&header, &mut body, ProtocolVersion::local(), 0, false) {
 			Ok(Message::Ping(ping)) => assert_eq!(ping.height, 42),
 			Ok(_) => panic!("expected ping message"),
 			Err(err) => panic!("expected successful ping decode, got {:?}", err),
@@ -462,14 +483,14 @@ mod tests {
 	}
 
 	#[test]
-	fn decode_message_rejects_trailing_body_bytes() {
+	fn decode_network_message_rejects_trailing_body_bytes() {
 		setup();
 		let mut bytes = ping_body();
 		bytes.push(0);
 		let header = MsgHeader::new(0, Type::Ping, bytes.len());
 		let mut body = Bytes::from(bytes);
 
-		match decode_message(&header, &mut body, ProtocolVersion::local(), 0, false) {
+		match decode_network_message(&header, &mut body, ProtocolVersion::local(), 0, false) {
 			Err(Error::Serialization(ser::Error::CorruptedData(msg))) => {
 				assert!(msg.contains("Trailing bytes"), "{}", msg);
 			}
@@ -516,7 +537,7 @@ mod tests {
 			let version = ProtocolVersion::local();
 			let mut legacy_block = Vec::new();
 			block
-				.write(&mut BinWriter::new(
+				.write_network(&mut BinNetworkWriter::new(
 					&mut legacy_block,
 					version,
 					context_id,
@@ -525,7 +546,7 @@ mod tests {
 				.unwrap();
 			let mut legacy_compact = Vec::new();
 			compact
-				.write(&mut BinWriter::new(
+				.write_network(&mut BinNetworkWriter::new(
 					&mut legacy_compact,
 					version,
 					context_id,
@@ -536,12 +557,12 @@ mod tests {
 				(
 					Type::Block,
 					legacy_block,
-					ser::ser_vec(context_id, block, version, true).unwrap(),
+					ser::serialize_network_vec(context_id, block, version, true).unwrap(),
 				),
 				(
 					Type::CompactBlock,
 					legacy_compact,
-					ser::ser_vec(context_id, &compact, version, true).unwrap(),
+					ser::serialize_network_vec(context_id, &compact, version, true).unwrap(),
 				),
 			]
 		}
@@ -554,7 +575,7 @@ mod tests {
 		) -> Result<Option<Opening>, Error> {
 			let header = MsgHeader::new(context_id, msg_type, bytes.len());
 			let mut body = Bytes::from(bytes);
-			match decode_message(
+			match decode_network_message(
 				&header,
 				&mut body,
 				ProtocolVersion::local(),

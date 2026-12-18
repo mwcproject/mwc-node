@@ -18,12 +18,7 @@
 
 use mwc_crates::cursive;
 use mwc_crates::cursive::direction::Orientation;
-use mwc_crates::cursive::theme::BaseColor::{Black, Blue, Cyan, White};
-use mwc_crates::cursive::theme::Color::Dark;
-use mwc_crates::cursive::theme::PaletteColor::{
-	Background, Highlight, HighlightInactive, Primary, Shadow, View,
-};
-use mwc_crates::cursive::theme::{BaseColor, BorderStyle, Color, Theme};
+use mwc_crates::cursive::theme::{BaseColor, BorderStyle, Color, PaletteColor, Theme};
 use mwc_crates::cursive::traits::{Nameable, Resizable};
 use mwc_crates::cursive::utils::markup::StyledString;
 use mwc_crates::cursive::views::{
@@ -53,12 +48,12 @@ pub struct UI {
 fn modify_theme(theme: &mut Theme) {
 	theme.shadow = false;
 	theme.borders = BorderStyle::Simple;
-	theme.palette[Background] = Dark(Black);
-	theme.palette[Shadow] = Dark(Black);
-	theme.palette[View] = Dark(Black);
-	theme.palette[Primary] = Dark(White);
-	theme.palette[Highlight] = Dark(Cyan);
-	theme.palette[HighlightInactive] = Dark(Blue);
+	theme.palette[PaletteColor::Background] = Color::Dark(BaseColor::Black);
+	theme.palette[PaletteColor::Shadow] = Color::Dark(BaseColor::Black);
+	theme.palette[PaletteColor::View] = Color::Dark(BaseColor::Black);
+	theme.palette[PaletteColor::Primary] = Color::Dark(BaseColor::White);
+	theme.palette[PaletteColor::Highlight] = Color::Dark(BaseColor::Cyan);
+	theme.palette[PaletteColor::HighlightInactive] = Color::Dark(BaseColor::Blue);
 	// also secondary, tertiary, TitlePrimary, TitleSecondary
 }
 

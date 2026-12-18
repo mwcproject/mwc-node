@@ -14,6 +14,10 @@
 // limitations under the License.
 
 //! The block chain itself, validates and accepts new blocks, handles reorgs.
+//!
+//! Use `_in_batch` when a snapshot, extension, view or block context supplies
+//! the transaction implicitly. Omit the suffix when the function takes a
+//! `Batch` argument or is a method on `Batch` itself.
 
 #![deny(non_upper_case_globals)]
 #![deny(non_camel_case_types)]
@@ -26,7 +30,6 @@ extern crate self as mwc_chain;
 
 mod chain;
 mod error;
-pub mod linked_list;
 pub mod pibd_params;
 pub mod pipe;
 pub mod store;
@@ -41,7 +44,7 @@ mod tests;
 
 pub use crate::chain::{Chain, OutputReadSnapshot};
 pub use crate::error::Error;
-pub use crate::store::ChainStore;
+pub use crate::store::ChainStateStore;
 pub use crate::types::{
 	BlockStatus, ChainAdapter, ChainHeadReset, NodeSyncStatus, Options, PibdResetMode, SyncStatus,
 	Tip, TxHashsetStateValidationStage,

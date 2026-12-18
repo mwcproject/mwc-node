@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::types::PeerAddr::Ip;
-use crate::types::PeerAddr::Onion;
 use mwc_crates::bitflags::bitflags;
 use std::convert::{From, TryFrom};
 use std::ffi::CString;
@@ -41,8 +39,10 @@ use mwc_core::core::{OutputIdentifier, Segment, SegmentIdentifier, TxKernel};
 use mwc_core::global;
 use mwc_core::global::{get_chain_type, ChainTypes};
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::{self, ProtocolVersion, Readable, Reader, Writeable, Writer};
-use mwc_core::ser_multiwrite;
+use mwc_core::ser::{
+	self, DBReadable, DBReader, DBWriteable, DBWriter, NetworkReadable, NetworkReader,
+	NetworkWriteable, NetworkWriter, ProtocolVersion, Reader, Writer,
+};
 use mwc_core::try_iter_map_vec;
 use mwc_crates::enum_primitive::{
 	enum_from_primitive, enum_from_primitive_impl, enum_from_primitive_impl_ty,
@@ -204,17 +204,14 @@ pub enum PeerAddr {
 	Onion(String),
 }
 
-impl Writeable for PeerAddr {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl PeerAddr {
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		match self {
-			Ip(ip) => match ip {
+			PeerAddr::Ip(ip) => match ip {
 				SocketAddr::V4(sav4) => {
-					ser_multiwrite!(
-						writer,
-						[write_u8, 0],
-						[write_fixed_bytes, &sav4.ip().octets().to_vec()],
-						[write_u16, sav4.port()]
-					);
+					writer.write_u8(0)?;
+					writer.write_fixed_bytes(&sav4.ip().octets().to_vec())?;
+					writer.write_u16(sav4.port())?;
 				}
 				SocketAddr::V6(sav6) => {
 					if sav6.flowinfo() != 0 || sav6.scope_id() != 0 {
@@ -230,7 +227,7 @@ impl Writeable for PeerAddr {
 					writer.write_u16(sav6.port())?;
 				}
 			},
-			Onion(onion) => {
+			PeerAddr::Onion(onion) => {
 				if !arti::is_valid_onion_v3(onion.as_str()) {
 					return Err(ser::Error::CorruptedData(format!(
 						"Invalid onion address string {}",
@@ -245,8 +242,20 @@ impl Writeable for PeerAddr {
 	}
 }
 
-impl Readable for PeerAddr {
-	fn read<R: Reader>(reader: &mut R) -> Result<PeerAddr, ser::Error> {
+impl NetworkWriteable for PeerAddr {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl DBWriteable for PeerAddr {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl PeerAddr {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<PeerAddr, ser::Error> {
 		match reader.read_u8()? {
 			0 => {
 				let ip = reader.read_fixed_bytes(4)?;
@@ -289,6 +298,18 @@ impl Readable for PeerAddr {
 	}
 }
 
+impl NetworkReadable for PeerAddr {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<PeerAddr, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
+impl DBReadable for PeerAddr {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<PeerAddr, ser::Error> {
+		Self::read_fields(reader)
+	}
+}
+
 impl<'de> Visitor<'de> for PeerAddrs {
 	type Value = PeerAddrs;
 
@@ -325,14 +346,14 @@ impl std::hash::Hash for PeerAddr {
 	/// If regular address then we only care about the ip and ignore the port.
 	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
 		match self {
-			Ip(ip) => {
+			PeerAddr::Ip(ip) => {
 				if ip_addr_is_loopback(ip.ip()) {
 					ip.hash(state);
 				} else {
 					ip.ip().hash(state);
 				}
 			}
-			Onion(onion) => {
+			PeerAddr::Onion(onion) => {
 				onion.hash(state);
 			}
 		}
@@ -344,8 +365,8 @@ impl PartialEq for PeerAddr {
 	/// If regular address then we only care about the ip and ignore the port.
 	fn eq(&self, other: &PeerAddr) -> bool {
 		match self {
-			Ip(ip) => match other {
-				Ip(other_ip) => {
+			PeerAddr::Ip(ip) => match other {
+				PeerAddr::Ip(other_ip) => {
 					if ip_addr_is_loopback(ip.ip()) {
 						ip == other_ip
 					} else {
@@ -354,8 +375,8 @@ impl PartialEq for PeerAddr {
 				}
 				_ => false,
 			},
-			Onion(onion) => match other {
-				Onion(other_onion) => onion == other_onion,
+			PeerAddr::Onion(onion) => match other {
+				PeerAddr::Onion(other_onion) => onion == other_onion,
 				_ => false,
 			},
 		}
@@ -475,8 +496,8 @@ fn ipv6_gossip_rejection_reason(ip: &Ipv6Addr) -> Option<&'static str> {
 impl std::fmt::Display for PeerAddr {
 	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
 		match self {
-			Ip(ip) => write!(f, "{}", ip),
-			Onion(onion) => {
+			PeerAddr::Ip(ip) => write!(f, "{}", ip),
+			PeerAddr::Onion(onion) => {
 				let onion_address = &onion.to_string();
 				write!(f, "tor://{}", onion_address)
 			}
@@ -528,8 +549,8 @@ impl PeerAddr {
 	/// for non-loopback IP addresses.
 	pub fn matches_exactly(&self, other: &PeerAddr) -> bool {
 		match (self, other) {
-			(Ip(ip), Ip(other_ip)) => ip == other_ip,
-			(Onion(onion), Onion(other_onion)) => onion == other_onion,
+			(PeerAddr::Ip(ip), PeerAddr::Ip(other_ip)) => ip == other_ip,
+			(PeerAddr::Onion(onion), PeerAddr::Onion(other_onion)) => onion == other_onion,
 			_ => false,
 		}
 	}
@@ -543,23 +564,23 @@ impl PeerAddr {
 	/// address correctness will be tightened separately.
 	pub fn as_key(&self) -> String {
 		match self {
-			Ip(ip) => {
+			PeerAddr::Ip(ip) => {
 				if ip_addr_is_loopback(ip.ip()) {
 					format!("{}", ip)
 				} else {
 					format!("{}", ip.ip())
 				}
 			}
-			Onion(onion) => format!("{}", onion),
+			PeerAddr::Onion(onion) => format!("{}", onion),
 		}
 	}
 
 	pub fn tor_address(&self) -> Result<String, Error> {
 		match self {
-			Ip(_ip) => Err(Error::Internal(
+			PeerAddr::Ip(_ip) => Err(Error::Internal(
 				"requested TOR pub key from IP address".to_string(),
 			)),
-			Onion(onion) => {
+			PeerAddr::Onion(onion) => {
 				let onion_address = if onion.ends_with(".onion") {
 					onion.clone()
 				} else {
@@ -578,8 +599,8 @@ impl PeerAddr {
 
 	pub fn is_loopback(&self) -> bool {
 		match self {
-			Ip(ip) => ip_addr_is_loopback(ip.ip()),
-			Onion(_) => {
+			PeerAddr::Ip(ip) => ip_addr_is_loopback(ip.ip()),
+			PeerAddr::Onion(_) => {
 				false // we can't detect self onion address here in any case
 			}
 		}
@@ -590,7 +611,7 @@ impl PeerAddr {
 	/// configuration can still opt into private or otherwise special addresses.
 	pub fn gossip_rejection_reason(&self) -> Option<&'static str> {
 		match self {
-			Ip(socket) => {
+			PeerAddr::Ip(socket) => {
 				if socket.port() == 0 {
 					return Some("port 0 is not connectable");
 				}
@@ -599,7 +620,7 @@ impl PeerAddr {
 					IpAddr::V6(ip) => ipv6_gossip_rejection_reason(&ip),
 				}
 			}
-			Onion(onion) => {
+			PeerAddr::Onion(onion) => {
 				if arti::is_valid_onion_v3(onion.as_str()) {
 					None
 				} else {
@@ -1168,7 +1189,7 @@ pub struct ProcessStatus {
 /// Bridge between the networking layer and the rest of the system. Handles the
 /// forwarding or querying of blocks and transactions from the network among
 /// other things.
-pub trait ChainAdapter: Sync + Send {
+pub trait P2PChainAdapter: Sync + Send {
 	/// A new connection passed the handshake and admission checks. Called without
 	/// peer-map locks, before the server starts this connection's message threads.
 	fn peer_connected(&self, _peer: &PeerInfo) {}
@@ -1364,7 +1385,7 @@ pub trait ChainAdapter: Sync + Send {
 
 /// Additional methods required by the protocol that don't need to be
 /// externally implemented.
-pub trait NetAdapter: ChainAdapter {
+pub trait NetAdapter: P2PChainAdapter {
 	/// Find good peers we know with the provided capability and return their
 	/// addresses.
 	fn find_peer_addrs(&self, capab: Capabilities) -> Result<Vec<PeerAddr>, Error>;
@@ -1520,7 +1541,7 @@ mod tests {
 			SocketAddrV6::new(Ipv6Addr::LOCALHOST, 3414, 1, 0),
 			SocketAddrV6::new(Ipv6Addr::LOCALHOST, 3414, 0, 1),
 		] {
-			match ser::ser_vec(
+			match ser::serialize_network_vec(
 				0,
 				&PeerAddr::Ip(SocketAddr::V6(addr)),
 				ProtocolVersion::local(),

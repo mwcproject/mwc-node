@@ -49,7 +49,7 @@ pub struct Version {
 /// The state of the current fork tip
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(crate = "serde")]
-pub struct Tip {
+pub struct ApiTip {
 	/// Height of the tip (max height of the fork)
 	pub height: u64,
 	// Last block pushed to the fork
@@ -60,9 +60,9 @@ pub struct Tip {
 	pub total_difficulty: u64,
 }
 
-impl Tip {
-	pub fn from_tip(tip: mwc_chain::Tip) -> Tip {
-		Tip {
+impl ApiTip {
+	pub fn from_tip(tip: mwc_chain::Tip) -> ApiTip {
+		ApiTip {
 			height: tip.height,
 			last_block_pushed: tip.last_block_h.to_hex(),
 			prev_block_to_last: tip.prev_block_h.to_hex(),
@@ -82,7 +82,7 @@ pub struct Status {
 	// The current number of connections
 	pub connections: u32,
 	// The state of the current fork Tip
-	pub tip: Tip,
+	pub tip: ApiTip,
 	// The current sync status
 	pub sync_status: String,
 	// Additional sync information
@@ -101,7 +101,7 @@ impl Status {
 			protocol_version: ser::ProtocolVersion::local().into(),
 			user_agent: mwc_p2p::msg::USER_AGENT.to_string(),
 			connections: connections,
-			tip: Tip::from_tip(current_tip),
+			tip: ApiTip::from_tip(current_tip),
 			sync_status,
 			sync_info,
 		}
@@ -117,7 +117,7 @@ pub enum OutputType {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(crate = "serde")]
-pub struct Output {
+pub struct ApiOutput {
 	/// The output commitment representing the amount
 	pub commit: PrintableCommitment,
 	/// Height of the block which contains the output
@@ -126,9 +126,9 @@ pub struct Output {
 	pub mmr_index: u64,
 }
 
-impl Output {
-	pub fn new(commit: &pedersen::Commitment, height: u64, mmr_index: u64) -> Output {
-		Output {
+impl ApiOutput {
+	pub fn new(commit: &pedersen::Commitment, height: u64, mmr_index: u64) -> ApiOutput {
+		ApiOutput {
 			commit: PrintableCommitment { commit: *commit },
 			height: height,
 			mmr_index: mmr_index,
@@ -231,7 +231,7 @@ impl OutputPrintable {
 	) -> Result<OutputPrintable, mwc_chain::Error> {
 		chain.with_output_read_snapshot(|snapshot| {
 			let (pos, merkle_proof) =
-				snapshot.get_output_status(&output.identifier(), include_merkle_proof)?;
+				snapshot.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
 			Self::from_output_snapshot(
 				output,
 				pos,
@@ -672,11 +672,11 @@ impl BlockPrintable {
 		include_merkle_proof: bool,
 	) -> Result<BlockPrintable, mwc_chain::Error> {
 		chain.with_output_read_snapshot(|snapshot| {
-			Self::from_block_snapshot(block, snapshot, include_proof, include_merkle_proof)
+			Self::from_block_in_batch(block, snapshot, include_proof, include_merkle_proof)
 		})
 	}
 
-	pub(crate) fn from_block_snapshot(
+	pub(crate) fn from_block_in_batch(
 		block: &core::Block,
 		snapshot: &mwc_chain::OutputReadSnapshot<'_>,
 		include_proof: bool,
@@ -693,8 +693,8 @@ impl BlockPrintable {
 			.outputs()
 			.iter()
 			.map(|output| {
-				let (pos, merkle_proof) =
-					snapshot.get_output_status(&output.identifier(), include_merkle_proof)?;
+				let (pos, merkle_proof) = snapshot
+					.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
 				OutputPrintable::from_output_snapshot(
 					output,
 					pos,
@@ -765,27 +765,11 @@ pub struct LocatedTxKernel {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::handlers::utils::unique_test_dir;
 	use mwc_crates::secp::{self, Secp256k1};
 	use mwc_util::secp_static;
 	use std::fs;
 	use std::sync::Arc;
-	use std::time::{SystemTime, UNIX_EPOCH};
-
-	fn unique_test_dir(test_name: &str) -> String {
-		let unique = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.unwrap()
-			.as_nanos();
-		std::env::temp_dir()
-			.join(format!(
-				"mwc_api_types_{}_{}_{}",
-				test_name,
-				std::process::id(),
-				unique
-			))
-			.to_string_lossy()
-			.into_owned()
-	}
 
 	#[test]
 	fn serialize_output_printable() {
@@ -898,7 +882,7 @@ mod test {
 	fn output_printable_current_merkle_proof_does_not_require_origin_header() {
 		mwc_core::global::set_local_chain_type(mwc_core::global::ChainTypes::Floonet);
 		mwc_core::global::set_local_nrd_enabled(false);
-		let chain_dir = unique_test_dir("current_merkle_proof_without_origin_header");
+		let chain_dir = unique_test_dir("types_current_merkle_proof_without_origin_header");
 		let _ = fs::remove_dir_all(&chain_dir);
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
 		let genesis = mwc_core::genesis::genesis_floo(&secp, 0);
@@ -936,7 +920,7 @@ mod test {
 	fn block_printable_rejects_header_context_mismatch() {
 		mwc_core::global::set_local_chain_type(mwc_core::global::ChainTypes::Floonet);
 		mwc_core::global::set_local_nrd_enabled(false);
-		let chain_dir = unique_test_dir("block_header_context_mismatch");
+		let chain_dir = unique_test_dir("types_block_header_context_mismatch");
 		let _ = fs::remove_dir_all(&chain_dir);
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
 		let genesis = mwc_core::genesis::genesis_floo(&secp, 0);
@@ -979,7 +963,7 @@ mod test {
 			 \"height\":0,\
 			 \"mmr_index\":0\
 			 }";
-		let deserialized: Output = serde_json::from_str(&hex_commit).unwrap();
+		let deserialized: ApiOutput = serde_json::from_str(&hex_commit).unwrap();
 		let serialized = serde_json::to_string(&deserialized).unwrap();
 		assert_eq!(serialized, hex_commit);
 	}

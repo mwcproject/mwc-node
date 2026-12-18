@@ -13,14 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
-
-use crate::common::TestElem;
+#[path = "../../tests/common/pmmr.rs"]
+mod test_pmmr;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr::{self, ReadablePMMR, ReadonlyPMMR, RewindablePMMR, VecBackend, PMMR};
 use mwc_core::ser::PMMRIndexHashable;
 use mwc_crates::croaring::Bitmap;
 use std::time::Instant;
+use test_pmmr::TestElem;
 
 #[test]
 fn some_peak_map() {

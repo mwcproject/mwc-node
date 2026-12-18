@@ -83,11 +83,9 @@ impl Latency {
 	}
 }
 
-/// Remind: don't mix up this 'State' with that 'State' in p2p/src/store.rs,
-///   which has different 3 states: {Healthy, Banned, Defunct}.
-///   For example: 'Disconnected' state here could still be 'Healthy' and could reconnect in next loop.
+/// Status of this connection. The persisted [`crate::PeerState`] determines whether to retry a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
+pub enum ConnectionState {
 	Connected,
 	Banned,
 	Defunct,
@@ -134,7 +132,7 @@ struct RequestInfo {
 }
 
 pub struct Tracker {
-	state: State,
+	state: ConnectionState,
 
 	// Bytes we've sent.
 	sent_bytes: RateCounter,
@@ -159,7 +157,7 @@ pub struct Tracker {
 impl Tracker {
 	pub fn new() -> Self {
 		Tracker {
-			state: State::Connected,
+			state: ConnectionState::Connected,
 			received_bytes: RateCounter::new(),
 			sent_bytes: RateCounter::new(),
 			latency_ping: Latency::new(),
@@ -179,11 +177,11 @@ impl Tracker {
 		self.received_by_hash.contains(hash)
 	}
 
-	pub fn get_state(&self) -> State {
+	pub fn get_state(&self) -> ConnectionState {
 		self.state
 	}
 
-	pub fn set_state(&mut self, state: State) {
+	pub fn set_state(&mut self, state: ConnectionState) {
 		self.state = state;
 	}
 
@@ -387,7 +385,7 @@ impl Tracker {
 	}
 
 	/// Decide whether recent events require disconnecting or banning the peer.
-	pub(crate) fn check_status(&self, peer: &str) -> (crate::State, String) {
+	pub(crate) fn check_status(&self, peer: &str) -> (crate::PeerState, String) {
 		let mut bans = 0;
 		let mut errors = 0;
 		let mut no_response = 0;
@@ -427,11 +425,11 @@ impl Tracker {
 		// timeout makes the peer Defunct and eligible for retry, not banned.
 		// Bad-data errors and explicit bans retain their thresholds and take priority.
 		let state = if bans > 0 || errors > 1 {
-			crate::State::Banned
+			crate::PeerState::Banned
 		} else if no_response >= NO_RESPONSE_THRESHOLD {
-			crate::State::Defunct
+			crate::PeerState::Defunct
 		} else {
-			crate::State::Healthy
+			crate::PeerState::Healthy
 		};
 
 		debug!(
@@ -740,9 +738,9 @@ mod tests {
 				&peer_adr
 			));
 			let expected = if count < NO_RESPONSE_THRESHOLD {
-				crate::State::Healthy
+				crate::PeerState::Healthy
 			} else {
-				crate::State::Defunct
+				crate::PeerState::Defunct
 			};
 			assert_eq!(tr.check_status("test").0, expected);
 			let next = time.checked_add(NO_RESPONSE_MERGE_INTERVAL);
@@ -759,7 +757,7 @@ mod tests {
 			},
 			&peer_adr,
 		);
-		assert_eq!(tr.check_status("test").0, crate::State::Defunct);
+		assert_eq!(tr.check_status("test").0, crate::PeerState::Defunct);
 		tr.add_event(
 			Event {
 				event: EventType::Error("bad response again".into()),
@@ -767,7 +765,7 @@ mod tests {
 			},
 			&peer_adr,
 		);
-		assert_eq!(tr.check_status("test").0, crate::State::Banned);
+		assert_eq!(tr.check_status("test").0, crate::PeerState::Banned);
 	}
 
 	#[test]
@@ -783,7 +781,7 @@ mod tests {
 		}
 		assert_eq!(tr.peer_events.len(), PEER_EVENTS_LENGTH_LIMIT);
 		let (state, reason) = tr.check_status("test");
-		assert_eq!(state, crate::State::Banned);
+		assert_eq!(state, crate::PeerState::Banned);
 		assert_eq!(reason, "Ban: invalid data");
 
 		// An explicit reset clears scoring while preserving requests and latency.
@@ -791,7 +789,7 @@ mod tests {
 		tr.add_latency(200, RequestType::Ping);
 		tr.reset_peer_events();
 		assert!(tr.peer_events.is_empty());
-		assert_eq!(tr.check_status("test").0, crate::State::Healthy);
+		assert_eq!(tr.check_status("test").0, crate::PeerState::Healthy);
 		assert_eq!(
 			tr.get_average_latency(RequestType::Ping),
 			Some(Duration::from_millis(200))
@@ -814,7 +812,7 @@ mod tests {
 		for (i, event) in tr.peer_events.iter().enumerate() {
 			assert!(matches!(&event.event, EventType::Ban(reason) if reason == &i.to_string()));
 		}
-		assert_eq!(tr.check_status("test").0, crate::State::Banned);
+		assert_eq!(tr.check_status("test").0, crate::PeerState::Banned);
 	}
 
 	#[test]
@@ -822,7 +820,7 @@ mod tests {
 		// Two inbound messages and one outbound message must update separate
 		// message counts and byte totals on a newly connected tracker.
 		let mut tr = Tracker::new();
-		assert!(matches!(tr.state, State::Connected));
+		assert!(matches!(tr.state, ConnectionState::Connected));
 		tr.inc_received(10);
 		tr.inc_received(20);
 		tr.inc_sent(40);

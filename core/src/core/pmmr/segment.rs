@@ -18,7 +18,8 @@
 use crate::core::hash::Hash;
 use crate::core::pmmr::{self, Backend, ReadablePMMR, ReadonlyPMMR};
 use crate::ser::{
-	Error, PMMRIndexHashable, PMMRable, Readable, Reader, Writeable, Writer, READ_VEC_SIZE_LIMIT,
+	Error, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter, PMMRIndexHashable,
+	PMMRable, READ_VEC_SIZE_LIMIT,
 };
 use mwc_crates::croaring::Bitmap;
 use std::cmp::min;
@@ -145,16 +146,16 @@ impl Display for SegmentIdentifier {
 	}
 }
 
-impl Readable for SegmentIdentifier {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
+impl NetworkReadable for SegmentIdentifier {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
 		let height = reader.read_u8()?;
 		let idx = reader.read_u64()?;
 		Ok(Self { height, idx })
 	}
 }
 
-impl Writeable for SegmentIdentifier {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkWriteable for SegmentIdentifier {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_u8(self.height)?;
 		writer.write_u64(self.idx)
 	}
@@ -523,7 +524,7 @@ impl<T> Segment<T> {
 
 impl<T> Segment<T>
 where
-	T: Readable + Writeable + Debug + PMMRable + From<T::E> + Sync,
+	T: NetworkReadable + NetworkWriteable + Debug + PMMRable + From<T::E> + Sync,
 {
 	/// Generate a segment from a PMMR, converting stored leaf elements into this segment type.
 	pub fn from_pmmr<U, B>(
@@ -1102,12 +1103,12 @@ fn checked_read_count(context: &str, count: u64) -> Result<usize, Error> {
 	usize::try_from(count).map_err(|_| Error::DataOverflow(format!("{} count {}", context, count)))
 }
 
-impl<T: Readable> Readable for Segment<T> {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
-		let identifier = Readable::read(reader)?;
+impl<T: NetworkReadable> NetworkReadable for Segment<T> {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
+		let identifier = NetworkReadable::read_network(reader)?;
 
 		let n_hashes_u64 = reader.read_u64()?;
-		let n_hashes = checked_read_count("Segment::read n_hashes", n_hashes_u64)?;
+		let n_hashes = checked_read_count("Segment::read_network n_hashes", n_hashes_u64)?;
 		let mut hash_pos = Vec::with_capacity(n_hashes);
 		let mut last_pos = 0;
 		for _ in 0..n_hashes {
@@ -1116,20 +1117,18 @@ impl<T: Readable> Readable for Segment<T> {
 				return Err(Error::SortError);
 			}
 			last_pos = pos;
-			hash_pos.push(
-				pos.checked_sub(1).ok_or_else(|| {
-					Error::DataOverflow(format!("Segment::read, hash_pos={}", pos))
-				})?,
-			);
+			hash_pos.push(pos.checked_sub(1).ok_or_else(|| {
+				Error::DataOverflow(format!("Segment::read_network, hash_pos={}", pos))
+			})?);
 		}
 
 		let mut hashes = Vec::<Hash>::with_capacity(n_hashes);
 		for _ in 0..n_hashes {
-			hashes.push(Readable::read(reader)?);
+			hashes.push(NetworkReadable::read_network(reader)?);
 		}
 
 		let n_leaves_u64 = reader.read_u64()?;
-		let n_leaves = checked_read_count("Segment::read n_leaves", n_leaves_u64)?;
+		let n_leaves = checked_read_count("Segment::read_network n_leaves", n_leaves_u64)?;
 		let mut leaf_pos = Vec::with_capacity(n_leaves);
 		last_pos = 0;
 		for _ in 0..n_leaves {
@@ -1138,19 +1137,17 @@ impl<T: Readable> Readable for Segment<T> {
 				return Err(Error::SortError);
 			}
 			last_pos = pos;
-			leaf_pos.push(
-				pos.checked_sub(1).ok_or_else(|| {
-					Error::DataOverflow(format!("Segment::read, leaf_pos={}", pos))
-				})?,
-			);
+			leaf_pos.push(pos.checked_sub(1).ok_or_else(|| {
+				Error::DataOverflow(format!("Segment::read_network, leaf_pos={}", pos))
+			})?);
 		}
 
 		let mut leaf_data = Vec::<T>::with_capacity(n_leaves);
 		for _ in 0..n_leaves {
-			leaf_data.push(Readable::read(reader)?);
+			leaf_data.push(NetworkReadable::read_network(reader)?);
 		}
 
-		let proof = Readable::read(reader)?;
+		let proof = NetworkReadable::read_network(reader)?;
 
 		Ok(Self {
 			identifier,
@@ -1163,28 +1160,28 @@ impl<T: Readable> Readable for Segment<T> {
 	}
 }
 
-impl<T: Writeable> Writeable for Segment<T> {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
-		Writeable::write(&self.identifier, writer)?;
+impl<T: NetworkWriteable> NetworkWriteable for Segment<T> {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
+		NetworkWriteable::write_network(&self.identifier, writer)?;
 		writer.write_u64(self.hashes.len() as u64)?;
 		for &pos in &self.hash_pos {
 			writer.write_u64(pos.checked_add(1).ok_or_else(|| {
-				Error::DataOverflow(format!("Segment::write, hash_pos={}", pos))
+				Error::DataOverflow(format!("Segment::write_network, hash_pos={}", pos))
 			})?)?;
 		}
 		for hash in &self.hashes {
-			Writeable::write(hash, writer)?;
+			NetworkWriteable::write_network(hash, writer)?;
 		}
 		writer.write_u64(self.leaf_data.len() as u64)?;
 		for &pos in &self.leaf_pos {
 			writer.write_u64(pos.checked_add(1).ok_or_else(|| {
-				Error::DataOverflow(format!("Segment::write, leaf_pos={}", pos))
+				Error::DataOverflow(format!("Segment::write_network, leaf_pos={}", pos))
 			})?)?;
 		}
 		for data in &self.leaf_data {
-			Writeable::write(data, writer)?;
+			NetworkWriteable::write_network(data, writer)?;
 		}
-		Writeable::write(&self.proof, writer)?;
+		NetworkWriteable::write_network(&self.proof, writer)?;
 		Ok(())
 	}
 }
@@ -1365,30 +1362,30 @@ impl SegmentProof {
 	}
 }
 
-impl Readable for SegmentProof {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, Error> {
+impl NetworkReadable for SegmentProof {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
 		let n_hashes_u64 = reader.read_u64()?;
 		if n_hashes_u64 > MAX_SEGMENT_PROOF_HASHES {
 			return Err(Error::TooLargeReadErr(format!(
-				"SegmentProof::read n_hashes count {} exceeds protocol limit {}",
+				"SegmentProof::read_network n_hashes count {} exceeds protocol limit {}",
 				n_hashes_u64, MAX_SEGMENT_PROOF_HASHES
 			)));
 		}
-		let n_hashes = checked_read_count("SegmentProof::read n_hashes", n_hashes_u64)?;
+		let n_hashes = checked_read_count("SegmentProof::read_network n_hashes", n_hashes_u64)?;
 		let mut hashes = Vec::with_capacity(n_hashes);
 		for _ in 0..n_hashes {
-			let hash: Hash = Readable::read(reader)?;
+			let hash: Hash = NetworkReadable::read_network(reader)?;
 			hashes.push(hash);
 		}
 		Ok(Self { hashes })
 	}
 }
 
-impl Writeable for SegmentProof {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), Error> {
+impl NetworkWriteable for SegmentProof {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), Error> {
 		writer.write_u64(self.hashes.len() as u64)?;
 		for hash in &self.hashes {
-			Writeable::write(hash, writer)?;
+			NetworkWriteable::write_network(hash, writer)?;
 		}
 		Ok(())
 	}

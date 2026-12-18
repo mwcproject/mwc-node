@@ -20,8 +20,7 @@ pub mod common;
 use crate::common::build::{self, feature_input, height_tagged_output, initial_tx, with_excess};
 use crate::common::{new_block, tx1i1o, tx1i2o, tx2i1o};
 use keychain::{BlindingFactor, ExtKeychain, Keychain};
-use mwc_core::core::block::BlockHeader;
-use mwc_core::core::block::Error::KernelLockHeight;
+use mwc_core::core::block::{self, BlockHeader};
 use mwc_core::core::hash::{Hashed, ZERO_HASH};
 use mwc_core::core::{
 	aggregate, deaggregate, Inputs, KernelFeatures, Output, OutputFeatures, OutputIdentifier,
@@ -46,12 +45,13 @@ fn simple_tx_ser() {
 
 	// Default protocol version (3).
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &tx, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &tx, true).expect("serialization failed");
 	assert_eq!(vec.len(), 945);
 
 	// Explicit protocol version 3.
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(3), 0, &tx, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(3), 0, &tx, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 945);
 
 	// We need to convert the tx to v2 compatibility with "features and commitment" inputs
@@ -81,22 +81,25 @@ fn simple_tx_ser() {
 
 	// Explicit protocol version 1.
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(1), 0, &tx, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(1), 0, &tx, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 955);
 
 	// Explicit protocol version 2.
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(2), 0, &tx, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(2), 0, &tx, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 947);
 
 	// Check we can still serialize to protocol version 3 without explicitly converting the tx.
 	let mut vec = Vec::new();
-	ser::serialize(&mut vec, ser::ProtocolVersion(3), 0, &tx, true).expect("serialization failed");
+	ser::serialize_network(&mut vec, ser::ProtocolVersion(3), 0, &tx, true)
+		.expect("serialization failed");
 	assert_eq!(vec.len(), 945);
 
 	// And default protocol version for completeness.
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &tx, true).expect("serialization failed");
+	ser::serialize_network_default(0, &mut vec, &tx, true).expect("serialization failed");
 	assert_eq!(vec.len(), 945);
 }
 
@@ -105,8 +108,8 @@ fn simple_tx_ser_deser() {
 	test_setup();
 	let tx = tx2i1o();
 	let mut vec = Vec::new();
-	ser::serialize_default(0, &mut vec, &tx, true).expect("serialization failed");
-	let dtx: Transaction = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	ser::serialize_network_default(0, &mut vec, &tx, true).expect("serialization failed");
+	let dtx: Transaction = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 	assert_eq!(dtx.fee().unwrap(), 2);
 	assert_eq!(dtx.inputs().len(), 2);
 	assert_eq!(dtx.outputs().len(), 1);
@@ -120,12 +123,12 @@ fn tx_double_ser_deser() {
 	let btx = tx2i1o();
 
 	let mut vec = Vec::new();
-	assert!(ser::serialize_default(0, &mut vec, &btx, true).is_ok());
-	let dtx: Transaction = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	assert!(ser::serialize_network_default(0, &mut vec, &btx, true).is_ok());
+	let dtx: Transaction = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 
 	let mut vec2 = Vec::new();
-	assert!(ser::serialize_default(0, &mut vec2, &btx, true).is_ok());
-	let dtx2: Transaction = ser::deserialize_default(0, &mut &vec2[..], true).unwrap();
+	assert!(ser::serialize_network_default(0, &mut vec2, &btx, true).is_ok());
+	let dtx2: Transaction = ser::deserialize_network_default(0, &mut &vec2[..], true).unwrap();
 
 	assert_eq!(btx.hash(0).unwrap(), dtx.hash(0).unwrap());
 	assert_eq!(dtx.hash(0).unwrap(), dtx2.hash(0).unwrap());
@@ -799,7 +802,7 @@ fn test_block_with_timelocked_tx() {
 	let b = new_block(&[tx1], &keychain, &builder, &previous_header, &key_id3);
 
 	match b.validate(0, &BlindingFactor::zero(), &mut secp) {
-		Err(KernelLockHeight(height, _)) => {
+		Err(block::Error::KernelLockHeight(height, _)) => {
 			assert_eq!(height, 2);
 		}
 		_ => panic!("expecting KernelLockHeight error here"),

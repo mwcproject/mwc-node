@@ -16,7 +16,7 @@
 //! short ids for compact blocks
 
 use crate::core::hash::{DefaultHashable, Hash, Hashed};
-use crate::ser::{self, Readable, Reader, Writeable, Writer};
+use crate::ser::{self, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter};
 use mwc_crates::byteorder::{ByteOrder, LittleEndian};
 use mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_crates::siphasher::sip::SipHasher24;
@@ -103,8 +103,8 @@ impl AsRef<[u8]> for ShortId {
 	}
 }
 
-impl Readable for ShortId {
-	fn read<R: Reader>(reader: &mut R) -> Result<ShortId, ser::Error> {
+impl NetworkReadable for ShortId {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<ShortId, ser::Error> {
 		let v = reader.read_fixed_bytes(SHORT_ID_SIZE)?;
 		let mut a = [0; SHORT_ID_SIZE];
 		a.copy_from_slice(&v[..]);
@@ -112,8 +112,8 @@ impl Readable for ShortId {
 	}
 }
 
-impl Writeable for ShortId {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for ShortId {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_fixed_bytes(&self.0)
 	}
 }
@@ -127,8 +127,8 @@ impl ShortId {
 	/// with trailing zeroes, so this must not be used as a canonical
 	/// deserialization check for untrusted/wire data.
 	///
-	/// Consensus serialization remains fixed-size: `Readable for ShortId` reads
-	/// exactly `SHORT_ID_SIZE` bytes and `Writeable for ShortId` writes exactly
+	/// Consensus serialization remains fixed-size: `NetworkReadable for ShortId` reads
+	/// exactly `SHORT_ID_SIZE` bytes and `NetworkWriteable for ShortId` writes exactly
 	/// `SHORT_ID_SIZE` bytes.
 	pub fn from_bytes(bytes: &[u8]) -> Result<ShortId, ser::Error> {
 		if bytes.len() > SHORT_ID_SIZE || bytes.len() == 0 {
@@ -168,9 +168,15 @@ impl ShortId {
 }
 
 #[cfg(test)]
+pub(super) fn assert_short_id_eq(actual: &ShortId, expected: &ShortId) {
+	assert_eq!(actual.as_ref(), expected.as_ref());
+	assert!(ser::hashes_equal(0, actual, expected).unwrap());
+}
+
+#[cfg(test)]
 mod test {
 	use super::*;
-	use crate::ser::{Writeable, Writer};
+	use crate::ser::NetworkWriteable;
 
 	#[test]
 	fn short_id_ord() {
@@ -217,21 +223,16 @@ mod test {
 	#[test]
 	fn test_short_id() {
 		// minimal struct for testing
-		// make it implement Writeable, therefore Hashable, therefore ShortIdentifiable
+		// make it implement NetworkWriteable, therefore Hashable, therefore ShortIdentifiable
 		struct Foo(u64);
-		impl Writeable for Foo {
-			fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		impl NetworkWriteable for Foo {
+			fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 				writer.write_u64(self.0)?;
 				Ok(())
 			}
 		}
 
 		impl DefaultHashable for Foo {}
-
-		fn assert_short_id_eq(actual: &ShortId, expected: &ShortId) {
-			assert_eq!(actual.as_ref(), expected.as_ref());
-			assert!(ser::hashes_equal(0, actual, expected).unwrap());
-		}
 
 		let foo = Foo(0);
 

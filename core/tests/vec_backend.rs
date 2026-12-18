@@ -13,12 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
-
-use crate::common::TestElem;
+#[path = "../../tests/common/pmmr.rs"]
+mod test_pmmr;
 use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr::{Backend, ReadablePMMR, VecBackend, PMMR};
 use mwc_crates::croaring::Bitmap;
+use test_pmmr::TestElem;
 
 #[test]
 fn leaf_pos_and_idx_iter_test() {

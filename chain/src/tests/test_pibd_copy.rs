@@ -178,10 +178,6 @@ impl DesegmenterRequestor {
 		bitmap_root_hash: Hash,
 	) -> Desegmenter {
 		self.chain
-			.reset_pibd_chain(crate::PibdResetMode::Body)
-			.unwrap();
-
-		self.chain
 			.init_desegmenter(archive_header_height, bitmap_root_hash)
 			.unwrap()
 	}
@@ -336,9 +332,8 @@ fn test_pibd_copy_impl(secp: &Secp256k1, src_root_dir: &str, dest_root_dir: &str
 	// Perform until desegmenter reports it's done
 	while !dest_requestor.continue_pibd(bitmap_root_hash, &desegmenter) {}
 
-	dest_requestor.check_roots(archive_header_height);
-
 	dest_requestor.validate_complete_state(&desegmenter);
+	dest_requestor.check_roots(archive_header_height);
 }
 
 #[test]

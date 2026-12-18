@@ -262,6 +262,14 @@ impl StateSync {
 		}
 
 		if target_archive_height == 0 {
+			// If the target drops to genesis mid-import, the unfinished body
+			// blocks normal block processing. Keep the headers and rebuild the
+			// body from genesis. Sync then continues block by block even if the
+			// target rises again. Restarting the node lets it select PIBD again.
+			if self.chain.is_pibd_in_progress()? {
+				self.chain
+					.reset_pibd_chain(mwc_chain::PibdResetMode::Body)?;
+			}
 			self.complete_pibd_sync(&sync_state, self.chain.head()?.height, best_height)?;
 			return Ok(SyncResponse::new(
 				SyncRequestResponses::StatePibdReady,
@@ -528,14 +536,6 @@ impl StateSync {
 				};
 
 				info!("Creating desegmenter for root hash {}", best_root_hash);
-				if let Err(e) = self.chain.reset_pibd_chain(mwc_chain::PibdResetMode::Body) {
-					let msg = format!(
-						"Failed to reset chain before start BIPD state sync. Error: {}",
-						e
-					);
-					error!("{}", msg);
-					return Err(e);
-				}
 				match self
 					.chain
 					.init_desegmenter(archive_header.height, best_root_hash.clone())
@@ -545,11 +545,6 @@ impl StateSync {
 					}
 					Err(e) => {
 						error!("Failed to create PIBD desgmenter, {}", e);
-						// let's try to reset everything...
-						if let Err(e) = self.chain.reset_pibd_chain(mwc_chain::PibdResetMode::Body)
-						{
-							error!("reset_pibd_chain failed with error: {}", e);
-						}
 						return Err(e);
 					}
 				}
@@ -1273,11 +1268,8 @@ impl StateSync {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::mwc::sync::test_hash;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-	fn test_hash(value: u8) -> Hash {
-		Hash::from_vec(&[value; Hash::LEN])
-	}
 
 	#[test]
 	fn root_capacity_check_keeps_existing_commitment() {
@@ -1374,7 +1366,7 @@ mod task_tests {
 	use std::collections::HashSet;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-	struct Fixture {
+	struct StateSyncFixture {
 		sync: StateSync,
 		source: Arc<Chain>,
 		peers: Arc<Peers>,
@@ -1383,7 +1375,7 @@ mod task_tests {
 		_peer_dir: TempDir,
 	}
 
-	impl Fixture {
+	impl StateSyncFixture {
 		fn poll(&self) {
 			let session = self.sync.live_desegmenter().unwrap();
 			self.sync
@@ -1428,16 +1420,13 @@ mod task_tests {
 			let source = init(&source_dir);
 			let chain = init(&chain_dir);
 			let root = source.segmenter().unwrap().bitmap_root().unwrap();
-			chain
-				.reset_pibd_chain(mwc_chain::PibdResetMode::Body)
-				.unwrap();
 			let sync = StateSync::new(chain);
 			*sync.target_archive_hash.write() = genesis.hash(0).unwrap();
 			*sync.desegmenter.write() =
 				Some(Arc::new(sync.chain.init_desegmenter(0, root).unwrap()));
 			let peer_dir = TempDir::new().unwrap();
 			let peers = Arc::new(Peers::new(
-				mwc_p2p::store::PeerStore::new(0, peer_dir.path().to_str().unwrap()).unwrap(),
+				mwc_p2p::store::PeerDataStore::new(0, peer_dir.path().to_str().unwrap()).unwrap(),
 				Arc::new(DummyAdapter {}),
 				&P2PConfig::default(),
 				Arc::new(NodeSyncStatus::new(false)),
@@ -1485,9 +1474,28 @@ mod task_tests {
 		}
 	}
 
+	// Lower the archive target to genesis during an import. The coordinator
+	// must retire the session and restore access to the genesis output before
+	// handing off to regular block sync.
+	#[test]
+	fn genesis_target_discards_incomplete_pibd_before_block_sync() {
+		let f = StateSyncFixture::new();
+		let session = f.sync.live_desegmenter().unwrap().desegmenter;
+		f.sync.target_archive_height.store(1, Ordering::Relaxed);
+		let status = Arc::new(NodeSyncStatus::new(false));
+		let response = f
+			.sync
+			.request(&f.peers, status.clone(), Arc::new(StopState::new()), 0)
+			.unwrap();
+		assert_eq!(response.response, SyncRequestResponses::StatePibdReady);
+		assert!(status.is_state_ready());
+		assert!(!session.is_current());
+		assert_eq!(f.sync.chain.get_last_n_output(1).unwrap().len(), 1);
+	}
+
 	#[test]
 	fn snapshot_suppliers_require_known_height_and_difficulty() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, _messages) = f.peer(1);
 		for (height, difficulty) in [(0, pow::Difficulty::min()), (1, pow::Difficulty::zero())] {
 			{
@@ -1503,7 +1511,7 @@ mod task_tests {
 
 	#[test]
 	fn reconnect_cancels_snapshot_requests_but_keeps_root_commitments() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, messages) = f.peer(1);
 		let session = f.sync.live_desegmenter().unwrap();
 		f.sync
@@ -1553,33 +1561,43 @@ mod task_tests {
 		assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
 		assert_eq!(
 			f.peers.get_peer(&peer.get_info().addr).unwrap().flags,
-			mwc_p2p::State::Healthy
+			mwc_p2p::PeerState::Healthy
 		);
 	}
 
 	#[test]
 	fn eligible_peers_prefers_outbound_over_both_transports() {
-		use Direction::{Inbound, InboundTor, Outbound, OutboundTor};
-
 		let cases: &[(&str, &[Direction], &[usize])] = &[
 			(
 				"Tor outbound peers exclude an inbound majority",
-				&[OutboundTor, OutboundTor, Inbound, InboundTor, InboundTor],
+				&[
+					Direction::OutboundTor,
+					Direction::OutboundTor,
+					Direction::Inbound,
+					Direction::InboundTor,
+					Direction::InboundTor,
+				],
 				&[0, 1],
 			),
 			(
 				"ordinary outbound peers retain Tor outbound peers",
-				&[Outbound, OutboundTor, OutboundTor, Inbound, InboundTor],
+				&[
+					Direction::Outbound,
+					Direction::OutboundTor,
+					Direction::OutboundTor,
+					Direction::Inbound,
+					Direction::InboundTor,
+				],
 				&[0, 1, 2],
 			),
 			(
 				"inbound peers remain a fallback when no outbound peers qualify",
-				&[Inbound, InboundTor],
+				&[Direction::Inbound, Direction::InboundTor],
 				&[0, 1],
 			),
 		];
 		for &(case, directions, expected_indices) in cases {
-			let f = Fixture::new();
+			let f = StateSyncFixture::new();
 			let peers: Vec<_> = directions
 				.iter()
 				.enumerate()
@@ -1604,7 +1622,7 @@ mod task_tests {
 
 	#[test]
 	fn segments_apply_independently_and_duplicate_responses_are_ignored() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (first, first_messages) = f.peer(1);
 		let (second, second_messages) = f.peer(2);
 		let session = f.sync.live_desegmenter().unwrap();
@@ -1723,9 +1741,12 @@ mod task_tests {
 		);
 	}
 
+	// Block segment application with the MDBX writer. Other responses must
+	// still validate, but a session reset must wait for the pending writes
+	// to finish before clearing the task queue.
 	#[test]
 	fn responses_validate_while_storage_is_blocked_and_reset_waits_for_application() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (first, first_messages) = f.peer(1);
 		let (second, second_messages) = f.peer(2);
 		let (third, third_messages) = f.peer(3);
@@ -1780,99 +1801,96 @@ mod task_tests {
 		};
 
 		std::thread::scope(|scope| {
-			// Hold storage read locks so application pauses before it can write.
-			// The closure releases them even if a concurrency assertion fails.
-			let (writer, planner, reset) = f
-				.sync
-				.chain
-				.with_output_read_snapshot(|_| {
-					receive(&first.get_info().addr, output.clone()).unwrap();
-					let writer = scope.spawn(|| {
-						global::set_local_chain_type(global::ChainTypes::Floonet);
-						global::set_local_nrd_enabled(false);
-						let session = f.sync.live_desegmenter().unwrap();
-						f.sync.apply_ready_tasks(&session.desegmenter, &f.peers)?;
-						// Simulate the next tick under the same pinned session, so
-						// the pending reset cannot discard the later responses.
-						f.sync.apply_ready_tasks(&session.desegmenter, &f.peers)
-					});
-					wait_for(&|| {
-						f.sync.tasks.try_lock().is_some_and(|tasks_queue| {
-							tasks_queue.len() == 2
-								&& tasks_queue
-									.iter()
-									.all(|task| task.id.segment_type != SegmentType::Output)
-						})
-					});
+			// Hold the MDBX writer so application waits without reading a partial body.
+			let (writer, planner, reset) = {
+				let store = f.sync.chain.get_store_for_tests();
+				let _blocked = store.batch_write().unwrap();
+				receive(&first.get_info().addr, output.clone()).unwrap();
+				let writer = scope.spawn(|| {
+					global::set_local_chain_type(global::ChainTypes::Floonet);
+					global::set_local_nrd_enabled(false);
+					let session = f.sync.live_desegmenter().unwrap();
+					f.sync.apply_ready_tasks(&session.desegmenter, &f.peers)?;
+					// Simulate the next tick under the same pinned session, so
+					// the pending reset cannot discard the later responses.
+					f.sync.apply_ready_tasks(&session.desegmenter, &f.peers)
+				});
+				wait_for(&|| {
+					f.sync.tasks.try_lock().is_some_and(|tasks_queue| {
+						tasks_queue.len() == 2
+							&& tasks_queue
+								.iter()
+								.all(|task| task.id.segment_type != SegmentType::Output)
+					})
+				});
 
-					// A planner waiting for the writer must not hold the queue lock.
-					let (planner_started, planner_ready) = std::sync::mpsc::channel();
-					let sync = &f.sync;
-					let peers = &f.peers;
-					let supplier = &first;
-					let planner = scope.spawn(move || {
-						let session = sync.live_desegmenter().unwrap();
-						planner_started.send(()).unwrap();
-						sync.send_requests(&[supplier.clone()], &session, peers)
-					});
-					planner_ready.recv_timeout(Duration::from_secs(5)).unwrap();
-					let (received, finished) = std::sync::mpsc::channel();
-					for (peer, segment) in [
-						(&second.get_info().addr, proof.clone()),
-						(&third.get_info().addr, kernel.clone()),
-					] {
-						let received = received.clone();
-						scope.spawn(move || received.send(receive(peer, segment)).unwrap());
-					}
-					// Both peer readers must return while the writer is still blocked.
-					for _ in 0..2 {
-						finished
-							.recv_timeout(Duration::from_secs(5))
-							.unwrap()
+				// A planner waiting for the writer must not hold the queue lock.
+				let (planner_started, planner_ready) = std::sync::mpsc::channel();
+				let sync = &f.sync;
+				let peers = &f.peers;
+				let supplier = &first;
+				let planner = scope.spawn(move || {
+					let session = sync.live_desegmenter().unwrap();
+					planner_started.send(()).unwrap();
+					sync.send_requests(&[supplier.clone()], &session, peers)
+				});
+				planner_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+				let (received, finished) = std::sync::mpsc::channel();
+				for (peer, segment) in [
+					(&second.get_info().addr, proof.clone()),
+					(&third.get_info().addr, kernel.clone()),
+				] {
+					let received = received.clone();
+					scope.spawn(move || received.send(receive(peer, segment)).unwrap());
+				}
+				// Both peer readers must return while the writer is still blocked.
+				for _ in 0..2 {
+					finished
+						.recv_timeout(Duration::from_secs(5))
+						.unwrap()
+						.unwrap();
+				}
+				wait_for(&|| {
+					f.sync.tasks.try_lock().is_some_and(|tasks_queue| {
+						tasks_queue.len() == 2
+							&& tasks_queue
+								.iter()
+								.all(|task| task.received.is_some() && task.request.is_none())
+					})
+				});
+
+				// Duplicates of both the taken task and a buffered task must return
+				// without waiting for storage or applying either segment twice.
+				let (duplicate_done, duplicate_result) = std::sync::mpsc::channel();
+				let duplicates = [output.clone(), kernel.clone()];
+				let duplicate_peer = &first.get_info().addr;
+				scope.spawn(move || {
+					for duplicate in duplicates {
+						duplicate_done
+							.send(receive(duplicate_peer, duplicate))
 							.unwrap();
 					}
-					wait_for(&|| {
-						f.sync.tasks.try_lock().is_some_and(|tasks_queue| {
-							tasks_queue.len() == 2
-								&& tasks_queue
-									.iter()
-									.all(|task| task.received.is_some() && task.request.is_none())
-						})
-					});
+				});
+				for _ in 0..2 {
+					duplicate_result
+						.recv_timeout(Duration::from_secs(5))
+						.unwrap()
+						.unwrap();
+				}
 
-					// Duplicates of both the taken task and a buffered task must return
-					// without waiting for storage or applying either segment twice.
-					let (duplicate_done, duplicate_result) = std::sync::mpsc::channel();
-					let duplicates = [output.clone(), kernel.clone()];
-					let duplicate_peer = &first.get_info().addr;
-					scope.spawn(move || {
-						for duplicate in duplicates {
-							duplicate_done
-								.send(receive(duplicate_peer, duplicate))
-								.unwrap();
-						}
-					});
-					for _ in 0..2 {
-						duplicate_result
-							.recv_timeout(Duration::from_secs(5))
-							.unwrap()
-							.unwrap();
-					}
-
-					// Reset still waits for the writer to finish the pinned session.
-					let (reset_done, reset_result) = std::sync::mpsc::channel();
-					let sync = &f.sync;
-					let reset = scope.spawn(move || {
-						sync.reset_desegmenter_data();
-						reset_done.send(()).unwrap();
-					});
-					assert!(matches!(
-						reset_result.recv_timeout(Duration::from_millis(50)),
-						Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-					));
-					Ok::<_, mwc_chain::Error>((writer, planner, (reset, reset_result)))
-				})
-				.unwrap();
+				// Reset still waits for the writer to finish the pinned session.
+				let (reset_done, reset_result) = std::sync::mpsc::channel();
+				let sync = &f.sync;
+				let reset = scope.spawn(move || {
+					sync.reset_desegmenter_data();
+					reset_done.send(()).unwrap();
+				});
+				assert!(matches!(
+					reset_result.recv_timeout(Duration::from_millis(50)),
+					Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+				));
+				(writer, planner, (reset, reset_result))
+			};
 			writer.join().unwrap().unwrap();
 			planner.join().unwrap().unwrap();
 			reset.1.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1893,7 +1911,7 @@ mod task_tests {
 
 	#[test]
 	fn failed_batch_restores_all_tasks_without_advancing_any_stream() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, _messages) = f.peer(1);
 		let session = f.sync.live_desegmenter().unwrap();
 		f.sync
@@ -1995,7 +2013,7 @@ mod task_tests {
 
 	#[test]
 	fn batch_rejects_duplicate_bitmap_before_advancing_its_cursor() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let session = f.sync.live_desegmenter().unwrap();
 		let before = session
 			.desegmenter
@@ -2042,101 +2060,8 @@ mod task_tests {
 	}
 
 	#[test]
-	fn batch_marker_failure_restores_tasks_and_bans_session_endorsers() {
-		let f = Fixture::new();
-		let (peer, _messages) = f.peer(1);
-		let (endorser, _endorser_messages) = f.peer(2);
-		let session = f.sync.live_desegmenter().unwrap();
-		f.sync
-			.send_requests(&[peer.clone()], &session, &f.peers)
-			.unwrap();
-		let segmenter = f.source.segmenter().unwrap();
-		let bitmap_id = f.sync.tasks.lock()[0].id.identifier;
-		f.sync
-			.receive_bitmap_segment(
-				&peer,
-				&session.archive_hash,
-				segmenter.bitmap_segment(bitmap_id).unwrap(),
-			)
-			.unwrap();
-		f.poll();
-		let ids: Vec<_> = f
-			.sync
-			.tasks
-			.lock()
-			.iter()
-			.map(|task| task.id.clone())
-			.collect();
-		for id in &ids {
-			let segment = match id.segment_type {
-				SegmentType::Output => {
-					StateSegment::Output(segmenter.output_segment(id.identifier).unwrap())
-				}
-				SegmentType::RangeProof => {
-					StateSegment::RangeProof(segmenter.rangeproof_segment(id.identifier).unwrap())
-				}
-				SegmentType::Kernel => {
-					StateSegment::Kernel(segmenter.kernel_segment(id.identifier).unwrap())
-				}
-				_ => unreachable!(),
-			};
-			f.sync
-				.receive_segment(&peer, &session.archive_hash, segment)
-				.unwrap();
-		}
-		// An existing recovery marker must prevent committing another batch.
-		f.sync
-			.chain
-			.get_store_for_tests()
-			.set_pending_chain_operation(&mwc_chain::store::PendingChainOperation::PibdReset)
-			.unwrap();
-		// The conservative session policy also bans root endorsers on local
-		// commit failures, even without any previous supplier errors.
-		let result = f.sync.apply_ready_tasks(&session.desegmenter, &f.peers);
-		assert!(
-			matches!(&result, Err(mwc_chain::Error::StoreErr(..))),
-			"unexpected apply result: {:?}",
-			result
-		);
-		let tasks_queue = f.sync.tasks.lock();
-		assert_eq!(
-			tasks_queue
-				.iter()
-				.map(|task| task.id.clone())
-				.collect::<Vec<_>>(),
-			ids
-		);
-		assert!(tasks_queue.iter().all(|task| task.received.is_some()));
-		drop(tasks_queue);
-		assert!(!session.desegmenter.is_current());
-		assert!(f.sync.reset_desegmenter.load(Ordering::Relaxed));
-		assert!(matches!(
-			f.sync
-				.chain
-				.get_store_for_tests()
-				.pending_chain_operation()
-				.unwrap(),
-			Some(mwc_chain::store::PendingChainOperation::PibdReset)
-		));
-		assert!(matches!(
-			f.sync.apply_ready_tasks(&session.desegmenter, &f.peers),
-			Err(mwc_chain::Error::ChainRestartRequired)
-		));
-		f.peers.apply_tracker_cleanup();
-		assert_eq!(
-			f.peers.get_banned_peers(),
-			HashSet::from([
-				peer.get_info().addr.clone(),
-				endorser.get_info().addr.clone()
-			])
-		);
-		assert!(!peer.is_connected());
-		assert!(!endorser.is_connected());
-	}
-
-	#[test]
 	fn invalid_authenticated_bitmap_bans_only_its_root_endorsers() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (supplier, _supplier_messages) = f.peer(1);
 		let (endorser, _endorser_messages) = f.peer(2);
 		let (other_root_peer, _other_messages) = f.peer(3);
@@ -2202,7 +2127,7 @@ mod task_tests {
 
 	#[test]
 	fn invalidated_session_keeps_buffered_response_without_scoring_supplier() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, _messages) = f.peer(1);
 		let session = f.sync.live_desegmenter().unwrap();
 		f.sync
@@ -2243,7 +2168,7 @@ mod task_tests {
 
 	#[test]
 	fn scheduler_reserves_front_tasks_for_fast_peers_and_scans_to_slower_peers() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (fast, fast_messages) = f.peer(1);
 		let (slow, slow_messages) = f.peer(2);
 		let (disconnected, disconnected_messages) = f.peer(3);
@@ -2366,7 +2291,7 @@ mod task_tests {
 
 	#[test]
 	fn segment_requests_use_the_selected_peers_latency() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (fast, fast_messages) = f.peer(1);
 		let (slow, slow_messages) = f.peer(2);
 		let (unknown, unknown_messages) = f.peer(3);
@@ -2401,7 +2326,7 @@ mod task_tests {
 
 	#[test]
 	fn expired_task_is_retried_once_and_repeated_timeouts_mark_supplier_defunct() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, messages) = f.peer(1);
 		let session = f.sync.live_desegmenter().unwrap();
 		for attempt in 0..5 {
@@ -2428,7 +2353,8 @@ mod task_tests {
 			f.peers.apply_tracker_cleanup();
 			assert!(f.peers.get_banned_peers().is_empty());
 			assert_eq!(
-				f.peers.get_peer(&peer.get_info().addr).unwrap().flags == mwc_p2p::State::Defunct,
+				f.peers.get_peer(&peer.get_info().addr).unwrap().flags
+					== mwc_p2p::PeerState::Defunct,
 				attempt == 4
 			);
 			assert_eq!(peer.is_connected(), attempt < 4);
@@ -2437,7 +2363,7 @@ mod task_tests {
 
 	#[test]
 	fn unmatched_segment_id_and_response_after_reset_leave_tasks_untouched() {
-		let f = Fixture::new();
+		let f = StateSyncFixture::new();
 		let (peer, _messages) = f.peer(1);
 		let session = f.sync.live_desegmenter().unwrap();
 		f.sync

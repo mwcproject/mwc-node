@@ -20,7 +20,8 @@ use crate::core::{committed, Committed};
 use crate::global::get_accept_fee_base;
 use crate::libtx::{aggsig, secp_ser};
 use crate::ser::{
-	self, read_multi, PMMRable, ProtocolVersion, Readable, Reader, Writeable, Writer,
+	self, read_multi_network, DBReadable, DBReader, DBWriteable, DBWriter, NetworkReadable,
+	NetworkReader, NetworkWriteable, NetworkWriter, PMMRable, ProtocolVersion, Reader, Writer,
 };
 use crate::{consensus, global};
 use keychain::{self, BlindingFactor};
@@ -47,8 +48,19 @@ pub struct FeeFields(u64);
 
 impl DefaultHashable for FeeFields {}
 
-impl Writeable for FeeFields {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl FeeFields {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let fee_fields = reader.read_u64()?;
+		match FeeFields::try_from(fee_fields) {
+			Ok(f) => Ok(f),
+			Err(e) => Err(ser::Error::CorruptedData(format!(
+				"Deserializing with invalid fee value, {}",
+				e
+			))),
+		}
+	}
+
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if let Err(e) = FeeFields::try_from(self.0) {
 			return Err(ser::Error::CorruptedData(format!(
 				"Serializing with invalid fee value, {}",
@@ -59,16 +71,15 @@ impl Writeable for FeeFields {
 	}
 }
 
-impl Readable for FeeFields {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let fee_fields = reader.read_u64()?;
-		match FeeFields::try_from(fee_fields) {
-			Ok(f) => Ok(f),
-			Err(e) => Err(ser::Error::CorruptedData(format!(
-				"Deserializing with invalid fee value, {}",
-				e
-			))),
-		}
+impl NetworkWriteable for FeeFields {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl NetworkReadable for FeeFields {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Self::read_fields(reader)
 	}
 }
 
@@ -175,8 +186,15 @@ pub struct NRDRelativeHeight(u16);
 
 impl DefaultHashable for NRDRelativeHeight {}
 
-impl Writeable for NRDRelativeHeight {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NRDRelativeHeight {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let x = reader.read_u16()?;
+		NRDRelativeHeight::try_from(x).map_err(|e| {
+			ser::Error::CorruptedData(format!("Unable to read NRD Relative height, {}", e))
+		})
+	}
+
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		validate_nrd_height(self.0).map_err(|e| {
 			ser::Error::CorruptedData(format!(
 				"Serializing with invalid NRD relative height, {}",
@@ -187,12 +205,15 @@ impl Writeable for NRDRelativeHeight {
 	}
 }
 
-impl Readable for NRDRelativeHeight {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let x = reader.read_u16()?;
-		NRDRelativeHeight::try_from(x).map_err(|e| {
-			ser::Error::CorruptedData(format!("Unable to read NRD Relative height, {}", e))
-		})
+impl NetworkWriteable for NRDRelativeHeight {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl NetworkReadable for NRDRelativeHeight {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Self::read_fields(reader)
 	}
 }
 
@@ -366,7 +387,7 @@ impl KernelFeatures {
 		writer.write_u8(self.as_u8())?;
 		match self {
 			KernelFeatures::Plain { fee } => {
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 				// Write "empty" bytes for feature specific data (8 bytes).
 				writer.write_empty_bytes(8)?;
 			}
@@ -375,7 +396,7 @@ impl KernelFeatures {
 				writer.write_empty_bytes(16)?;
 			}
 			KernelFeatures::HeightLocked { fee, lock_height } => {
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 				// 8 bytes of feature specific data containing the lock height as big-endian u64.
 				writer.write_u64(*lock_height)?;
 			}
@@ -383,14 +404,14 @@ impl KernelFeatures {
 				fee,
 				relative_height,
 			} => {
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 
 				// 8 bytes of feature specific data. First 6 bytes are empty.
 				// Last 2 bytes contain the relative lock height as big-endian u16.
 				// Note: This is effectively the same as big-endian u64.
 				// We write "empty" bytes explicitly rather than quietly casting the u16 -> u64.
 				writer.write_empty_bytes(6)?;
-				relative_height.write(writer)?;
+				relative_height.write_fields(writer)?;
 			}
 		};
 		Ok(())
@@ -405,13 +426,13 @@ impl KernelFeatures {
 		match self {
 			KernelFeatures::Plain { fee } => {
 				// Fee only, no additional data on plain kernels.
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 			}
 			KernelFeatures::Coinbase => {
 				// No additional data.
 			}
 			KernelFeatures::HeightLocked { fee, lock_height } => {
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 				// V2 height locked kernels use 8 bytes for the lock height.
 				writer.write_u64(*lock_height)?;
 			}
@@ -419,9 +440,9 @@ impl KernelFeatures {
 				fee,
 				relative_height,
 			} => {
-				fee.write(writer)?;
+				fee.write_fields(writer)?;
 				// V2 NRD kernels use 2 bytes for the relative lock height.
-				relative_height.write(writer)?;
+				relative_height.write_fields(writer)?;
 			}
 		}
 		Ok(())
@@ -435,7 +456,7 @@ impl KernelFeatures {
 		let feature_byte = reader.read_u8()?;
 		let features = match feature_byte {
 			KernelFeatures::PLAIN_U8 => {
-				let fee = FeeFields::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
 				// 8 "empty" bytes as additional data is not used.
 				reader.read_empty_bytes(8)?;
 				KernelFeatures::Plain { fee }
@@ -447,7 +468,7 @@ impl KernelFeatures {
 				KernelFeatures::Coinbase
 			}
 			KernelFeatures::HEIGHT_LOCKED_U8 => {
-				let fee = FeeFields::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
 				// 8 bytes of feature specific data, lock height as big-endian u64.
 				let lock_height = reader.read_u64()?;
 				KernelFeatures::HeightLocked { fee, lock_height }
@@ -458,13 +479,13 @@ impl KernelFeatures {
 					return Err(ser::Error::CorruptedData("NRD is disabled".to_string()));
 				}
 
-				let fee = FeeFields::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
 
 				// 8 bytes of feature specific data.
 				// The first 6 bytes must be "empty".
 				// The last 2 bytes is the relative height as big-endian u16.
 				reader.read_empty_bytes(6)?;
-				let relative_height = NRDRelativeHeight::read(reader)?;
+				let relative_height = NRDRelativeHeight::read_fields(reader)?;
 				KernelFeatures::NoRecentDuplicate {
 					fee,
 					relative_height,
@@ -485,12 +506,12 @@ impl KernelFeatures {
 	fn read_v2<R: Reader>(reader: &mut R) -> Result<KernelFeatures, ser::Error> {
 		let features = match reader.read_u8()? {
 			KernelFeatures::PLAIN_U8 => {
-				let fee = FeeFields::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
 				KernelFeatures::Plain { fee }
 			}
 			KernelFeatures::COINBASE_U8 => KernelFeatures::Coinbase,
 			KernelFeatures::HEIGHT_LOCKED_U8 => {
-				let fee = FeeFields::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
 				let lock_height = reader.read_u64()?;
 				KernelFeatures::HeightLocked { fee, lock_height }
 			}
@@ -500,8 +521,8 @@ impl KernelFeatures {
 					return Err(ser::Error::CorruptedData("NRD is disabled".to_string()));
 				}
 
-				let fee = FeeFields::read(reader)?;
-				let relative_height = NRDRelativeHeight::read(reader)?;
+				let fee = FeeFields::read_fields(reader)?;
+				let relative_height = NRDRelativeHeight::read_fields(reader)?;
 				KernelFeatures::NoRecentDuplicate {
 					fee,
 					relative_height,
@@ -518,29 +539,41 @@ impl KernelFeatures {
 	}
 }
 
-impl Writeable for KernelFeatures {
+impl NetworkWriteable for KernelFeatures {
 	/// Protocol version may increment rapidly for other unrelated changes.
 	/// So we match on ranges here and not specific version values.
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		// Care must be exercised when writing for hashing purposes.
 		// All kernels are hashed using original v1 serialization strategy.
 		if writer.serialization_mode().is_hash_mode() {
 			return self.write_v1(writer);
 		}
 
-		match writer.protocol_version().value() {
-			0..=1 => self.write_v1(writer),
-			2..=ProtocolVersion::MAX => self.write_v2(writer),
+		match writer.protocol_version() {
+			ProtocolVersion(0..=1) => self.write_v1(writer),
+			ProtocolVersion(2..) => self.write_v2(writer),
 		}
 	}
 }
 
-impl Readable for KernelFeatures {
-	fn read<R: Reader>(reader: &mut R) -> Result<KernelFeatures, ser::Error> {
-		match reader.protocol_version().value() {
-			0..=1 => KernelFeatures::read_v1(reader),
-			2..=ProtocolVersion::MAX => KernelFeatures::read_v2(reader),
+impl DBWriteable for KernelFeatures {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_v2(writer)
+	}
+}
+
+impl NetworkReadable for KernelFeatures {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<KernelFeatures, ser::Error> {
+		match reader.protocol_version() {
+			ProtocolVersion(0..=1) => KernelFeatures::read_v1(reader),
+			ProtocolVersion(2..) => KernelFeatures::read_v2(reader),
 		}
+	}
+}
+
+impl DBReadable for KernelFeatures {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Self::read_v2(reader)
 	}
 }
 
@@ -669,21 +702,46 @@ impl DefaultHashable for TxKernel {}
 // errors are returned to callers instead of being hidden behind infallible
 // Ord/PartialEq/Eq/std::hash traits.
 
-impl Writeable for TxKernel {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.features.write(writer)?;
-		self.excess.write(writer)?;
-		self.excess_sig.write(writer)?;
-		Ok(())
+impl NetworkWriteable for TxKernel {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.features.write_network(writer)?;
+		self.excess.write_network(writer)?;
+		self.excess_sig.write_network(writer)
 	}
 }
 
-impl Readable for TxKernel {
-	fn read<R: Reader>(reader: &mut R) -> Result<TxKernel, ser::Error> {
-		let features = KernelFeatures::read(reader)?;
+impl DBWriteable for TxKernel {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.features.write_db(writer)?;
+		self.excess.write_db(writer)?;
+		self.excess_sig.write_db(writer)
+	}
+}
+
+impl NetworkReadable for TxKernel {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let features = KernelFeatures::read_network(reader)?;
+		Self::read_with_features(reader, features)
+	}
+}
+
+impl DBReadable for TxKernel {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		let features = KernelFeatures::read_db(reader)?;
+		Self::read_with_features(reader, features)
+	}
+}
+
+impl TxKernel {
+	fn read_with_features<R: Reader>(
+		reader: &mut R,
+		features: KernelFeatures,
+	) -> Result<Self, ser::Error> {
 		let excess_bytes = reader.read_fixed_bytes(constants::PEDERSEN_COMMITMENT_SIZE)?;
 		let excess = Commitment::from_vec(excess_bytes)?;
-		let excess_sig = secp::AggSigSignature::read(reader)?;
+		let excess_sig = ser::read_aggsig_signature(reader)?;
 
 		if excess.as_ref().iter().all(|byte| *byte == 0) {
 			// A partial transaction (slate) has neither a final kernel excess nor
@@ -722,10 +780,6 @@ impl PMMRable for TxKernel {
 	fn as_elmt(&self) -> Result<TxKernel, crate::ser::Error> {
 		Ok(self.clone())
 	}
-
-	fn elmt_size() -> Option<u16> {
-		None
-	}
 }
 
 impl KernelFeatures {
@@ -763,6 +817,8 @@ impl KernelFeatures {
 }
 
 impl TxKernel {
+	const DB_VERSION: u8 = 1;
+
 	/// Estimated data size for TxKernel
 	pub const DATA_SIZE: usize =
 		(1 + 8 + 8) + constants::PEDERSEN_COMMITMENT_SIZE + constants::COMPACT_SIGNATURE_SIZE;
@@ -896,10 +952,10 @@ pub struct TransactionBody {
 	pub kernels: Vec<TxKernel>,
 }
 
-/// Implementation of Writeable for a body, defines how to
-/// write the body as binary.
-impl Writeable for TransactionBody {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl TransactionBody {
+	const DB_VERSION: u8 = 1;
+
+	fn write_counts<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		TransactionBody::verify_transaction_write_weight_for_size(
 			writer.get_context_id(),
 			self.inputs.len() as u64,
@@ -907,27 +963,15 @@ impl Writeable for TransactionBody {
 			self.kernels.len() as u64,
 		)?;
 
-		ser_multiwrite!(
-			writer,
-			[write_u64, self.inputs.len() as u64],
-			[write_u64, self.outputs.len() as u64],
-			[write_u64, self.kernels.len() as u64]
-		);
-
-		self.inputs.write(writer)?;
-		self.outputs.write(writer)?;
-		self.kernels.write(writer)?;
-
-		Ok(())
+		writer.write_u64(self.inputs.len() as u64)?;
+		writer.write_u64(self.outputs.len() as u64)?;
+		writer.write_u64(self.kernels.len() as u64)
 	}
-}
 
-/// Implementation of Readable for a body, defines how to read a
-/// body from a binary stream.
-impl Readable for TransactionBody {
-	fn read<R: Reader>(reader: &mut R) -> Result<TransactionBody, ser::Error> {
-		let (num_inputs, num_outputs, num_kernels) =
-			ser_multiread!(reader, read_u64, read_u64, read_u64);
+	fn read_counts<R: Reader>(reader: &mut R) -> Result<(u64, u64, u64), ser::Error> {
+		let num_inputs = reader.read_u64()?;
+		let num_outputs = reader.read_u64()?;
+		let num_kernels = reader.read_u64()?;
 
 		// Quick block weight check before proceeding.
 		// Note: We use weight_as_block here (inputs have weight).
@@ -937,27 +981,64 @@ impl Readable for TransactionBody {
 			num_outputs,
 			num_kernels,
 		)?;
+		Ok((num_inputs, num_outputs, num_kernels))
+	}
 
-		// Read protocol version specific inputs.
-		let inputs = match reader.protocol_version().value() {
-			0..=2 => {
-				let inputs: Vec<Input> = read_multi(reader, num_inputs)?;
+	fn from_decoded_parts(
+		context_id: u32,
+		inputs: Inputs,
+		outputs: &[Output],
+		kernels: &[TxKernel],
+	) -> Result<Self, ser::Error> {
+		// Both representations must pass the same ordering and uniqueness checks.
+		Self::init(context_id, inputs, outputs, kernels, true)
+			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read transaction, {}", e)))
+	}
+}
+
+impl NetworkWriteable for TransactionBody {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_counts(writer)?;
+		self.inputs.write_network(writer)?;
+		self.outputs.write_network(writer)?;
+		self.kernels.write_network(writer)
+	}
+}
+
+impl DBWriteable for TransactionBody {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.write_counts(writer)?;
+		self.inputs.write_db(writer)?;
+		ser::write_multi_db(writer, &self.outputs)?;
+		ser::write_multi_db(writer, &self.kernels)
+	}
+}
+
+impl NetworkReadable for TransactionBody {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let (num_inputs, num_outputs, num_kernels) = Self::read_counts(reader)?;
+		let inputs = match reader.protocol_version() {
+			ProtocolVersion(0..=2) => {
+				let inputs: Vec<Input> = read_multi_network(reader, num_inputs)?;
 				Inputs::from(inputs.as_slice())
 			}
-			3..=ser::ProtocolVersion::MAX => {
-				let inputs: Vec<CommitWrapper> = read_multi(reader, num_inputs)?;
-				Inputs::from(inputs.as_slice())
-			}
+			ProtocolVersion(3..) => Inputs::CommitOnly(read_multi_network(reader, num_inputs)?),
 		};
+		let outputs = read_multi_network(reader, num_outputs)?;
+		let kernels = read_multi_network(reader, num_kernels)?;
+		Self::from_decoded_parts(reader.get_context_id(), inputs, &outputs, &kernels)
+	}
+}
 
-		let outputs = read_multi(reader, num_outputs)?;
-		let kernels = read_multi(reader, num_kernels)?;
-
-		// Initialize tx body and verify everything is sorted.
-		let body = TransactionBody::init(reader.get_context_id(), inputs, &outputs, &kernels, true)
-			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read transaction, {}", e)))?;
-
-		Ok(body)
+impl DBReadable for TransactionBody {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		let (num_inputs, num_outputs, num_kernels) = Self::read_counts(reader)?;
+		let inputs = Inputs::CommitOnly(ser::read_multi_db(reader, num_inputs)?);
+		let outputs = ser::read_multi_db(reader, num_outputs)?;
+		let kernels = ser::read_multi_db(reader, num_kernels)?;
+		Self::from_decoded_parts(reader.get_context_id(), inputs, &outputs, &kernels)
 	}
 }
 
@@ -1591,22 +1672,43 @@ pub struct Transaction {
 
 impl DefaultHashable for Transaction {}
 
-/// Implementation of Writeable for a fully blinded transaction, defines how to
-/// write the transaction as binary.
-impl Writeable for Transaction {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.offset.write(writer)?;
-		self.body.write(writer)?;
+impl NetworkWriteable for Transaction {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.offset.write_network(writer)?;
+		self.body.write_network(writer)?;
 		Ok(())
 	}
 }
 
-/// Implementation of Readable for a transaction, defines how to read a full
-/// transaction from a binary stream.
-impl Readable for Transaction {
-	fn read<R: Reader>(reader: &mut R) -> Result<Transaction, ser::Error> {
-		let offset = BlindingFactor::read(reader)?;
-		let body = TransactionBody::read(reader)?;
+impl DBWriteable for Transaction {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.offset.write_db(writer)?;
+		self.body.write_db(writer)?;
+		Ok(())
+	}
+}
+
+impl NetworkReadable for Transaction {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Transaction, ser::Error> {
+		let offset = BlindingFactor::read_network(reader)?;
+		let body = TransactionBody::read_network(reader)?;
+		let tx = Transaction { offset, body };
+
+		// Now "lightweight" validation of the tx.
+		// Treat any validation issues as data corruption.
+		// An example of this would be reading a tx
+		// that exceeded the allowed number of inputs.
+		tx.validate_read(reader.get_context_id())
+			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read Tx, {}", e)))?;
+
+		Ok(tx)
+	}
+}
+
+impl DBReadable for Transaction {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Transaction, ser::Error> {
+		let offset = BlindingFactor::read_db(reader)?;
+		let body = TransactionBody::read_db(reader)?;
 		let tx = Transaction { offset, body };
 
 		// Now "lightweight" validation of the tx.
@@ -2325,27 +2427,23 @@ impl From<&OutputIdentifier> for Input {
 	}
 }
 
-/// Implementation of Writeable for a transaction Input, defines how to write
-/// an Input as binary.
-impl Writeable for Input {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.features.write(writer)?;
+impl NetworkWriteable for Input {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.features.write_network(writer)?;
 		util::secp_static::with_commit(ser::Error::from, |secp| {
 			secp.validate_commitment(&self.commit).map_err(|e| {
 				ser::Error::CorruptedData(format!("Unable to write Pedersen commitment, {}", e))
 			})
 		})?;
-		self.commit.write(writer)?;
+		self.commit.write_network(writer)?;
 		Ok(())
 	}
 }
 
-/// Implementation of Readable for a transaction Input, defines how to read
-/// an Input from a binary stream.
-impl Readable for Input {
-	fn read<R: Reader>(reader: &mut R) -> Result<Input, ser::Error> {
-		let features = OutputFeatures::read(reader)?;
-		let commit = Commitment::read(reader)?;
+impl NetworkReadable for Input {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Input, ser::Error> {
+		let features = OutputFeatures::read_network(reader)?;
+		let commit = Commitment::read_network(reader)?;
 		Ok(Input::new(features, commit))
 	}
 }
@@ -2411,21 +2509,38 @@ impl AsRef<Commitment> for CommitWrapper {
 	}
 }
 
-impl Readable for CommitWrapper {
-	fn read<R: Reader>(reader: &mut R) -> Result<CommitWrapper, ser::Error> {
-		let commit = Commitment::read(reader)?;
-		Ok(CommitWrapper { commit })
+impl NetworkReadable for CommitWrapper {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Commitment::read_network(reader).map(Self::from)
 	}
 }
 
-impl Writeable for CommitWrapper {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl DBReadable for CommitWrapper {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Commitment::read_db(reader).map(Self::from)
+	}
+}
+
+impl CommitWrapper {
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		util::secp_static::with_commit(ser::Error::from, |secp| {
 			secp.validate_commitment(&self.commit).map_err(|e| {
 				ser::Error::CorruptedData(format!("Unable to write Pedersen commitment, {}", e))
 			})
 		})?;
-		self.commit.write(writer)
+		writer.write_fixed_bytes(&self.commit)
+	}
+}
+
+impl NetworkWriteable for CommitWrapper {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl DBWriteable for CommitWrapper {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
 	}
 }
 
@@ -2474,8 +2589,8 @@ impl Default for Inputs {
 	}
 }
 
-impl Writeable for Inputs {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for Inputs {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		// Nothing to write so we are done.
 		if self.is_empty() {
 			return Ok(());
@@ -2484,31 +2599,43 @@ impl Writeable for Inputs {
 		// If writing for a hash then simply write all our inputs.
 		if writer.serialization_mode().is_hash_mode() {
 			match self {
-				Inputs::CommitOnly(inputs) => inputs.write(writer)?,
-				Inputs::FeaturesAndCommit(inputs) => inputs.write(writer)?,
+				Inputs::CommitOnly(inputs) => inputs.write_network(writer)?,
+				Inputs::FeaturesAndCommit(inputs) => inputs.write_network(writer)?,
 			}
 		} else {
-			// Otherwise we are writing full data and need to consider our inputs variant and protocol version.
-			match self {
-				Inputs::CommitOnly(inputs) => match writer.protocol_version().value() {
-					0..=2 => {
-						return Err(ser::Error::UnsupportedProtocolVersion(format!(
-							"get version {}, expecting version >=3",
-							writer.protocol_version().value()
-						)))
-					}
-					3..=ProtocolVersion::MAX => inputs.write(writer)?,
-				},
-				Inputs::FeaturesAndCommit(inputs) => match writer.protocol_version().value() {
-					0..=2 => inputs.write(writer)?,
-					3..=ProtocolVersion::MAX => {
-						let inputs = self.to_commit_wrappers(writer.get_context_id())?;
-						inputs.write(writer)?;
-					}
-				},
+			// Only legacy wire messages include input features.
+			match (self, writer.protocol_version()) {
+				(Inputs::CommitOnly(_), ProtocolVersion(version @ 0..=2)) => {
+					return Err(ser::Error::UnsupportedProtocolVersion(format!(
+						"get version {}, expecting version >=3",
+						version
+					)))
+				}
+				(Inputs::FeaturesAndCommit(inputs), ProtocolVersion(0..=2)) => {
+					inputs.write_network(writer)?
+				}
+				(Inputs::CommitOnly(inputs), ProtocolVersion(3..)) => {
+					inputs.write_network(writer)?
+				}
+				(Inputs::FeaturesAndCommit(_), ProtocolVersion(3..)) => self
+					.to_commit_wrappers(writer.get_context_id())?
+					.write_network(writer)?,
 			}
 		}
 		Ok(())
+	}
+}
+
+impl DBWriteable for Inputs {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		// TransactionBody already wrote the count. Store only commitments in consensus order.
+		match self {
+			Inputs::CommitOnly(inputs) => ser::write_multi_db(writer, inputs),
+			Inputs::FeaturesAndCommit(_) => {
+				let inputs = self.to_commit_wrappers(writer.get_context_id())?;
+				ser::write_multi_db(writer, &inputs)
+			}
+		}
 	}
 }
 
@@ -2642,19 +2769,25 @@ enum_from_primitive! {
 	}
 }
 
-impl Writeable for OutputFeatures {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl OutputFeatures {
+	fn read_fields<R: Reader>(reader: &mut R) -> Result<OutputFeatures, ser::Error> {
+		let features = OutputFeatures::from_u8(reader.read_u8()?).ok_or(
+			ser::Error::CorruptedData("Unable to read output features".to_string()),
+		)?;
+		Ok(features)
+	}
+}
+
+impl NetworkWriteable for OutputFeatures {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u8(*self as u8)?;
 		Ok(())
 	}
 }
 
-impl Readable for OutputFeatures {
-	fn read<R: Reader>(reader: &mut R) -> Result<OutputFeatures, ser::Error> {
-		let features = OutputFeatures::from_u8(reader.read_u8()?).ok_or(
-			ser::Error::CorruptedData("Unable to read output features".to_string()),
-		)?;
-		Ok(features)
+impl NetworkReadable for OutputFeatures {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<OutputFeatures, ser::Error> {
+		Self::read_fields(reader)
 	}
 }
 
@@ -2699,23 +2832,36 @@ impl AsRef<Commitment> for Output {
 	}
 }
 
-/// Implementation of Writeable for a transaction Output, defines how to write
-/// an Output as binary.
-impl Writeable for Output {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.identifier.write(writer)?;
-		self.proof.write(writer)?;
+impl NetworkWriteable for Output {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.identifier.write_network(writer)?;
+		self.proof.write_network(writer)?;
 		Ok(())
 	}
 }
 
-/// Implementation of Readable for a transaction Output, defines how to read
-/// an Output from a binary stream.
-impl Readable for Output {
-	fn read<R: Reader>(reader: &mut R) -> Result<Output, ser::Error> {
+impl DBWriteable for Output {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.identifier.write_db(writer)?;
+		self.proof.write_db(writer)?;
+		Ok(())
+	}
+}
+
+impl NetworkReadable for Output {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Output, ser::Error> {
 		Ok(Output {
-			identifier: OutputIdentifier::read(reader)?,
-			proof: RangeProof::read(reader)?,
+			identifier: OutputIdentifier::read_network(reader)?,
+			proof: RangeProof::read_network(reader)?,
+		})
+	}
+}
+
+impl DBReadable for Output {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Output, ser::Error> {
+		Ok(Output {
+			identifier: OutputIdentifier::read_db(reader)?,
+			proof: RangeProof::read_db(reader)?,
 		})
 	}
 }
@@ -2831,6 +2977,8 @@ impl AsRef<Commitment> for OutputIdentifier {
 }
 
 impl OutputIdentifier {
+	const DB_VERSION: u8 = 1;
+
 	/// Build a new output_identifier.
 	pub fn new(features: OutputFeatures, commit: &Commitment) -> OutputIdentifier {
 		OutputIdentifier {
@@ -2873,24 +3021,46 @@ impl ToHex for OutputIdentifier {
 	}
 }
 
-impl Writeable for OutputIdentifier {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.features.write(writer)?;
+impl OutputIdentifier {
+	fn write_fields<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(self.features as u8)?;
 		util::secp_static::with_commit(ser::Error::from, |secp| {
 			secp.validate_commitment(&self.commit).map_err(|e| {
 				ser::Error::CorruptedData(format!("Unable to write Pedersen commitment, {}", e))
 			})
 		})?;
-		self.commit.write(writer)?;
-		Ok(())
+		writer.write_fixed_bytes(&self.commit)
 	}
 }
 
-impl Readable for OutputIdentifier {
-	fn read<R: Reader>(reader: &mut R) -> Result<OutputIdentifier, ser::Error> {
-		Ok(OutputIdentifier {
-			features: OutputFeatures::read(reader)?,
-			commit: Commitment::read(reader)?,
+impl NetworkWriteable for OutputIdentifier {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.write_fields(writer)
+	}
+}
+
+impl DBWriteable for OutputIdentifier {
+	fn write_db<W: DBWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(Self::DB_VERSION)?;
+		self.write_fields(writer)
+	}
+}
+
+impl NetworkReadable for OutputIdentifier {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		Ok(Self {
+			features: OutputFeatures::read_network(reader)?,
+			commit: Commitment::read_network(reader)?,
+		})
+	}
+}
+
+impl DBReadable for OutputIdentifier {
+	fn read_db<R: DBReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		reader.expect_u8(Self::DB_VERSION)?;
+		Ok(Self {
+			features: OutputFeatures::read_fields(reader)?,
+			commit: Commitment::read_db(reader)?,
 		})
 	}
 }
@@ -2900,11 +3070,6 @@ impl PMMRable for OutputIdentifier {
 
 	fn as_elmt(&self) -> Result<OutputIdentifier, crate::ser::Error> {
 		Ok(*self)
-	}
-
-	fn elmt_size() -> Option<u16> {
-		// u16 conversion is safe because it is a constant value, no data truncation  is guaranteed
-		Some(1 + secp::constants::PEDERSEN_COMMITMENT_SIZE as u16)
 	}
 }
 
@@ -2927,7 +3092,7 @@ impl AsRef<OutputIdentifier> for OutputIdentifier {
 mod test {
 	use super::*;
 	use crate::core::hash::Hash;
-	use crate::core::id::{ShortId, ShortIdentifiable};
+	use crate::core::id::{assert_short_id_eq, ShortId, ShortIdentifiable};
 	use keychain::{ExtKeychain, Keychain, SwitchCommitmentType};
 	use mwc_crates::rand::rngs::SysRng;
 	use mwc_crates::secp::{AggSigSignature, ContextFlag, SecretKey};
@@ -3039,9 +3204,9 @@ mod test {
 		// Test explicit protocol version.
 		for version in vec![ProtocolVersion(1), ProtocolVersion(2)] {
 			let mut vec = vec![];
-			ser::serialize(&mut vec, version, 0, &kernel, true).expect("serialized failed");
+			ser::serialize_network(&mut vec, version, 0, &kernel, true).expect("serialized failed");
 			let kernel2: TxKernel =
-				ser::deserialize_strict(&mut &vec[..], version, 0, true).unwrap();
+				ser::deserialize_network_strict(&mut &vec[..], version, 0, true).unwrap();
 			assert_eq!(
 				kernel2.features,
 				KernelFeatures::Plain {
@@ -3054,8 +3219,8 @@ mod test {
 
 		// Test with "default" protocol version.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &kernel, true).expect("serialized failed");
-		let kernel2: TxKernel = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+		ser::serialize_network_default(0, &mut vec, &kernel, true).expect("serialized failed");
+		let kernel2: TxKernel = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 		assert_eq!(
 			kernel2.features,
 			KernelFeatures::Plain {
@@ -3074,14 +3239,28 @@ mod test {
 		.unwrap();
 		let mut bytes = vec![];
 
-		ser::serialize_default(0, &mut bytes, &kernel, true).unwrap();
-		let decoded: TxKernel = ser::deserialize_default(0, &mut &bytes[..], true).unwrap();
+		ser::serialize_network_default(0, &mut bytes, &kernel, true).unwrap();
+		let decoded: TxKernel = ser::deserialize_network_default(0, &mut &bytes[..], true).unwrap();
 
 		assert_eq!(decoded.excess, kernel.excess);
 		assert_eq!(decoded.excess_sig, AggSigSignature::blank());
 		assert!(decoded
 			.verify(0, &Secp256k1::with_caps(ContextFlag::Commit).unwrap())
 			.is_err());
+	}
+
+	#[test]
+	fn db_kernel_rejects_invalid_excess_by_default() {
+		let mut kernel = TxKernel::with_features(KernelFeatures::Plain {
+			fee: 10u32.try_into().unwrap(),
+		})
+		.unwrap();
+		kernel.excess = Commitment([1; constants::PEDERSEN_COMMITMENT_SIZE]);
+		let bytes = ser::serialize_db(0, &kernel).unwrap();
+		assert!(matches!(
+			ser::deserialize_db::<TxKernel>(0, &bytes),
+			Err(ser::Error::CorruptedData(msg)) if msg.contains("kernel excess commitment")
+		));
 	}
 
 	#[test]
@@ -3095,8 +3274,8 @@ mod test {
 		};
 		let mut bytes = vec![];
 
-		ser::serialize_default(0, &mut bytes, &kernel, true).unwrap();
-		assert!(ser::deserialize_default::<TxKernel, _>(0, &mut &bytes[..], true).is_err());
+		ser::serialize_network_default(0, &mut bytes, &kernel, true).unwrap();
+		assert!(ser::deserialize_network_default::<TxKernel, _>(0, &mut &bytes[..], true).is_err());
 	}
 
 	#[test]
@@ -3125,9 +3304,9 @@ mod test {
 		// Test explicit protocol version.
 		for version in vec![ProtocolVersion(1), ProtocolVersion(2)] {
 			let mut vec = vec![];
-			ser::serialize(&mut vec, version, 0, &kernel, true).expect("serialized failed");
+			ser::serialize_network(&mut vec, version, 0, &kernel, true).expect("serialized failed");
 			let kernel2: TxKernel =
-				ser::deserialize_strict(&mut &vec[..], version, 0, true).unwrap();
+				ser::deserialize_network_strict(&mut &vec[..], version, 0, true).unwrap();
 			assert_eq!(kernel.features, kernel2.features);
 			assert_eq!(kernel2.excess, commit);
 			assert_eq!(kernel2.excess_sig, sig.clone());
@@ -3135,8 +3314,8 @@ mod test {
 
 		// Test with "default" protocol version.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &kernel, true).expect("serialized failed");
-		let kernel2: TxKernel = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+		ser::serialize_network_default(0, &mut vec, &kernel, true).expect("serialized failed");
+		let kernel2: TxKernel = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 		assert_eq!(kernel.features, kernel2.features);
 		assert_eq!(kernel2.excess, commit);
 		assert_eq!(kernel2.excess_sig, sig.clone());
@@ -3169,9 +3348,9 @@ mod test {
 		// Test explicit protocol version.
 		for version in vec![ProtocolVersion(1), ProtocolVersion(2)] {
 			let mut vec = vec![];
-			ser::serialize(&mut vec, version, 0, &kernel, true).expect("serialized failed");
+			ser::serialize_network(&mut vec, version, 0, &kernel, true).expect("serialized failed");
 			let kernel2: TxKernel =
-				ser::deserialize_strict(&mut &vec[..], version, 0, true).unwrap();
+				ser::deserialize_network_strict(&mut &vec[..], version, 0, true).unwrap();
 			assert_eq!(kernel.features, kernel2.features);
 			assert_eq!(kernel2.excess, commit);
 			assert_eq!(kernel2.excess_sig, sig.clone());
@@ -3179,8 +3358,8 @@ mod test {
 
 		// Test with "default" protocol version.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &kernel, true).expect("serialized failed");
-		let kernel2: TxKernel = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+		ser::serialize_network_default(0, &mut vec, &kernel, true).expect("serialized failed");
+		let kernel2: TxKernel = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 		assert_eq!(kernel.features, kernel2.features);
 		assert_eq!(kernel2.excess, commit);
 		assert_eq!(kernel2.excess_sig, sig.clone());
@@ -3276,11 +3455,6 @@ mod test {
 
 	#[test]
 	fn input_short_id() {
-		fn assert_short_id_eq(actual: &ShortId, expected: &ShortId) {
-			assert_eq!(actual.as_ref(), expected.as_ref());
-			assert!(ser::hashes_equal(0, actual, expected).unwrap());
-		}
-
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let keychain = ExtKeychain::from_seed(&secp, &[0; 32], false).unwrap();
 		let key_id = ExtKeychain::derive_key_id(1, 1, 0, 0, 0).unwrap();
@@ -3322,14 +3496,14 @@ mod test {
 		let expected = KernelFeatures::Plain {
 			fee: 10u32.try_into().unwrap(),
 		};
-		ser::serialize_default(0, &mut vec, &expected, true)?;
-		let features: KernelFeatures = ser::deserialize_default(0, &mut &vec[..], true)?;
+		ser::serialize_network_default(0, &mut vec, &expected, true)?;
+		let features: KernelFeatures = ser::deserialize_network_default(0, &mut &vec[..], true)?;
 		assert_eq!(features, expected);
 
 		let mut vec = vec![];
 		let expected = KernelFeatures::Coinbase;
-		ser::serialize_default(0, &mut vec, &expected, true)?;
-		let features: KernelFeatures = ser::deserialize_default(0, &mut &vec[..], true)?;
+		ser::serialize_network_default(0, &mut vec, &expected, true)?;
+		let features: KernelFeatures = ser::deserialize_network_default(0, &mut &vec[..], true)?;
 		assert_eq!(features, expected);
 
 		let mut vec = vec![];
@@ -3337,15 +3511,16 @@ mod test {
 			fee: 10u32.try_into().unwrap(),
 			lock_height: 100,
 		};
-		ser::serialize_default(0, &mut vec, &expected, true)?;
-		let features: KernelFeatures = ser::deserialize_default(0, &mut &vec[..], true)?;
+		ser::serialize_network_default(0, &mut vec, &expected, true)?;
+		let features: KernelFeatures = ser::deserialize_network_default(0, &mut &vec[..], true)?;
 		assert_eq!(features, expected);
 
 		// NRD kernel support not enabled by default.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &(3u8, 10u64, 100u16), true)
+		ser::serialize_network_default(0, &mut vec, &(3u8, 10u64, 100u16), true)
 			.expect("serialized failed");
-		let res: Result<KernelFeatures, _> = ser::deserialize_default(0, &mut &vec[..], true);
+		let res: Result<KernelFeatures, _> =
+			ser::deserialize_network_default(0, &mut &vec[..], true);
 		assert!(matches!(
 			res,
 			Err(ser::Error::CorruptedData(ref msg)) if msg == "NRD is disabled"
@@ -3353,8 +3528,9 @@ mod test {
 
 		// Additional kernel features unsupported.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &(4u8), true).expect("serialized failed");
-		let res: Result<KernelFeatures, _> = ser::deserialize_default(0, &mut &vec[..], true);
+		ser::serialize_network_default(0, &mut vec, &(4u8), true).expect("serialized failed");
+		let res: Result<KernelFeatures, _> =
+			ser::deserialize_network_default(0, &mut &vec[..], true);
 		assert!(matches!(
 			res,
 			Err(ser::Error::CorruptedData(ref msg)) if msg == "Unknown kernel feature 4"
@@ -3369,8 +3545,8 @@ mod test {
 		global::set_local_nrd_enabled(true);
 
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &(3u8, 10u64, 100u16), true)?;
-		let features: KernelFeatures = ser::deserialize_default(0, &mut &vec[..], true)?;
+		ser::serialize_network_default(0, &mut vec, &(3u8, 10u64, 100u16), true)?;
+		let features: KernelFeatures = ser::deserialize_network_default(0, &mut &vec[..], true)?;
 		assert_eq!(
 			features,
 			KernelFeatures::NoRecentDuplicate {
@@ -3381,8 +3557,9 @@ mod test {
 
 		// NRD with relative height 0 is invalid.
 		vec.clear();
-		ser::serialize_default(0, &mut vec, &(3u8, 10u64, 0u16), true)?;
-		let res: Result<KernelFeatures, _> = ser::deserialize_default(0, &mut &vec[..], true);
+		ser::serialize_network_default(0, &mut vec, &(3u8, 10u64, 0u16), true)?;
+		let res: Result<KernelFeatures, _> =
+			ser::deserialize_network_default(0, &mut &vec[..], true);
 		assert!(matches!(
 			res,
 			Err(ser::Error::CorruptedData(ref msg))
@@ -3392,8 +3569,9 @@ mod test {
 		// NRD with relative height WEEK_HEIGHT+1 is invalid.
 		vec.clear();
 		let invalid_height = consensus::WEEK_HEIGHT + 1;
-		ser::serialize_default(0, &mut vec, &(3u8, 10u64, invalid_height as u16), true)?;
-		let res: Result<KernelFeatures, _> = ser::deserialize_default(0, &mut &vec[..], true);
+		ser::serialize_network_default(0, &mut vec, &(3u8, 10u64, invalid_height as u16), true)?;
+		let res: Result<KernelFeatures, _> =
+			ser::deserialize_network_default(0, &mut &vec[..], true);
 		assert!(matches!(
 			res,
 			Err(ser::Error::CorruptedData(ref msg))
@@ -3402,8 +3580,9 @@ mod test {
 
 		// Kernel variant 4 (and above) is invalid.
 		let mut vec = vec![];
-		ser::serialize_default(0, &mut vec, &(4u8), true)?;
-		let res: Result<KernelFeatures, _> = ser::deserialize_default(0, &mut &vec[..], true);
+		ser::serialize_network_default(0, &mut vec, &(4u8), true)?;
+		let res: Result<KernelFeatures, _> =
+			ser::deserialize_network_default(0, &mut &vec[..], true);
 		assert!(matches!(
 			res,
 			Err(ser::Error::CorruptedData(ref msg)) if msg == "Unknown kernel feature 4"

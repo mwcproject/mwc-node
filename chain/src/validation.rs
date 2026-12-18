@@ -20,7 +20,6 @@ pub(crate) struct ValidationFlags {
 	pub kernel_mmr: bool,
 	pub roots: bool,
 	pub sizes: bool,
-	pub output_rangeproof_leaf_sets: bool,
 	pub output_pos_index: bool,
 	pub kernel_sums: bool,
 	pub rangeproofs: bool,
@@ -58,7 +57,7 @@ pub(crate) fn reset_body(context_id: u32) {
 	}
 }
 
-/// Explicit chain validation reruns only the checks performed by Extension::validate.
+/// Explicit chain validation reruns only the checks performed by `Extension::validate_in_batch`.
 pub(crate) fn reset_txhashset(context_id: u32, fast_validation: bool) {
 	if let Some(flags) = CONTEXT_VALIDATIONS.write().get_mut(&context_id) {
 		*flags = ValidationFlags {

@@ -15,7 +15,6 @@
 
 pub mod common;
 
-use crate::common::ChainAdapter;
 use crate::common::*;
 use mwc_core::global;
 use mwc_core::ser;
@@ -25,7 +24,7 @@ use mwc_keychain::{ExtKeychain, Keychain};
 use std::sync::Arc;
 
 #[test]
-fn test_transaction_pool_block_reconciliation() {
+fn reconcile_block_keeps_only_transactions_valid_at_the_new_tip() {
 	mwc_util::init_test_logger().unwrap();
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
@@ -35,14 +34,14 @@ fn test_transaction_pool_block_reconciliation() {
 		ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
 			.unwrap();
 
-	let db_root = "target/.block_reconciliation";
+	let db_root = "target/.txpool_reconciliation";
 	clean_output_dir(db_root.into());
 
 	let genesis = genesis_block(&keychain);
 	let chain = Arc::new(init_chain(&secp, db_root, genesis));
 
 	// Initialize a new pool with our chain adapter.
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 

@@ -6,9 +6,9 @@ see its [cold-wallet guide](https://github.com/mwcproject/mwc-qt-wallet/blob/mas
 for snapshot export/import and `.mwctx` publication through the GUI.
 
 An offline wallet needs chain data from an online node on the same network to
-select unspent outputs and later see confirmations. Stop a node before copying
-its database; do not copy a live LMDB/txhashset directory piecemeal. Use the
-Qt snapshot workflow or a complete, compatible stopped-node data copy.
+select unspent outputs and later see confirmations. Use the Qt snapshot
+workflow or stop the node before copying its complete, compatible
+`chain_mdbx` directory.
 Keep the signing machine disconnected and never move its seed to the online node.
 
 ## CLI workflow

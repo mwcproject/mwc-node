@@ -263,7 +263,7 @@ fn commit_wrapper_write_rejects_invalid_commitment() {
 	let input = CommitWrapper::from(invalid_commit);
 	let mut bytes = vec![];
 
-	let err = ser::serialize_default(0, &mut bytes, &input, true).unwrap_err();
+	let err = ser::serialize_network_default(0, &mut bytes, &input, true).unwrap_err();
 	assert!(err
 		.to_string()
 		.contains("Unable to write Pedersen commitment"));
@@ -280,7 +280,7 @@ fn input_write_rejects_invalid_commitment() {
 	let input = Input::new(OutputFeatures::Plain, invalid_commit);
 	let mut bytes = vec![];
 
-	let err = ser::serialize_default(0, &mut bytes, &input, true).unwrap_err();
+	let err = ser::serialize_network_default(0, &mut bytes, &input, true).unwrap_err();
 	assert!(err
 		.to_string()
 		.contains("Unable to write Pedersen commitment"));
@@ -307,7 +307,7 @@ fn output_identifier_write_rejects_invalid_commitment() {
 	};
 	let mut bytes = vec![];
 
-	let err = ser::serialize_default(0, &mut bytes, &identifier, true).unwrap_err();
+	let err = ser::serialize_network_default(0, &mut bytes, &identifier, true).unwrap_err();
 	assert!(err
 		.to_string()
 		.contains("Unable to write Pedersen commitment"));
@@ -318,7 +318,7 @@ fn output_identifier_write_rejects_invalid_commitment() {
 		.contains("Unable to write Pedersen commitment"));
 
 	let output = identifier.into_output(RangeProof::zero());
-	let err = ser::serialize_default(0, &mut bytes, &output, true).unwrap_err();
+	let err = ser::serialize_network_default(0, &mut bytes, &output, true).unwrap_err();
 	assert!(err
 		.to_string()
 		.contains("Unable to write Pedersen commitment"));
@@ -370,8 +370,8 @@ fn test_output_ser_deser() {
 	let out = Output::new(OutputFeatures::Plain, commit, proof);
 
 	let mut vec = vec![];
-	ser::serialize_default(0, &mut vec, &out, true).expect("serialized failed");
-	let dout: Output = ser::deserialize_default(0, &mut &vec[..], true).unwrap();
+	ser::serialize_network_default(0, &mut vec, &out, true).expect("serialized failed");
+	let dout: Output = ser::deserialize_network_default(0, &mut &vec[..], true).unwrap();
 
 	assert_eq!(dout.features(), OutputFeatures::Plain);
 	assert_eq!(dout.commitment(), out.commitment());
@@ -402,7 +402,8 @@ fn rangeproof_json_deser_rejects_oversized_input() {
 #[test]
 fn rangeproof_read_rejects_oversized_length() {
 	let bytes = ((MAX_PROOF_SIZE + 1) as u64).to_be_bytes();
-	let err = ser::deserialize_default::<RangeProof, _>(0, &mut &bytes[..], true).unwrap_err();
+	let err =
+		ser::deserialize_network_default::<RangeProof, _>(0, &mut &bytes[..], true).unwrap_err();
 	assert!(matches!(err, ser::Error::TooLargeReadErr(_)));
 }
 

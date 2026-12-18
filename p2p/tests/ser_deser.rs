@@ -18,7 +18,10 @@ use mwc_crates::num::FromPrimitive;
 // Test that Healthy == 0.
 #[test]
 fn test_store_state_enum() {
-	assert_eq!(mwc_p2p::State::from_i32(0), Some(mwc_p2p::State::Healthy));
+	assert_eq!(
+		mwc_p2p::PeerState::from_i32(0),
+		Some(mwc_p2p::PeerState::Healthy)
+	);
 }
 
 #[test]

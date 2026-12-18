@@ -24,14 +24,14 @@ use super::ensure_complete_pmmr_size;
 
 /// Rewindable (but readonly) view of the kernel set (based on kernel MMR).
 pub struct RewindableKernelView<'a> {
-	pmmr: RewindablePMMR<'a, TxKernel, PMMRBackend<TxKernel>>,
+	pmmr: RewindablePMMR<'a, TxKernel, PMMRBackend<'a, TxKernel>>,
 	header: BlockHeader,
 }
 
 impl<'a> RewindableKernelView<'a> {
 	/// Build a new readonly kernel view.
-	pub fn new(
-		pmmr: RewindablePMMR<'a, TxKernel, PMMRBackend<TxKernel>>,
+	pub fn new_in_batch(
+		pmmr: RewindablePMMR<'a, TxKernel, PMMRBackend<'a, TxKernel>>,
 		header: BlockHeader,
 	) -> RewindableKernelView<'a> {
 		RewindableKernelView { pmmr, header }
@@ -40,7 +40,7 @@ impl<'a> RewindableKernelView<'a> {
 	/// Rewind this readonly view to a previous block.
 	/// We accomplish this in a readonly way because we can rewind the PMMR
 	/// via last_pos, without rewinding the underlying backend files.
-	pub fn rewind(&mut self, header: &BlockHeader) -> Result<(), Error> {
+	pub fn rewind_in_batch(&mut self, header: &BlockHeader) -> Result<(), Error> {
 		ensure_complete_pmmr_size(header.kernel_mmr_size)?;
 		self.pmmr
 			.rewind(header.kernel_mmr_size)
@@ -57,8 +57,8 @@ impl<'a> RewindableKernelView<'a> {
 	/// header, rewind and check each root. This fixes a potential weakness in
 	/// fast sync where a reorg past the horizon could allow a whole rewrite of
 	/// the kernel set.
-	pub fn validate_root(&self) -> Result<(), Error> {
-		let root = self.readonly_pmmr().root()?;
+	pub fn validate_root_in_batch(&self) -> Result<(), Error> {
+		let root = self.readonly_pmmr_in_batch().root()?;
 		if root != self.header.kernel_root {
 			return Err(Error::InvalidTxHashSet(format!(
 				"Kernel root at {} does not match",
@@ -69,7 +69,9 @@ impl<'a> RewindableKernelView<'a> {
 	}
 
 	/// Readonly view of our internal data.
-	pub fn readonly_pmmr(&'_ self) -> ReadonlyPMMR<'_, TxKernel, PMMRBackend<TxKernel>> {
+	pub fn readonly_pmmr_in_batch(
+		&'_ self,
+	) -> ReadonlyPMMR<'_, TxKernel, PMMRBackend<'a, TxKernel>> {
 		self.pmmr.as_readonly()
 	}
 }

@@ -21,7 +21,6 @@ use mwc_crates::log::error;
 
 use crate::core::hash::Hash;
 use crate::core::pmmr::{self, Backend, Error};
-use crate::core::BlockHeader;
 use crate::ser::PMMRable;
 
 /// Simple/minimal/naive MMR backend implementation backed by Vec<T> and Vec<Hash>.
@@ -339,16 +338,6 @@ impl<T: PMMRable> Backend<T> for VecBackend<T> {
 		Ok(self.removed.insert(pos0))
 	}
 
-	//fn remove_from_leaf_set(&mut self, _pos0: u64) {
-	//	unimplemented!()
-	//}
-
-	fn reset_prune_list(&mut self) -> Result<(), Error> {
-		Err(Error::InvalidState(
-			"reset_prune_list is not supported by VecBackend".into(),
-		))
-	}
-
 	fn rewind(&mut self, position: u64, rewind_rm_pos: &Bitmap) -> Result<(), Error> {
 		self.detach_tail(position)?;
 		for pos1 in rewind_rm_pos.iter() {
@@ -362,12 +351,6 @@ impl<T: PMMRable> Backend<T> for VecBackend<T> {
 		}
 		Ok(())
 	}
-
-	fn snapshot(&self, _header: &BlockHeader) -> Result<(), Error> {
-		Err(Error::NotSupported("VecBackend snapshot()".into()))
-	}
-
-	fn release_files(&mut self) {}
 
 	fn dump_stats(&self) {}
 }

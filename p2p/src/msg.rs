@@ -29,9 +29,10 @@ use mwc_core::core::{
 	UntrustedCompactBlock,
 };
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::{self, ProtocolVersion, Readable, Reader, StreamingReader, Writeable, Writer};
-use mwc_core::ser_multiread;
-use mwc_core::ser_multiwrite;
+use mwc_core::ser::{
+	self, NetworkReadable, NetworkReader, NetworkWriteable, NetworkWriter, ProtocolVersion, Reader,
+	StreamingNetworkReader,
+};
 use mwc_core::{consensus, global};
 use mwc_crates::bytes::Bytes;
 use mwc_crates::enum_primitive::{
@@ -181,14 +182,14 @@ impl Msg {
 		self.header.msg_type
 	}
 
-	pub fn new<T: Writeable>(
+	pub fn new<T: NetworkWriteable>(
 		msg_type: Type,
 		msg: T,
 		version: ProtocolVersion,
 		context_id: u32,
 		block_extra: bool,
 	) -> Result<Msg, Error> {
-		let body = ser::ser_vec(context_id, &msg, version, block_extra)?;
+		let body = ser::serialize_network_vec(context_id, &msg, version, block_extra)?;
 		// Inbound message headers are checked against max_msg_size() because the
 		// advertised length is peer-controlled. Outbound messages are produced by
 		// local send paths after local validation, so this constructor deliberately
@@ -211,7 +212,7 @@ impl Msg {
 ///
 /// Note: We return a MsgHeaderWrapper here as we may encounter an unknown msg type.
 ///
-pub fn read_header<R: Read>(
+pub fn read_network_header<R: Read>(
 	stream: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
@@ -220,27 +221,27 @@ pub fn read_header<R: Read>(
 	let mut head = vec![0u8; MsgHeader::LEN];
 	stream.read_exact(&mut head)?;
 	let header: MsgHeaderWrapper =
-		ser::deserialize_strict(&mut &head[..], version, context_id, block_extra)?;
+		ser::deserialize_network_strict(&mut &head[..], version, context_id, block_extra)?;
 	Ok(header)
 }
 
 /// Read a single item from the provided stream, always blocking until we
 /// have a result (or timeout).
 /// Returns the item and the total bytes read.
-pub fn read_item<T: Readable, R: Read>(
+pub fn read_network_item<T: NetworkReadable, R: Read>(
 	stream: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
 	block_extra: bool,
 ) -> Result<(T, u64), Error> {
-	let mut reader = StreamingReader::new(stream, version, context_id, block_extra);
-	let res = T::read(&mut reader)?;
+	let mut reader = StreamingNetworkReader::new(stream, version, context_id, block_extra);
+	let res = T::read_network(&mut reader)?;
 	Ok((res, reader.total_bytes_read()))
 }
 
 /// Read a message body from the provided stream, always blocking
 /// until we have a result (or timeout).
-pub fn read_body<T: Readable, R: Read>(
+pub fn read_network_body<T: NetworkReadable, R: Read>(
 	h: &MsgHeader,
 	stream: &mut R,
 	version: ProtocolVersion,
@@ -251,29 +252,29 @@ pub fn read_body<T: Readable, R: Read>(
 	stream.read_exact(&mut body)?;
 	// From the stream we might drop ending data because of forward compatibility. Future versions
 	// might have some extra data.
-	ser::deserialize_permissive(&mut &body[..], version, context_id, block_extra)
+	ser::deserialize_network_permissive(&mut &body[..], version, context_id, block_extra)
 		.map_err(From::from)
 }
 
 /// Read (an unknown) message from the provided stream and discard it.
-pub fn read_discard<R: Read>(msg_len: usize, stream: &mut R) -> Result<(), Error> {
+pub fn discard_network_message<R: Read>(msg_len: usize, stream: &mut R) -> Result<(), Error> {
 	let mut buffer = vec![0u8; msg_len];
 	stream.read_exact(&mut buffer)?;
 	Ok(())
 }
 
 /// Reads a full message from the underlying stream.
-pub fn read_message<T: Readable, R: Read>(
+pub fn read_network_message<T: NetworkReadable, R: Read>(
 	stream: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
 	msg_type: Type,
 	block_extra: bool,
 ) -> Result<T, Error> {
-	match read_header(stream, version, context_id, block_extra)? {
+	match read_network_header(stream, version, context_id, block_extra)? {
 		MsgHeaderWrapper::Known(header) => {
 			if header.msg_type == msg_type {
-				read_body(&header, stream, version, context_id, block_extra)
+				read_network_body(&header, stream, version, context_id, block_extra)
 			} else {
 				Err(Error::BadMessage(format!(
 					"header.msg_type={:?} but expected {:?}",
@@ -282,7 +283,7 @@ pub fn read_message<T: Readable, R: Read>(
 			}
 		}
 		MsgHeaderWrapper::Unknown(msg_len, tp) => {
-			read_discard(msg_len, stream)?;
+			discard_network_message(msg_len, stream)?;
 			Err(Error::BadMessage(format!(
 				"Unknown massage of length {} and type {}",
 				msg_len, tp
@@ -291,7 +292,7 @@ pub fn read_message<T: Readable, R: Read>(
 	}
 }
 
-pub fn write_message<W: Write>(
+pub fn write_network_message<W: Write>(
 	stream: &mut W,
 	msgs: &Vec<Msg>,
 	tracker: Option<&Arc<RecursiveRwLock<Tracker>>>,
@@ -305,7 +306,7 @@ pub fn write_message<W: Write>(
 			msg.header.msg_type
 		);
 		// Message headers have no block extra data; the body is already encoded.
-		tmp_buf.extend(ser::ser_vec(
+		tmp_buf.extend(ser::serialize_network_vec(
 			msg.context_id,
 			&msg.header,
 			msg.version,
@@ -364,28 +365,25 @@ impl MsgHeader {
 	}
 }
 
-impl Writeable for MsgHeader {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		ser_multiwrite!(
-			writer,
-			[write_u8, self.magic[0]],
-			[write_u8, self.magic[1]],
-			[write_u8, self.msg_type as u8],
-			[write_u64, self.msg_len as u64]
-		);
-		Ok(())
+impl NetworkWriteable for MsgHeader {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_u8(self.magic[0])?;
+		writer.write_u8(self.magic[1])?;
+		writer.write_u8(self.msg_type as u8)?;
+		writer.write_u64(self.msg_len as u64)
 	}
 }
 
-impl Readable for MsgHeaderWrapper {
-	fn read<R: Reader>(reader: &mut R) -> Result<MsgHeaderWrapper, ser::Error> {
+impl NetworkReadable for MsgHeaderWrapper {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<MsgHeaderWrapper, ser::Error> {
 		let m = magic(reader.get_context_id());
 		reader.expect_u8(m[0])?;
 		reader.expect_u8(m[1])?;
 
 		// Read the msg header.
 		// We do not yet know if the msg type is one we support locally.
-		let (t, msg_len) = ser_multiread!(reader, read_u8, read_u64);
+		let t = reader.read_u8()?;
+		let msg_len = reader.read_u64()?;
 
 		// Attempt to convert the msg type byte into one of our known msg type enum variants.
 		// Check the msg_len while we are at it.
@@ -408,7 +406,10 @@ impl Readable for MsgHeaderWrapper {
 				}
 
 				let msg_len = usize::try_from(msg_len).map_err(|_| {
-					ser::Error::DataOverflow(format!("MsgHeaderWrapper::read, msg_len={}", msg_len))
+					ser::Error::DataOverflow(format!(
+						"MsgHeaderWrapper::read_network, msg_len={}",
+						msg_len
+					))
 				})?;
 
 				Ok(MsgHeaderWrapper::Known(MsgHeader {
@@ -435,7 +436,10 @@ impl Readable for MsgHeaderWrapper {
 				}
 
 				let msg_len = usize::try_from(msg_len).map_err(|_| {
-					ser::Error::DataOverflow(format!("MsgHeaderWrapper::read, msg_len={}", msg_len))
+					ser::Error::DataOverflow(format!(
+						"MsgHeaderWrapper::read_network, msg_len={}",
+						msg_len
+					))
 				})?;
 
 				Ok(MsgHeaderWrapper::Unknown(msg_len, t))
@@ -472,17 +476,14 @@ pub struct Hand {
 	pub onion_sig_timestamp: Option<i64>,
 }
 
-impl Writeable for Hand {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.version.write(writer)?;
-		ser_multiwrite!(
-			writer,
-			[write_u32, self.capabilities.bits()],
-			[write_u64, self.nonce]
-		);
-		self.total_difficulty.write(writer)?;
-		self.sender_addr.write(writer)?;
-		self.receiver_addr.write(writer)?;
+impl NetworkWriteable for Hand {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.version.write_network(writer)?;
+		writer.write_u32(self.capabilities.bits())?;
+		writer.write_u64(self.nonce)?;
+		self.total_difficulty.write_network(writer)?;
+		self.sender_addr.write_network(writer)?;
+		self.receiver_addr.write_network(writer)?;
 		if self.user_agent.len() > 10_000 {
 			return Err(ser::Error::TooLargeWriteErr(format!(
 				"Unreasonable long User Agent. UA length is {}",
@@ -490,7 +491,7 @@ impl Writeable for Hand {
 			)));
 		}
 		writer.write_bytes(&self.user_agent)?;
-		self.genesis.write(writer)?;
+		self.genesis.write_network(writer)?;
 		if self.version.value() > 3 {
 			writer.write_u64(self.tx_fee_base)?;
 		}
@@ -515,31 +516,32 @@ impl Writeable for Hand {
 	}
 }
 
-impl Readable for Hand {
-	fn read<R: Reader>(reader: &mut R) -> Result<Hand, ser::Error> {
-		let version = ProtocolVersion::read(reader)?;
-		let (capab, nonce) = ser_multiread!(reader, read_u32, read_u64);
+impl NetworkReadable for Hand {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Hand, ser::Error> {
+		let version = ProtocolVersion::read_network(reader)?;
+		let capab = reader.read_u32()?;
+		let nonce = reader.read_u64()?;
 		// Handshake capability bits are optional peer features, not consensus
 		// data. Accept unknown future bits and downgrade them to the capabilities
 		// this binary knows how to negotiate.
 		let capabilities = Capabilities::from_bits_truncate(capab);
-		let total_difficulty = Difficulty::read(reader)?;
-		let sender_addr = PeerAddr::read(reader)?;
-		let receiver_addr = PeerAddr::read(reader)?;
+		let total_difficulty = Difficulty::read_network(reader)?;
+		let sender_addr = PeerAddr::read_network(reader)?;
+		let receiver_addr = PeerAddr::read_network(reader)?;
 		let ua = reader.read_bytes_len_prefix()?;
 		let user_agent = String::from_utf8(ua)
 			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read User Agent, {}", e)))?;
 		validate_user_agent(&user_agent, "Hand.user_agent")?;
-		let genesis = Hash::read(reader)?;
+		let genesis = Hash::read_network(reader)?;
 		let tx_fee_base = if version.value() > 3 {
 			reader.read_u64()?
 		} else {
 			// Default base fee before we start lowering it.
 			consensus::MILLI_MWC
 		};
-		let onion_sig = read_optional_onion_sig(reader)?;
+		let onion_sig = read_network_optional_onion_sig(reader)?;
 		let onion_sig_timestamp = if onion_sig.is_some() {
-			read_optional_onion_sig_timestamp(reader)?
+			read_network_optional_onion_sig_timestamp(reader)?
 		} else {
 			None
 		};
@@ -569,7 +571,7 @@ pub(crate) fn validate_user_agent(user_agent: &str, field: &str) -> Result<(), s
 	Ok(())
 }
 
-fn read_optional_onion_sig<R: Reader>(
+fn read_network_optional_onion_sig<R: Reader>(
 	reader: &mut R,
 ) -> Result<Option<[u8; ONION_PROOF_SIGNATURE_LEN]>, ser::Error> {
 	let bytes_before = reader.bytes_read();
@@ -592,7 +594,9 @@ fn read_optional_onion_sig<R: Reader>(
 	}
 }
 
-fn read_optional_onion_sig_timestamp<R: Reader>(reader: &mut R) -> Result<Option<i64>, ser::Error> {
+fn read_network_optional_onion_sig_timestamp<R: Reader>(
+	reader: &mut R,
+) -> Result<Option<i64>, ser::Error> {
 	let bytes_before = reader.bytes_read();
 	match reader.read_i64() {
 		Ok(timestamp) => Ok(Some(timestamp)),
@@ -625,8 +629,8 @@ pub struct Shake {
 	pub tx_fee_base: u64,
 }
 
-impl Writeable for Shake {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for Shake {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let protocol_version = writer.protocol_version();
 		let user_agent_len = self.user_agent.len() as u64;
 		let tx_fee_len = if protocol_version.value() > 3 { 8 } else { 0 };
@@ -641,11 +645,11 @@ impl Writeable for Shake {
 			)));
 		}
 
-		protocol_version.write(writer)?;
+		protocol_version.write_network(writer)?;
 		writer.write_u32(self.capabilities.bits())?;
-		self.total_difficulty.write(writer)?;
+		self.total_difficulty.write_network(writer)?;
 		writer.write_bytes(&self.user_agent)?;
-		self.genesis.write(writer)?;
+		self.genesis.write_network(writer)?;
 		if protocol_version.value() > 3 {
 			writer.write_u64(self.tx_fee_base)?;
 		}
@@ -653,20 +657,20 @@ impl Writeable for Shake {
 	}
 }
 
-impl Readable for Shake {
-	fn read<R: Reader>(reader: &mut R) -> Result<Shake, ser::Error> {
-		let version = ProtocolVersion::read(reader)?;
+impl NetworkReadable for Shake {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Shake, ser::Error> {
+		let version = ProtocolVersion::read_network(reader)?;
 		let capab = reader.read_u32()?;
 		// Handshake capability bits are optional peer features, not consensus
 		// data. Accept unknown future bits and downgrade them to the capabilities
 		// this binary knows how to negotiate.
 		let capabilities = Capabilities::from_bits_truncate(capab);
-		let total_difficulty = Difficulty::read(reader)?;
+		let total_difficulty = Difficulty::read_network(reader)?;
 		let ua = reader.read_bytes_len_prefix()?;
 		let user_agent = String::from_utf8(ua)
 			.map_err(|e| ser::Error::CorruptedData(format!("Fail to read User Agent, {}", e)))?;
 		validate_user_agent(&user_agent, "Shake.user_agent")?;
-		let genesis = Hash::read(reader)?;
+		let genesis = Hash::read_network(reader)?;
 		let tx_fee_base = if version.value() > 3 {
 			reader.read_u64()?
 		} else {
@@ -691,14 +695,14 @@ pub struct GetPeerAddrs {
 	pub capabilities: Capabilities,
 }
 
-impl Writeable for GetPeerAddrs {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for GetPeerAddrs {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u32(self.capabilities.bits())
 	}
 }
 
-impl Readable for GetPeerAddrs {
-	fn read<R: Reader>(reader: &mut R) -> Result<GetPeerAddrs, ser::Error> {
+impl NetworkReadable for GetPeerAddrs {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<GetPeerAddrs, ser::Error> {
 		let capab = reader.read_u32()?;
 		// Capability bits can come from a future node version, so we may not
 		// recognize every bit yet. Drop unknown bits before peer filtering:
@@ -720,8 +724,8 @@ pub struct PeerAddrs {
 	pub peers: Vec<PeerAddr>,
 }
 
-impl Writeable for PeerAddrs {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for PeerAddrs {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if self.peers.len() > MAX_PEER_ADDRS as usize {
 			return Err(ser::Error::TooLargeWriteErr(
 				"peer.len larger then the limit".to_string(),
@@ -729,14 +733,14 @@ impl Writeable for PeerAddrs {
 		}
 		writer.write_u32(self.peers.len() as u32)?;
 		for p in &self.peers {
-			p.write(writer)?;
+			p.write_network(writer)?;
 		}
 		Ok(())
 	}
 }
 
-impl Readable for PeerAddrs {
-	fn read<R: Reader>(reader: &mut R) -> Result<PeerAddrs, ser::Error> {
+impl NetworkReadable for PeerAddrs {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<PeerAddrs, ser::Error> {
 		let peer_count = reader.read_u32()?;
 		if peer_count > MAX_PEER_ADDRS {
 			return Err(ser::Error::TooLargeReadErr(
@@ -747,7 +751,7 @@ impl Readable for PeerAddrs {
 		}
 		let mut peers = Vec::with_capacity(peer_count as usize);
 		for _ in 0..peer_count {
-			peers.push(PeerAddr::read(reader)?);
+			peers.push(PeerAddr::read_network(reader)?);
 		}
 		Ok(PeerAddrs { peers })
 	}
@@ -800,21 +804,21 @@ pub struct PeerError {
 	pub message: String,
 }
 
-impl Writeable for PeerError {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for PeerError {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if self.message.len() > 10_000 {
 			return Err(ser::Error::TooLargeWriteErr(format!(
 				"Unreasonable long PeerError message. length is {}",
 				self.message.len()
 			)));
 		}
-		ser_multiwrite!(writer, [write_u32, self.code], [write_bytes, &self.message]);
-		Ok(())
+		writer.write_u32(self.code)?;
+		writer.write_bytes(&self.message)
 	}
 }
 
-impl Readable for PeerError {
-	fn read<R: Reader>(reader: &mut R) -> Result<PeerError, ser::Error> {
+impl NetworkReadable for PeerError {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<PeerError, ser::Error> {
 		let code = reader.read_u32()?;
 		let msg = reader.read_bytes_len_prefix()?;
 		let message = String::from_utf8(msg)
@@ -832,8 +836,8 @@ pub struct Locator {
 	pub hashes: Vec<Hash>,
 }
 
-impl Writeable for Locator {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for Locator {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if self.hashes.len() > MAX_LOCATORS as usize {
 			return Err(ser::Error::TooLargeWriteErr(format!(
 				"Storing too many locators: {}",
@@ -842,14 +846,14 @@ impl Writeable for Locator {
 		}
 		writer.write_u8(self.hashes.len() as u8)?;
 		for h in &self.hashes {
-			h.write(writer)?
+			h.write_network(writer)?
 		}
 		Ok(())
 	}
 }
 
-impl Readable for Locator {
-	fn read<R: Reader>(reader: &mut R) -> Result<Locator, ser::Error> {
+impl NetworkReadable for Locator {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Locator, ser::Error> {
 		let len = reader.read_u8()?;
 		if len > (MAX_LOCATORS as u8) {
 			return Err(ser::Error::TooLargeReadErr(format!(
@@ -859,7 +863,7 @@ impl Readable for Locator {
 		}
 		let mut hashes = Vec::with_capacity(len as usize);
 		for _ in 0..len {
-			hashes.push(Hash::read(reader)?);
+			hashes.push(Hash::read_network(reader)?);
 		}
 		Ok(Locator { hashes: hashes })
 	}
@@ -870,8 +874,8 @@ pub struct Headers {
 	pub headers: Vec<BlockHeader>,
 }
 
-impl Writeable for Headers {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for Headers {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		if self.headers.len() > MAX_BLOCK_HEADERS as usize {
 			return Err(ser::Error::TooLargeWriteErr(format!(
 				"too many block headers: {}, max: {}",
@@ -881,7 +885,7 @@ impl Writeable for Headers {
 		}
 		writer.write_u16(self.headers.len() as u16)?;
 		for h in &self.headers {
-			h.write(writer)?
+			h.write_network(writer)?
 		}
 		Ok(())
 	}
@@ -896,17 +900,17 @@ pub struct Ping {
 	pub height: u64,
 }
 
-impl Writeable for Ping {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.total_difficulty.write(writer)?;
-		self.height.write(writer)?;
+impl NetworkWriteable for Ping {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.total_difficulty.write_network(writer)?;
+		self.height.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for Ping {
-	fn read<R: Reader>(reader: &mut R) -> Result<Ping, ser::Error> {
-		let total_difficulty = Difficulty::read(reader)?;
+impl NetworkReadable for Ping {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Ping, ser::Error> {
+		let total_difficulty = Difficulty::read_network(reader)?;
 		let height = reader.read_u64()?;
 		Ok(Ping {
 			total_difficulty,
@@ -924,17 +928,17 @@ pub struct Pong {
 	pub height: u64,
 }
 
-impl Writeable for Pong {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.total_difficulty.write(writer)?;
-		self.height.write(writer)?;
+impl NetworkWriteable for Pong {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.total_difficulty.write_network(writer)?;
+		self.height.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for Pong {
-	fn read<R: Reader>(reader: &mut R) -> Result<Pong, ser::Error> {
-		let total_difficulty = Difficulty::read(reader)?;
+impl NetworkReadable for Pong {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Pong, ser::Error> {
+		let total_difficulty = Difficulty::read_network(reader)?;
 		let height = reader.read_u64()?;
 		Ok(Pong {
 			total_difficulty,
@@ -949,16 +953,16 @@ pub struct BanReason {
 	pub ban_reason: ReasonForBan,
 }
 
-impl Writeable for BanReason {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for BanReason {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let ban_reason_i32 = self.ban_reason as i32;
-		ban_reason_i32.write(writer)?;
+		ban_reason_i32.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for BanReason {
-	fn read<R: Reader>(reader: &mut R) -> Result<BanReason, ser::Error> {
+impl NetworkReadable for BanReason {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<BanReason, ser::Error> {
 		let ban_reason_i32 = reader.read_i32()?;
 
 		let ban_reason = ReasonForBan::from_i32(ban_reason_i32).ok_or(
@@ -975,15 +979,15 @@ pub struct HashHeadersData {
 	pub archive_height: u64,
 }
 
-impl Writeable for HashHeadersData {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for HashHeadersData {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u64(self.archive_height)?;
 		Ok(())
 	}
 }
 
-impl Readable for HashHeadersData {
-	fn read<R: Reader>(reader: &mut R) -> Result<HashHeadersData, ser::Error> {
+impl NetworkReadable for HashHeadersData {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<HashHeadersData, ser::Error> {
 		Ok(HashHeadersData {
 			archive_height: reader.read_u64()?,
 		})
@@ -996,19 +1000,21 @@ pub struct StartHeadersHashResponse {
 	pub headers_root_hash: Hash,
 }
 
-impl Writeable for StartHeadersHashResponse {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl NetworkWriteable for StartHeadersHashResponse {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		writer.write_u64(self.archive_height)?;
-		self.headers_root_hash.write(writer)?;
+		self.headers_root_hash.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for StartHeadersHashResponse {
-	fn read<R: Reader>(reader: &mut R) -> Result<StartHeadersHashResponse, ser::Error> {
+impl NetworkReadable for StartHeadersHashResponse {
+	fn read_network<R: NetworkReader>(
+		reader: &mut R,
+	) -> Result<StartHeadersHashResponse, ser::Error> {
 		Ok(StartHeadersHashResponse {
 			archive_height: reader.read_u64()?,
-			headers_root_hash: Hash::read(reader)?,
+			headers_root_hash: Hash::read_network(reader)?,
 		})
 	}
 }
@@ -1020,10 +1026,10 @@ pub struct HeadersHashSegmentResponse {
 	pub response: SegmentResponse<Hash>,
 }
 
-impl Readable for HeadersHashSegmentResponse {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let headers_root_hash = Readable::read(reader)?;
-		let response = Readable::read(reader)?;
+impl NetworkReadable for HeadersHashSegmentResponse {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let headers_root_hash = NetworkReadable::read_network(reader)?;
+		let response = NetworkReadable::read_network(reader)?;
 		Ok(Self {
 			headers_root_hash,
 			response,
@@ -1031,10 +1037,10 @@ impl Readable for HeadersHashSegmentResponse {
 	}
 }
 
-impl Writeable for HeadersHashSegmentResponse {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.headers_root_hash, writer)?;
-		Writeable::write(&self.response, writer)
+impl NetworkWriteable for HeadersHashSegmentResponse {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.headers_root_hash, writer)?;
+		NetworkWriteable::write_network(&self.response, writer)
 	}
 }
 
@@ -1047,18 +1053,18 @@ pub struct ArchiveHeaderData {
 	pub height: u64,
 }
 
-impl Writeable for ArchiveHeaderData {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.hash.write(writer)?;
+impl NetworkWriteable for ArchiveHeaderData {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.hash.write_network(writer)?;
 		writer.write_u64(self.height)?;
 		Ok(())
 	}
 }
 
-impl Readable for ArchiveHeaderData {
-	fn read<R: Reader>(reader: &mut R) -> Result<ArchiveHeaderData, ser::Error> {
+impl NetworkReadable for ArchiveHeaderData {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<ArchiveHeaderData, ser::Error> {
 		Ok(ArchiveHeaderData {
-			hash: Hash::read(reader)?,
+			hash: Hash::read_network(reader)?,
 			height: reader.read_u64()?,
 		})
 	}
@@ -1074,21 +1080,21 @@ pub struct PibdSyncState {
 	pub output_bitmap_root: Hash,
 }
 
-impl Writeable for PibdSyncState {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.header_hash.write(writer)?;
+impl NetworkWriteable for PibdSyncState {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.header_hash.write_network(writer)?;
 		writer.write_u64(self.header_height)?;
-		self.output_bitmap_root.write(writer)?;
+		self.output_bitmap_root.write_network(writer)?;
 		Ok(())
 	}
 }
 
-impl Readable for PibdSyncState {
-	fn read<R: Reader>(reader: &mut R) -> Result<PibdSyncState, ser::Error> {
+impl NetworkReadable for PibdSyncState {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<PibdSyncState, ser::Error> {
 		Ok(PibdSyncState {
-			header_hash: Hash::read(reader)?,
+			header_hash: Hash::read_network(reader)?,
 			header_height: reader.read_u64()?,
-			output_bitmap_root: Hash::read(reader)?,
+			output_bitmap_root: Hash::read_network(reader)?,
 		})
 	}
 }
@@ -1102,10 +1108,10 @@ pub struct SegmentRequest {
 	pub identifier: SegmentIdentifier,
 }
 
-impl Readable for SegmentRequest {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let block_hash = Readable::read(reader)?;
-		let identifier = Readable::read(reader)?;
+impl NetworkReadable for SegmentRequest {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let block_hash = NetworkReadable::read_network(reader)?;
+		let identifier = NetworkReadable::read_network(reader)?;
 		Ok(Self {
 			block_hash,
 			identifier,
@@ -1113,10 +1119,10 @@ impl Readable for SegmentRequest {
 	}
 }
 
-impl Writeable for SegmentRequest {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.block_hash, writer)?;
-		Writeable::write(&self.identifier, writer)
+impl NetworkWriteable for SegmentRequest {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.block_hash, writer)?;
+		NetworkWriteable::write_network(&self.identifier, writer)
 	}
 }
 
@@ -1128,10 +1134,10 @@ pub struct SegmentResponse<T> {
 	pub segment: Segment<T>,
 }
 
-impl<T: Readable> Readable for SegmentResponse<T> {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let block_hash = Readable::read(reader)?;
-		let segment = Readable::read(reader)?;
+impl<T: NetworkReadable> NetworkReadable for SegmentResponse<T> {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let block_hash = NetworkReadable::read_network(reader)?;
+		let segment = NetworkReadable::read_network(reader)?;
 		Ok(Self {
 			block_hash,
 			segment,
@@ -1139,10 +1145,10 @@ impl<T: Readable> Readable for SegmentResponse<T> {
 	}
 }
 
-impl<T: Writeable> Writeable for SegmentResponse<T> {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.block_hash, writer)?;
-		Writeable::write(&self.segment, writer)
+impl<T: NetworkWriteable> NetworkWriteable for SegmentResponse<T> {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.block_hash, writer)?;
+		NetworkWriteable::write_network(&self.segment, writer)
 	}
 }
 
@@ -1152,16 +1158,16 @@ pub struct OutputSegmentResponse {
 	pub response: SegmentResponse<OutputIdentifier>,
 }
 
-impl Readable for OutputSegmentResponse {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let response = Readable::read(reader)?;
+impl NetworkReadable for OutputSegmentResponse {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let response = NetworkReadable::read_network(reader)?;
 		Ok(Self { response })
 	}
 }
 
-impl Writeable for OutputSegmentResponse {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.response, writer)
+impl NetworkWriteable for OutputSegmentResponse {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.response, writer)
 	}
 }
 
@@ -1173,10 +1179,10 @@ pub struct OutputBitmapSegmentResponse {
 	pub segment: BitmapSegment,
 }
 
-impl Readable for OutputBitmapSegmentResponse {
-	fn read<R: Reader>(reader: &mut R) -> Result<Self, ser::Error> {
-		let block_hash = Readable::read(reader)?;
-		let segment = Readable::read(reader)?;
+impl NetworkReadable for OutputBitmapSegmentResponse {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		let block_hash = NetworkReadable::read_network(reader)?;
+		let segment = NetworkReadable::read_network(reader)?;
 		Ok(Self {
 			block_hash,
 			segment,
@@ -1184,10 +1190,10 @@ impl Readable for OutputBitmapSegmentResponse {
 	}
 }
 
-impl Writeable for OutputBitmapSegmentResponse {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		Writeable::write(&self.block_hash, writer)?;
-		Writeable::write(&self.segment, writer)
+impl NetworkWriteable for OutputBitmapSegmentResponse {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		NetworkWriteable::write_network(&self.block_hash, writer)?;
+		NetworkWriteable::write_network(&self.segment, writer)
 	}
 }
 
@@ -1401,18 +1407,19 @@ pub struct TxHashSetArchive {
 	pub bytes: u64,
 }
 
-impl Writeable for TxHashSetArchive {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		self.hash.write(writer)?;
-		ser_multiwrite!(writer, [write_u64, self.height], [write_u64, self.bytes]);
-		Ok(())
+impl NetworkWriteable for TxHashSetArchive {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		self.hash.write_network(writer)?;
+		writer.write_u64(self.height)?;
+		writer.write_u64(self.bytes)
 	}
 }
 
-impl Readable for TxHashSetArchive {
-	fn read<R: Reader>(reader: &mut R) -> Result<TxHashSetArchive, ser::Error> {
-		let hash = Hash::read(reader)?;
-		let (height, bytes) = ser_multiread!(reader, read_u64, read_u64);
+impl NetworkReadable for TxHashSetArchive {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<TxHashSetArchive, ser::Error> {
+		let hash = Hash::read_network(reader)?;
+		let height = reader.read_u64()?;
+		let bytes = reader.read_u64()?;
 
 		Ok(TxHashSetArchive {
 			hash,
@@ -1437,16 +1444,15 @@ impl TorAddress {
 }
 
 #[cfg(test)]
-impl Writeable for TorAddress {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
-		ser_multiwrite!(writer, [write_bytes, &self.address]);
-		Ok(())
+impl NetworkWriteable for TorAddress {
+	fn write_network<W: NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
+		writer.write_bytes(&self.address)
 	}
 }
 
 // Not used, keeping for backward compatibility
-impl Readable for TorAddress {
-	fn read<R: Reader>(reader: &mut R) -> Result<TorAddress, ser::Error> {
+impl NetworkReadable for TorAddress {
+	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<TorAddress, ser::Error> {
 		let address = String::from_utf8(reader.read_bytes_len_prefix()?);
 
 		match address {
@@ -1467,7 +1473,7 @@ mod tests {
 	use super::*;
 	use crate::types::PeerAddr;
 	use mwc_core::core::{Block, CompactBlock};
-	use mwc_core::ser::{BinReader, BufReader, ProtocolVersion};
+	use mwc_core::ser::{BinNetworkReader, BufferedNetworkReader, ProtocolVersion};
 	use mwc_crates::bytes::Bytes;
 	use std::io;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1494,7 +1500,10 @@ mod tests {
 		let extended = Msg::new(Type::Block, &block, version, 0, true)
 			.unwrap()
 			.body;
-		assert_eq!(extended, ser::ser_vec(0, &block, version, true).unwrap());
+		assert_eq!(
+			extended,
+			ser::serialize_network_vec(0, &block, version, true).unwrap()
+		);
 		assert_eq!(&extended[..legacy.len()], legacy.as_slice());
 		assert_eq!(&extended[legacy.len()..], opening.serialize());
 		// Exercise the complete helper chain for both negotiated wire formats.
@@ -1503,59 +1512,74 @@ mod tests {
 			(true, &extended, Some(opening.clone())),
 		] {
 			assert_eq!(
-				&ser::ser_vec(0, &block, version, block_extra).unwrap(),
+				&ser::serialize_network_vec(0, &block, version, block_extra).unwrap(),
 				expected_bytes
 			);
 			let mut encoded = Vec::new();
-			ser::serialize(&mut encoded, version, 0, &block, block_extra).unwrap();
+			ser::serialize_network(&mut encoded, version, 0, &block, block_extra).unwrap();
 			assert_eq!(&encoded, expected_bytes);
 			encoded.clear();
-			ser::serialize_default(0, &mut encoded, &block, block_extra).unwrap();
+			ser::serialize_network_default(0, &mut encoded, &block, block_extra).unwrap();
 			assert_eq!(&encoded, expected_bytes);
 
 			let restored: Block =
-				ser::deserialize_strict(&mut encoded.as_slice(), version, 0, block_extra).unwrap();
-			assert_eq!(restored.coinbase_opening, expected_opening);
-			let restored: Block =
-				ser::deserialize_permissive(&mut encoded.as_slice(), version, 0, block_extra)
+				ser::deserialize_network_strict(&mut encoded.as_slice(), version, 0, block_extra)
 					.unwrap();
 			assert_eq!(restored.coinbase_opening, expected_opening);
+			let restored: Block = ser::deserialize_network_permissive(
+				&mut encoded.as_slice(),
+				version,
+				0,
+				block_extra,
+			)
+			.unwrap();
+			assert_eq!(restored.coinbase_opening, expected_opening);
 			let restored: Block =
-				ser::deserialize_default(0, &mut encoded.as_slice(), block_extra).unwrap();
+				ser::deserialize_network_default(0, &mut encoded.as_slice(), block_extra).unwrap();
 			assert_eq!(restored.coinbase_opening, expected_opening);
 
 			let (restored, consumed): (Block, _) =
-				read_item(&mut encoded.as_slice(), version, 0, block_extra).unwrap();
+				read_network_item(&mut encoded.as_slice(), version, 0, block_extra).unwrap();
 			assert_eq!(consumed as usize, encoded.len());
 			assert_eq!(restored.coinbase_opening, expected_opening);
 			let header = MsgHeader::new(0, Type::Block, encoded.len());
-			let mut frame = ser::ser_vec(0, &header, version, block_extra).unwrap();
+			let mut frame = ser::serialize_network_vec(0, &header, version, block_extra).unwrap();
 			frame.extend_from_slice(&encoded);
 			let restored: Block =
-				read_message(&mut frame.as_slice(), version, 0, Type::Block, block_extra).unwrap();
+				read_network_message(&mut frame.as_slice(), version, 0, Type::Block, block_extra)
+					.unwrap();
 			assert_eq!(restored.coinbase_opening, expected_opening);
 		}
-		assert!(
-			ser::deserialize_strict::<Block, _>(&mut legacy.as_slice(), version, 0, true).is_err()
-		);
-		assert!(
-			ser::deserialize_strict::<Block, _>(&mut extended.as_slice(), version, 0, false)
-				.is_err()
-		);
+		assert!(ser::deserialize_network_strict::<Block, _>(
+			&mut legacy.as_slice(),
+			version,
+			0,
+			true
+		)
+		.is_err());
+		assert!(ser::deserialize_network_strict::<Block, _>(
+			&mut extended.as_slice(),
+			version,
+			0,
+			false
+		)
+		.is_err());
 		let mut encoded = Bytes::from(extended.clone());
-		let mut reader = BufReader::new(&mut encoded, version, 0, true);
-		let restored: Block = reader.body_full().unwrap();
+		let mut reader = BufferedNetworkReader::new(&mut encoded, version, 0, true);
+		let restored: Block = reader.read_network_body_strict().unwrap();
 		assert_eq!(restored.coinbase_opening, Some(opening.clone()));
 		let mut truncated = Bytes::copy_from_slice(&extended[..extended.len() - 1]);
-		assert!(BufReader::new(&mut truncated, version, 0, true)
-			.body_full::<Block>()
+		assert!(BufferedNetworkReader::new(&mut truncated, version, 0, true)
+			.read_network_body_strict::<Block>()
 			.is_err());
 		let mut extra_byte = extended;
 		extra_byte.push(0);
 		let mut extra_byte = Bytes::from(extra_byte);
-		assert!(BufReader::new(&mut extra_byte, version, 0, true)
-			.body_full::<Block>()
-			.is_err());
+		assert!(
+			BufferedNetworkReader::new(&mut extra_byte, version, 0, true)
+				.read_network_body_strict::<Block>()
+				.is_err()
+		);
 
 		let compact = CompactBlock::from(block).unwrap();
 		let legacy = Msg::new(Type::CompactBlock, &compact, version, 0, false)
@@ -1564,7 +1588,10 @@ mod tests {
 		let extended = Msg::new(Type::CompactBlock, &compact, version, 0, true)
 			.unwrap()
 			.body;
-		assert_eq!(extended, ser::ser_vec(0, &compact, version, true).unwrap());
+		assert_eq!(
+			extended,
+			ser::serialize_network_vec(0, &compact, version, true).unwrap()
+		);
 		assert_eq!(&extended[..legacy.len()], legacy.as_slice());
 		assert_eq!(&extended[legacy.len()..], opening.serialize());
 		assert_eq!(max_msg_size(0, Type::Block), max_block_size(0) + 33);
@@ -1609,9 +1636,9 @@ mod tests {
 	#[test]
 	fn ban_reason_read_propagates_truncated_input() {
 		let mut source = &[][..];
-		let mut reader = BinReader::new(&mut source, ProtocolVersion::local(), 0, true);
+		let mut reader = BinNetworkReader::new(&mut source, ProtocolVersion::local(), 0, true);
 
-		match BanReason::read(&mut reader) {
+		match BanReason::read_network(&mut reader) {
 			Err(ser::Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {}
 			other => panic!("expected unexpected EOF, got {:?}", other),
 		}
@@ -1620,14 +1647,14 @@ mod tests {
 	#[test]
 	fn tor_address_read_accepts_valid_onion_v3() {
 		let onion = "zwecav6dgftsoscybpzufbo77d452mk3mox2fqzjqocu7265bxgq6oad.onion";
-		let bytes = ser::ser_vec(
+		let bytes = ser::serialize_network_vec(
 			0,
 			&TorAddress::new(onion.to_string()),
 			ProtocolVersion::local(),
 			true,
 		)
 		.unwrap();
-		let address = ser::deserialize_strict::<TorAddress, _>(
+		let address = ser::deserialize_network_strict::<TorAddress, _>(
 			&mut &bytes[..],
 			ProtocolVersion::local(),
 			0,
@@ -1640,14 +1667,14 @@ mod tests {
 
 	#[test]
 	fn tor_address_read_rejects_invalid_onion() {
-		let bytes = ser::ser_vec(
+		let bytes = ser::serialize_network_vec(
 			0,
 			&TorAddress::new("not-an-onion".to_string()),
 			ProtocolVersion::local(),
 			true,
 		)
 		.unwrap();
-		let err = ser::deserialize_strict::<TorAddress, _>(
+		let err = ser::deserialize_network_strict::<TorAddress, _>(
 			&mut &bytes[..],
 			ProtocolVersion::local(),
 			0,
@@ -1666,14 +1693,14 @@ mod tests {
 	#[test]
 	fn tor_address_read_rejects_noncanonical_onion() {
 		let onion = "ZWECAV6DGFTSOSCYBPZUFBO77D452MK3MOX2FQZJQOCU7265BXGQ6OAD.onion";
-		let bytes = ser::ser_vec(
+		let bytes = ser::serialize_network_vec(
 			0,
 			&TorAddress::new(onion.to_string()),
 			ProtocolVersion::local(),
 			true,
 		)
 		.unwrap();
-		let err = ser::deserialize_strict::<TorAddress, _>(
+		let err = ser::deserialize_network_strict::<TorAddress, _>(
 			&mut &bytes[..],
 			ProtocolVersion::local(),
 			0,
@@ -1691,10 +1718,15 @@ mod tests {
 
 	#[test]
 	fn hand_read_accepts_absent_onion_signature() {
-		let bytes = ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap();
-		let hand =
-			ser::deserialize_strict::<Hand, _>(&mut &bytes[..], ProtocolVersion::local(), 0, true)
-				.unwrap();
+		let bytes = ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+			.unwrap();
+		let hand = ser::deserialize_network_strict::<Hand, _>(
+			&mut &bytes[..],
+			ProtocolVersion::local(),
+			0,
+			true,
+		)
+		.unwrap();
 
 		assert!(hand.onion_sig.is_none());
 		assert!(hand.onion_sig_timestamp.is_none());
@@ -1703,10 +1735,16 @@ mod tests {
 	#[test]
 	fn hand_read_accepts_full_onion_proof() {
 		let sig = [42u8; ONION_PROOF_SIGNATURE_LEN];
-		let bytes = ser::ser_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true).unwrap();
-		let hand =
-			ser::deserialize_strict::<Hand, _>(&mut &bytes[..], ProtocolVersion::local(), 0, true)
+		let bytes =
+			ser::serialize_network_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true)
 				.unwrap();
+		let hand = ser::deserialize_network_strict::<Hand, _>(
+			&mut &bytes[..],
+			ProtocolVersion::local(),
+			0,
+			true,
+		)
+		.unwrap();
 
 		assert_eq!(hand.onion_sig, Some(sig));
 		assert_eq!(hand.onion_sig_timestamp, Some(42));
@@ -1718,12 +1756,18 @@ mod tests {
 		let wire_capabilities = known_capabilities.bits() | FUTURE_CAPABILITY_BIT;
 		assert!(Capabilities::from_bits(wire_capabilities).is_none());
 
-		let mut bytes = ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+				.unwrap();
 		inject_handshake_capability_bits(&mut bytes, wire_capabilities);
 
-		let hand =
-			ser::deserialize_strict::<Hand, _>(&mut &bytes[..], ProtocolVersion::local(), 0, true)
-				.unwrap();
+		let hand = ser::deserialize_network_strict::<Hand, _>(
+			&mut &bytes[..],
+			ProtocolVersion::local(),
+			0,
+			true,
+		)
+		.unwrap();
 
 		assert_eq!(hand.capabilities, known_capabilities);
 	}
@@ -1739,9 +1783,10 @@ mod tests {
 		] {
 			let mut hand = test_hand(None);
 			hand.user_agent = user_agent.to_string();
-			let bytes = ser::ser_vec(0, &hand, ProtocolVersion::local(), true).unwrap();
+			let bytes =
+				ser::serialize_network_vec(0, &hand, ProtocolVersion::local(), true).unwrap();
 
-			match ser::deserialize_strict::<Hand, _>(
+			match ser::deserialize_network_strict::<Hand, _>(
 				&mut &bytes[..],
 				ProtocolVersion::local(),
 				0,
@@ -1763,12 +1808,18 @@ mod tests {
 	#[test]
 	fn hand_read_accepts_legacy_onion_signature_without_timestamp() {
 		let sig = [42u8; ONION_PROOF_SIGNATURE_LEN];
-		let mut bytes = ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+				.unwrap();
 		bytes.extend_from_slice(&sig);
 
-		let hand =
-			ser::deserialize_strict::<Hand, _>(&mut &bytes[..], ProtocolVersion::local(), 0, true)
-				.unwrap();
+		let hand = ser::deserialize_network_strict::<Hand, _>(
+			&mut &bytes[..],
+			ProtocolVersion::local(),
+			0,
+			true,
+		)
+		.unwrap();
 
 		assert_eq!(hand.onion_sig, Some(sig));
 		assert!(hand.onion_sig_timestamp.is_none());
@@ -1776,10 +1827,12 @@ mod tests {
 
 	#[test]
 	fn hand_read_rejects_partial_onion_signature() {
-		let mut bytes = ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+				.unwrap();
 		bytes.push(1);
 
-		match ser::deserialize_permissive::<Hand, _>(
+		match ser::deserialize_network_permissive::<Hand, _>(
 			&mut &bytes[..],
 			ProtocolVersion::local(),
 			0,
@@ -1792,19 +1845,23 @@ mod tests {
 	}
 
 	#[test]
-	fn hand_read_rejects_partial_onion_signature_with_buf_reader() {
-		let mut bytes =
-			Bytes::from(ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap());
-		let mut reader = BufReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
-		let hand: Hand = reader.body().unwrap();
+	fn hand_read_rejects_partial_onion_signature_with_buffered_network_reader() {
+		let mut bytes = Bytes::from(
+			ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+				.unwrap(),
+		);
+		let mut reader = BufferedNetworkReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		let hand: Hand = reader.read_network_body().unwrap();
 		assert!(hand.onion_sig.is_none());
 
-		let mut bytes = ser::ser_vec(0, &test_hand(None), ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &test_hand(None), ProtocolVersion::local(), true)
+				.unwrap();
 		bytes.push(1);
 		let mut bytes = Bytes::from(bytes);
-		let mut reader = BufReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		let mut reader = BufferedNetworkReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
 
-		match reader.body::<Hand>() {
+		match reader.read_network_body::<Hand>() {
 			Err(ser::Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {}
 			Ok(_) => panic!("expected partial signature EOF, got decoded Hand"),
 			Err(err) => panic!("expected partial signature EOF, got {:?}", err),
@@ -1815,10 +1872,11 @@ mod tests {
 	fn hand_read_rejects_partial_onion_timestamp() {
 		let sig = [42u8; ONION_PROOF_SIGNATURE_LEN];
 		let mut bytes =
-			ser::ser_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true).unwrap();
+			ser::serialize_network_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true)
+				.unwrap();
 		bytes.pop();
 
-		match ser::deserialize_permissive::<Hand, _>(
+		match ser::deserialize_network_permissive::<Hand, _>(
 			&mut &bytes[..],
 			ProtocolVersion::local(),
 			0,
@@ -1831,15 +1889,16 @@ mod tests {
 	}
 
 	#[test]
-	fn hand_read_rejects_partial_onion_timestamp_with_buf_reader() {
+	fn hand_read_rejects_partial_onion_timestamp_with_buffered_network_reader() {
 		let sig = [42u8; ONION_PROOF_SIGNATURE_LEN];
 		let mut bytes =
-			ser::ser_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true).unwrap();
+			ser::serialize_network_vec(0, &test_hand(Some(sig)), ProtocolVersion::local(), true)
+				.unwrap();
 		bytes.pop();
 		let mut bytes = Bytes::from(bytes);
-		let mut reader = BufReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
+		let mut reader = BufferedNetworkReader::new(&mut bytes, ProtocolVersion::local(), 0, true);
 
-		match reader.body::<Hand>() {
+		match reader.read_network_body::<Hand>() {
 			Err(ser::Error::IOErr(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {}
 			Ok(_) => panic!("expected partial timestamp EOF, got decoded Hand"),
 			Err(err) => panic!("expected partial timestamp EOF, got {:?}", err),
@@ -1857,9 +1916,10 @@ mod tests {
 		] {
 			let mut shake = test_shake(0);
 			shake.user_agent = user_agent.to_string();
-			let bytes = ser::ser_vec(0, &shake, ProtocolVersion::local(), true).unwrap();
+			let bytes =
+				ser::serialize_network_vec(0, &shake, ProtocolVersion::local(), true).unwrap();
 
-			match ser::deserialize_strict::<Shake, _>(
+			match ser::deserialize_network_strict::<Shake, _>(
 				&mut &bytes[..],
 				ProtocolVersion::local(),
 				0,
@@ -1884,12 +1944,17 @@ mod tests {
 		let wire_capabilities = known_capabilities.bits() | FUTURE_CAPABILITY_BIT;
 		assert!(Capabilities::from_bits(wire_capabilities).is_none());
 
-		let mut bytes = ser::ser_vec(0, &test_shake(0), ProtocolVersion::local(), true).unwrap();
+		let mut bytes =
+			ser::serialize_network_vec(0, &test_shake(0), ProtocolVersion::local(), true).unwrap();
 		inject_handshake_capability_bits(&mut bytes, wire_capabilities);
 
-		let shake =
-			ser::deserialize_strict::<Shake, _>(&mut &bytes[..], ProtocolVersion::local(), 0, true)
-				.unwrap();
+		let shake = ser::deserialize_network_strict::<Shake, _>(
+			&mut &bytes[..],
+			ProtocolVersion::local(),
+			0,
+			true,
+		)
+		.unwrap();
 
 		assert_eq!(shake.capabilities, known_capabilities);
 	}
@@ -1902,10 +1967,11 @@ mod tests {
 		let max_user_agent_len = usize::try_from(max_len - fixed_len).unwrap();
 
 		let bytes =
-			ser::ser_vec(0, &test_shake(max_user_agent_len), protocol_version, true).unwrap();
+			ser::serialize_network_vec(0, &test_shake(max_user_agent_len), protocol_version, true)
+				.unwrap();
 		assert_eq!(bytes.len(), usize::try_from(max_len).unwrap());
 
-		match ser::ser_vec(
+		match ser::serialize_network_vec(
 			0,
 			&test_shake(max_user_agent_len + 1),
 			protocol_version,
@@ -1926,7 +1992,7 @@ mod tests {
 			headers: vec![BlockHeader::default(0); MAX_BLOCK_HEADERS as usize + 1],
 		};
 
-		match ser::ser_vec(0, &headers, ProtocolVersion::local(), true) {
+		match ser::serialize_network_vec(0, &headers, ProtocolVersion::local(), true) {
 			Err(ser::Error::TooLargeWriteErr(msg)) => {
 				assert!(msg.contains("too many block headers"), "{}", msg);
 			}

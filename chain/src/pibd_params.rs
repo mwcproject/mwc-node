@@ -20,13 +20,20 @@
 use mwc_crates::log::{debug, warn};
 use mwc_crates::num_cpus;
 use mwc_crates::parking_lot::RecursiveRwLock;
+use mwc_crates::secp::constants::{MAX_PROOF_SIZE, PEDERSEN_COMMITMENT_SIZE};
 use mwc_crates::sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use std::cmp;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Segment heights for Header Hashes. Note, this number is needs to be the same for all network
-pub const PIBD_MESSAGE_SIZE_LIMIT: usize = 256 * 1034; // Let's use 256k messages max. I think we should be good to handle that
+pub const PIBD_MESSAGE_SIZE_LIMIT: usize = 256 * 1024; // Let's use 256k messages max. I think we should be good to handle that
+
+/// An output segment carries one feature byte and the commitment per leaf.
+pub(crate) const OUTPUT_LEAF_SIZE: usize = 1 + PEDERSEN_COMMITMENT_SIZE;
+
+/// Budget a u64 length and the maximum proof size for each rangeproof leaf.
+pub(crate) const RANGEPROOF_LEAF_SIZE: usize = 8 + MAX_PROOF_SIZE;
 
 // Here are series for different available resources. Mem and CPU thresholds are allways the same.
 const HEADERS_HASH_BUFFER_LEN: [usize; 4] = [10, 20, 30, 60];

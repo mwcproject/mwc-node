@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::serv::Server;
+use crate::serv::P2PServer;
 use mwc_crates::parking_lot::{Condvar, Mutex, RecursiveRwLock};
 use std::fmt;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::msg::{
 };
 use crate::protocol::Protocol;
 use crate::tor::tcp_data_stream::TcpDataStream;
-use crate::tracker::{RequestType, State, Tracker, MAX_REQUEST_TIMEOUT};
+use crate::tracker::{ConnectionState, RequestType, Tracker, MAX_REQUEST_TIMEOUT};
 use crate::tracker_message::TrackerMessage;
 use crate::types::{Capabilities, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan};
 use mwc_chain;
@@ -35,7 +35,7 @@ use mwc_chain::NodeSyncStatus;
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::SegmentIdentifier;
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::Writeable;
+use mwc_core::ser::NetworkWriteable;
 use mwc_core::{core, global};
 use mwc_crates::chrono::prelude::Utc;
 use mwc_crates::log::{debug, info, trace};
@@ -241,7 +241,7 @@ impl Peer {
 		self: &Arc<Self>,
 		conn: TcpDataStream,
 		sync_state: Arc<NodeSyncStatus>,
-		server: Server,
+		server: P2PServer,
 	) -> std::io::Result<()> {
 		{
 			let mut connection = self.connection.lock();
@@ -306,7 +306,7 @@ impl Peer {
 
 	/// Whether this peer is currently connected.
 	pub fn is_connected(&self) -> bool {
-		if !matches!(self.tracker.read().get_state(), State::Connected) {
+		if !matches!(self.tracker.read().get_state(), ConnectionState::Connected) {
 			return false;
 		}
 		self.connection
@@ -335,12 +335,12 @@ impl Peer {
 
 	/// Whether this peer has been banned.
 	pub fn is_banned(&self) -> bool {
-		matches!(self.tracker.read().get_state(), State::Banned)
+		matches!(self.tracker.read().get_state(), ConnectionState::Banned)
 	}
 
 	/// Whether this peer has failed in a way that should mark it defunct.
 	pub fn is_defunct(&self) -> bool {
-		matches!(self.tracker.read().get_state(), State::Defunct)
+		matches!(self.tracker.read().get_state(), ConnectionState::Defunct)
 	}
 
 	/// Return advertised work, height and ping timeout from one live-info snapshot.
@@ -365,15 +365,15 @@ impl Peer {
 
 	/// Set this peer status to banned
 	pub fn set_banned(&self) {
-		self.tracker.write().set_state(State::Banned);
+		self.tracker.write().set_state(ConnectionState::Banned);
 	}
 
 	fn set_defunct(&self) {
-		self.tracker.write().set_state(State::Defunct);
+		self.tracker.write().set_state(ConnectionState::Defunct);
 	}
 
 	/// Queue a message and track its possible reply keys.
-	fn send<T: Writeable>(
+	fn send<T: NetworkWriteable>(
 		&self,
 		msg: T,
 		msg_type: Type,
@@ -826,7 +826,7 @@ mod tests {
 	use std::thread;
 	use std::time::Duration;
 
-	fn test_peers(store: crate::store::PeerStore, config: &P2PConfig) -> crate::Peers {
+	fn test_peers(store: crate::store::PeerDataStore, config: &P2PConfig) -> crate::Peers {
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
 		crate::Peers::new(store, Arc::new(DummyAdapter {}), config, status)
@@ -1028,10 +1028,10 @@ mod tests {
 				assert!(peer.send_compact_block(&compact).unwrap());
 				let sent = receiver.try_recv().unwrap();
 				let mut frame = Vec::new();
-				msg::write_message(&mut frame, &vec![sent], None).unwrap();
+				msg::write_network_message(&mut frame, &vec![sent], None).unwrap();
 				let mut source = frame.as_slice();
 				let version = ProtocolVersion::local();
-				match msg::read_header(&mut source, version, 0, expected_extra).unwrap() {
+				match msg::read_network_header(&mut source, version, 0, expected_extra).unwrap() {
 					msg::MsgHeaderWrapper::Known(header) => {
 						assert_eq!(header.msg_type, Type::CompactBlock);
 						assert_eq!(header.msg_len, source.len());
@@ -1040,12 +1040,18 @@ mod tests {
 				}
 				let mut legacy = Vec::new();
 				compact
-					.write_no_opening(&mut ser::BinWriter::new(&mut legacy, version, 0, true))
+					.write_network_no_opening(&mut ser::BinNetworkWriter::new(
+						&mut legacy,
+						version,
+						0,
+						true,
+					))
 					.unwrap();
 				if expected_extra && activated {
 					assert_eq!(source.len(), legacy.len() + 33);
 					let restored: core::CompactBlock =
-						ser::deserialize_strict(&mut source, version, 0, expected_extra).unwrap();
+						ser::deserialize_network_strict(&mut source, version, 0, expected_extra)
+							.unwrap();
 					assert_eq!(restored.coinbase_opening, Some(opening));
 				} else {
 					assert_eq!(source, legacy.as_slice());
@@ -1059,7 +1065,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(test_peer_with_user_agent(
 			Direction::Outbound,
@@ -1079,7 +1085,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(test_peer(Direction::Outbound));
 		let addr = peer.get_info().addr.clone();
@@ -1097,7 +1103,7 @@ mod tests {
 		assert!(!peers.is_known(&addr));
 		assert_eq!(
 			peers.get_peer(&addr).unwrap().flags,
-			crate::store::State::Banned
+			crate::store::PeerState::Banned
 		);
 	}
 
@@ -1106,7 +1112,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1127,7 +1133,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1148,7 +1154,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1170,7 +1176,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let stale_peer = Arc::new(connected_test_peer());
 		let replacement_peer = Arc::new(connected_test_peer());
@@ -1202,7 +1208,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let stale_peer = Arc::new(connected_test_peer());
 		let replacement_peer = Arc::new(connected_test_peer());
@@ -1226,7 +1232,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1241,7 +1247,7 @@ mod tests {
 		assert!(!peers.is_known(&addr));
 		assert_eq!(
 			peers.get_peer(&addr).unwrap().flags,
-			crate::store::State::Defunct
+			crate::store::PeerState::Defunct
 		);
 	}
 
@@ -1250,7 +1256,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1269,7 +1275,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -1282,7 +1288,7 @@ mod tests {
 		assert!(!peers.is_known(&addr));
 		assert_eq!(
 			peers.get_peer(&addr).unwrap().flags,
-			crate::store::State::Defunct
+			crate::store::PeerState::Defunct
 		);
 	}
 
@@ -1314,7 +1320,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_accept_fee_base(1000).unwrap();
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
@@ -1398,7 +1404,8 @@ mod tests {
 		] {
 			for supports_stage in [false, true] {
 				let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-				let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+				let store =
+					crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 				let mut preferred =
 					connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3546, 0);
 				preferred.info.capabilities = boost;
@@ -1433,7 +1440,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		for (normal_limit, current_limit) in [(0, 0), (1, 1), (10, 0), (10, 1)] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peer_max_outbound_count = Some(normal_limit);
 			let peers = test_peers(store, &config);
@@ -1455,7 +1462,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		for direction in [Direction::Inbound, Direction::Outbound] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut dead = connected_block_extra_peer(3540, 0);
 			let mut excess = connected_block_extra_peer(3541, 0);
 			let mut preferred = connected_block_extra_peer(3542, 0);
@@ -1482,7 +1489,7 @@ mod tests {
 			assert!(peers.is_known(&preferred.get_info().addr));
 			assert_eq!(
 				peers.get_peer(&dead.get_info().addr).unwrap().flags,
-				crate::store::State::Defunct
+				crate::store::PeerState::Defunct
 			);
 		}
 	}
@@ -1499,7 +1506,7 @@ mod tests {
 				);
 			let peer = Arc::new(peer);
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peers_preferred = Some(crate::msg::PeerAddrs {
 				peers: vec![peer.get_info().addr.clone()],
@@ -1515,7 +1522,7 @@ mod tests {
 			assert!(!peer.is_connected());
 			assert_eq!(
 				peers.get_peer(&peer.get_info().addr).unwrap().flags,
-				crate::store::State::Defunct
+				crate::store::PeerState::Defunct
 			);
 			assert!(!peers.is_banned(&peer.get_info().addr).unwrap());
 		}
@@ -1526,7 +1533,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		for direction in [Direction::Inbound, Direction::Outbound] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut dead = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3550, 0);
 			let mut healthy = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3551, 0);
 			dead.info.direction = direction;
@@ -1564,7 +1571,7 @@ mod tests {
 			Capabilities::HEADER_HIST | Capabilities::BLOCK_EXTRA,
 		] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let legacy_capabilities =
 				Capabilities::HEADER_HIST | Capabilities::HEADERS_HASH | Capabilities::PIBD_HIST;
 			let preferred = connected_test_peer_with_addr_fee(legacy_capabilities, 3552, 0);
@@ -1611,7 +1618,7 @@ mod tests {
 				assert!(!peer.is_banned());
 				assert_eq!(
 					peers.get_peer(&peer.get_info().addr).unwrap().flags,
-					crate::store::State::Healthy
+					crate::store::PeerState::Healthy
 				);
 			}
 			assert!(peers.is_known(&capable.get_info().addr));
@@ -1636,7 +1643,7 @@ mod tests {
 			Capabilities::HEADER_HIST,
 		] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peer_min_preferred_outbound_count = Some(8);
 			let preferred = test_peer_with_addr_fee(3707, 0).info.addr;
@@ -1697,7 +1704,7 @@ mod tests {
 			for addr in result.rotated_outbound_peers {
 				assert_eq!(
 					peers.get_peer(&addr).unwrap().flags,
-					crate::store::State::Healthy
+					crate::store::PeerState::Healthy
 				);
 				assert!(!peers.is_banned(&addr).unwrap());
 			}
@@ -1722,7 +1729,7 @@ mod tests {
 	fn capacity_cleanup_rechecks_block_extra_share_after_each_removal() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(6);
 		let peers = test_peers(store, &config);
@@ -1766,7 +1773,7 @@ mod tests {
 	fn outbound_rotation_waits_ten_minutes_and_does_not_stack_triggers() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(3);
 		let peers = test_peers(store, &config);
@@ -1857,7 +1864,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		for count in [1, 3] {
 			let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-			let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+			let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 			let mut config = P2PConfig::default();
 			config.peer_min_preferred_outbound_count = Some(1);
 			if count > 1 {
@@ -1893,7 +1900,7 @@ mod tests {
 	fn clean_peers_keeps_peers_when_sync_boost_quota_is_already_satisfied() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
 		let peers = test_peers(store, &config);
 		for port in 3560..3570 {
@@ -1914,7 +1921,7 @@ mod tests {
 	fn clean_peers_counts_sync_boost_removals_before_capacity_cleanup() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
 		let peers = test_peers(store, &config);
 		for port in 3570..3576 {
@@ -1944,7 +1951,7 @@ mod tests {
 	fn clean_peers_limits_outbound_capacity_evictions_and_preserves_preferred_peer() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut preferred = connected_test_peer_with_addr_fee(Capabilities::UNKNOWN, 3580, 0);
 		preferred.info.capabilities = Capabilities::HEADER_HIST;
 		let preferred = Arc::new(preferred);
@@ -1979,7 +1986,7 @@ mod tests {
 		global::set_local_accept_fee_base(1000).unwrap();
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(1);
 		config.peer_max_outbound_count = Some(1);
@@ -1996,7 +2003,7 @@ mod tests {
 		global::set_local_accept_fee_base(1000).unwrap();
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let mut config = P2PConfig::default();
 		config.peer_min_preferred_outbound_count = Some(3);
 		let peers = test_peers(store, &config);
@@ -2026,7 +2033,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let source = PeerAddr::Ip(SocketAddr::from(([8, 8, 8, 8], 3414)));
 		let valid = PeerAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 3414)));
@@ -2052,7 +2059,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let source = PeerAddr::Ip(SocketAddr::from(([8, 8, 8, 8], 3414)));
 		let preferred = PeerAddr::Ip(SocketAddr::from(([10, 1, 2, 3], 3414)));
 		let mut config = P2PConfig::default();
@@ -2074,7 +2081,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let source = PeerAddr::Ip(SocketAddr::from(([8, 8, 8, 8], 3414)));
 		let preferred = PeerAddr::Ip(SocketAddr::from(([8, 8, 4, 4], 3414)));
 		let port_zero = PeerAddr::Ip(SocketAddr::from(([8, 8, 4, 4], 0)));
@@ -2102,7 +2109,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -2122,7 +2129,7 @@ mod tests {
 	fn clean_peers_applies_tracker_score() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let config = P2PConfig::default();
 		let peers = test_peers(store, &config);
 		let peer = Arc::new(connected_test_peer());
@@ -2131,7 +2138,7 @@ mod tests {
 
 		// One error leaves the connection healthy. A second error must persist
 		// the ban and remove the connection during the next cleanup pass.
-		for expected in [crate::State::Healthy, crate::State::Banned] {
+		for expected in [crate::PeerState::Healthy, crate::PeerState::Banned] {
 			peer.tracker().write().add_event(
 				crate::tracker::EventType::Error("unexpected response".into()).into(),
 				addr,
@@ -2144,8 +2151,8 @@ mod tests {
 			);
 			assert_eq!(summary.persistence_failures, 0);
 			assert_eq!(peers.get_peer(addr).unwrap().flags, expected);
-			assert_eq!(peers.is_known(addr), expected == crate::State::Healthy);
-			assert_eq!(peer.is_connected(), expected == crate::State::Healthy);
+			assert_eq!(peers.is_known(addr), expected == crate::PeerState::Healthy);
+			assert_eq!(peer.is_connected(), expected == crate::PeerState::Healthy);
 		}
 	}
 
@@ -2154,7 +2161,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -2181,7 +2188,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(test_peer(Direction::Outbound));
 		let addr = peer.get_info().addr.clone();
@@ -2216,7 +2223,7 @@ mod tests {
 		let previous = set_dummy_adapter_liveness_deferred_for_test(true);
 		let _guard = LivenessGuard(previous);
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_block_extra_peer(3414, 0));
 		let addr = peer.get_info().addr.clone();
@@ -2247,7 +2254,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -2268,7 +2275,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();
@@ -2290,7 +2297,7 @@ mod tests {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 
 		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-		let store = crate::store::PeerStore::new(1, dir.path().to_str().unwrap()).unwrap();
+		let store = crate::store::PeerDataStore::new(1, dir.path().to_str().unwrap()).unwrap();
 		let peers = test_peers(store, &P2PConfig::default());
 		let peer = Arc::new(connected_test_peer());
 		let addr = peer.get_info().addr.clone();

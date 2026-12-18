@@ -14,20 +14,19 @@
 // limitations under the License.
 
 use crate::msg::{
-	read_body, read_header, write_message, Hand, Msg, MsgHeaderWrapper, Shake, Type,
-	ONION_PROOF_SIGNATURE_LEN, USER_AGENT,
+	read_network_body, read_network_header, write_network_message, Hand, Msg, MsgHeaderWrapper,
+	Shake, Type, ONION_PROOF_SIGNATURE_LEN, USER_AGENT,
 };
 use crate::peer::Peer;
 use crate::tor::arti::{canonical_onion_v3, is_valid_onion_v3, parse_onion_expanded_key};
 use crate::tor::tcp_data_stream::TcpDataStream;
 use crate::types::{
-	Capabilities, Direction, Error, NetAdapter, P2PConfig, PeerAddr, PeerAddr::Ip, PeerAddr::Onion,
-	PeerInfo, PeerLiveInfo,
+	Capabilities, Direction, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, PeerLiveInfo,
 };
 use mwc_core::core::hash::Hash;
 use mwc_core::global;
 use mwc_core::pow::Difficulty;
-use mwc_core::ser::{BinWriter, ProtocolVersion, Writeable, Writer};
+use mwc_core::ser::{BinNetworkWriter, NetworkWriteable, ProtocolVersion, Writer};
 use mwc_crates::chrono::prelude::Utc;
 use mwc_crates::ed25519_dalek::Signature as DalekSignature;
 use mwc_crates::log::{debug, info, trace};
@@ -79,15 +78,15 @@ fn bad_handshake(message: impl Into<String>) -> Error {
 }
 
 // Hand/Shake messages have no block extras, and peer capabilities are not known yet.
-fn read_hand_message<R: Read>(
+fn read_network_hand_message<R: Read>(
 	stream: &mut R,
 	version: ProtocolVersion,
 	context_id: u32,
 ) -> Result<Hand, Error> {
-	match read_header(stream, version, context_id, true)? {
+	match read_network_header(stream, version, context_id, true)? {
 		MsgHeaderWrapper::Known(header) => {
 			if header.msg_type == Type::Hand {
-				read_body(&header, stream, version, context_id, true)
+				read_network_body(&header, stream, version, context_id, true)
 			} else {
 				Err(Error::BadMessage(format!(
 					"header.msg_type={:?} but expected {:?}",
@@ -105,17 +104,17 @@ fn read_hand_message<R: Read>(
 	}
 }
 
-fn read_shake_message(
+fn read_network_shake_message(
 	conn: &mut TcpDataStream,
 	version: ProtocolVersion,
 	context_id: u32,
 	timeout: Duration,
 ) -> Result<Shake, Error> {
 	let mut reader = conn.deadline_reader(timeout);
-	let shake = match read_header(&mut reader, version, context_id, true) {
+	let shake = match read_network_header(&mut reader, version, context_id, true) {
 		Ok(MsgHeaderWrapper::Known(header)) => {
 			if header.msg_type == Type::Shake {
-				read_body(&header, &mut reader, version, context_id, true)
+				read_network_body(&header, &mut reader, version, context_id, true)
 			} else {
 				Err(Error::BadMessage(format!(
 					"header.msg_type={:?} but expected {:?}",
@@ -222,8 +221,8 @@ impl Handshake {
 		}
 
 		let receiver_addr = match &hand.receiver_addr {
-			Ip(receiver_addr) => *receiver_addr,
-			Onion(_) => {
+			PeerAddr::Ip(receiver_addr) => *receiver_addr,
+			PeerAddr::Onion(_) => {
 				return Err(bad_handshake(format!(
 					"ip handshake for {} targets onion receiver address {}",
 					hand.sender_addr, hand.receiver_addr
@@ -238,7 +237,7 @@ impl Handshake {
 		if self.onion_address.is_some() {
 			return;
 		}
-		if let Ip(receiver_addr) = &hand.receiver_addr {
+		if let PeerAddr::Ip(receiver_addr) = &hand.receiver_addr {
 			self.record_ip_receiver_addr(*receiver_addr, sender_addr.clone());
 		}
 	}
@@ -258,8 +257,8 @@ impl Handshake {
 			Error::ConnectionClose("configured onion address is not canonical".into())
 		})?;
 		let receiver_onion = match receiver_addr {
-			Onion(receiver_onion) => receiver_onion,
-			Ip(_) => {
+			PeerAddr::Onion(receiver_onion) => receiver_onion,
+			PeerAddr::Ip(_) => {
 				return Err(bad_handshake(format!(
 					"tor handshake for {} targets non-onion receiver address {}",
 					sender_addr, receiver_addr
@@ -329,7 +328,7 @@ impl Handshake {
 
 	fn record_peer_with_self_addr(&self, hand: &Hand, addr: &PeerAddr) {
 		// Call only after sender authentication and peer policy validation.
-		if let Onion(_) = addr {
+		if let PeerAddr::Onion(_) = addr {
 			if hand.version.value() < ONION_PROOF_PROTOCOL_VERSION
 				|| hand.onion_sig.is_none()
 				|| hand.onion_sig_timestamp.is_none()
@@ -366,14 +365,14 @@ impl Handshake {
 		// by the onion identity signature.
 		let mut transcript = Vec::new();
 		{
-			let mut writer = BinWriter::new(&mut transcript, version, self.context_id, true);
+			let mut writer = BinNetworkWriter::new(&mut transcript, version, self.context_id, true);
 			writer.write_bytes(ONION_HAND_PROOF_DOMAIN)?;
-			sender_addr.write(&mut writer)?;
-			receiver_addr.write(&mut writer)?;
+			sender_addr.write_network(&mut writer)?;
+			receiver_addr.write_network(&mut writer)?;
 			writer.write_u64(nonce)?;
 			writer.write_i64(timestamp)?;
-			genesis.write(&mut writer)?;
-			version.write(&mut writer)?;
+			genesis.write_network(&mut writer)?;
+			version.write_network(&mut writer)?;
 		}
 		Ok(transcript)
 	}
@@ -390,8 +389,8 @@ impl Handshake {
 		// or IP; onion receivers are strictly bound during verification when this
 		// node has a configured onion address.
 		let sender_onion = match sender_addr {
-			Onion(onion) => onion,
-			Ip(_) => return Ok(None),
+			PeerAddr::Onion(onion) => onion,
+			PeerAddr::Ip(_) => return Ok(None),
 		};
 		let keypair = self
 			.onion_signing_key
@@ -436,8 +435,8 @@ impl Handshake {
 		stored_version: Option<ProtocolVersion>,
 	) -> Result<(), Error> {
 		let sender_onion = match &hand.sender_addr {
-			Onion(onion) => onion,
-			Ip(_) => return Ok(()),
+			PeerAddr::Onion(onion) => onion,
+			PeerAddr::Ip(_) => return Ok(()),
 		};
 		let stored_v5_or_newer = stored_version.map_or(false, |version| {
 			version.value() >= ONION_PROOF_PROTOCOL_VERSION
@@ -563,11 +562,11 @@ impl Handshake {
 			self.context_id,
 			true,
 		)?;
-		write_message(conn, &vec![msg], None)?;
+		write_network_message(conn, &vec![msg], None)?;
 
 		// Bound the complete Shake response to one deadline. Repeated partial reads
 		// can otherwise extend a per-read timeout far beyond its intended limit.
-		let shake = read_shake_message(
+		let shake = read_network_shake_message(
 			conn,
 			self.protocol_version,
 			self.context_id,
@@ -639,7 +638,7 @@ impl Handshake {
 		// repeated partial reads. Bound the complete Hand message to one deadline.
 		let hand: Hand = {
 			let mut reader = conn.deadline_reader(HAND_READ_TIMEOUT);
-			read_hand_message(&mut reader, self.protocol_version, self.context_id)?
+			read_network_hand_message(&mut reader, self.protocol_version, self.context_id)?
 		};
 
 		if hand.genesis != self.genesis {
@@ -657,7 +656,7 @@ impl Handshake {
 
 		let negotiated_version = self.negotiate_protocol_version(hand.version)?;
 
-		if let Onion(onion_addr) = &addr {
+		if let PeerAddr::Onion(onion_addr) = &addr {
 			if !is_valid_onion_v3(&onion_addr) {
 				info!(
 					"Peer advertize invalid onion address {}, not accepting it",
@@ -713,7 +712,7 @@ impl Handshake {
 			self.context_id,
 			true,
 		)?;
-		write_message(conn, &vec![msg], None)?;
+		write_network_message(conn, &vec![msg], None)?;
 
 		self.observe_inbound_receiver_addr(&hand, &addr);
 
@@ -801,8 +800,8 @@ fn learned_ip_receiver_addr_from_samples(
 fn resolve_peer_addr(hand: &Hand, conn: &TcpDataStream) -> Result<PeerAddr, Error> {
 	let advertised = &hand.sender_addr;
 	match advertised {
-		Ip(socket_addr) => resolve_ip_peer_addr(socket_addr, conn.peer_addr()),
-		Onion(_) => match conn.peer_addr() {
+		PeerAddr::Ip(socket_addr) => resolve_ip_peer_addr(socket_addr, conn.peer_addr()),
+		PeerAddr::Onion(_) => match conn.peer_addr() {
 			Err(Error::IpAddressRequestFromTor) => Ok(advertised.clone()),
 			Ok(PeerAddr::Ip(_)) => {
 				// Accepted policy: resolving an onion identity over a TCP transport
@@ -952,9 +951,9 @@ mod tests {
 	}
 
 	#[test]
-	fn read_hand_message_rejects_unknown_type_without_body_discard() {
+	fn read_network_hand_message_rejects_unknown_type_without_body_discard() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let mut header = ser::ser_vec(
+		let mut header = ser::serialize_network_vec(
 			0,
 			&MsgHeader::new(0, Type::Ping, 10),
 			ProtocolVersion::local(),
@@ -963,7 +962,7 @@ mod tests {
 		.unwrap();
 		header[2] = 255;
 
-		match read_hand_message(&mut &header[..], ProtocolVersion::local(), 0) {
+		match read_network_hand_message(&mut &header[..], ProtocolVersion::local(), 0) {
 			Err(Error::BadMessage(message)) => {
 				assert!(message.contains("while expecting Hand"), "{}", message);
 			}
@@ -973,7 +972,7 @@ mod tests {
 	}
 
 	#[test]
-	fn read_shake_message_rejects_unknown_type_without_body_discard() {
+	fn read_network_shake_message_rejects_unknown_type_without_body_discard() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		mwc_util::init_global_runtime().unwrap();
 		let async_rt = mwc_util::global_runtime().unwrap();
@@ -987,7 +986,7 @@ mod tests {
 		let mut client = client.into_std().unwrap();
 		client.set_nonblocking(false).unwrap();
 		let mut conn = TcpDataStream::from_tcp(server);
-		let mut header = ser::ser_vec(
+		let mut header = ser::serialize_network_vec(
 			0,
 			&MsgHeader::new(0, Type::Ping, 10),
 			ProtocolVersion::local(),
@@ -998,7 +997,7 @@ mod tests {
 		client.write_all(&header).unwrap();
 		client.shutdown(std::net::Shutdown::Write).unwrap();
 
-		match read_shake_message(
+		match read_network_shake_message(
 			&mut conn,
 			ProtocolVersion::local(),
 			0,
@@ -1028,7 +1027,7 @@ mod tests {
 		client.set_nonblocking(false).unwrap();
 		let mut conn = TcpDataStream::from_tcp(server);
 		conn.set_read_timeout(Duration::from_secs(2));
-		let header = ser::ser_vec(
+		let header = ser::serialize_network_vec(
 			0,
 			&MsgHeader::new(0, Type::Shake, 0),
 			ProtocolVersion::local(),
@@ -1046,7 +1045,7 @@ mod tests {
 		});
 
 		let start = Instant::now();
-		let err = match read_shake_message(
+		let err = match read_network_shake_message(
 			&mut conn,
 			ProtocolVersion::local(),
 			0,

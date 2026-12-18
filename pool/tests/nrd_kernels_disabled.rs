@@ -44,7 +44,7 @@ fn test_nrd_kernels_disabled() {
 	let chain = Arc::new(init_chain(&secp, db_root, genesis));
 
 	// Initialize a new pool with our chain adapter.
-	let mut pool = init_transaction_pool(Arc::new(ChainAdapter {
+	let mut pool = init_transaction_pool(Arc::new(PoolTestChainAdapter {
 		chain: chain.clone(),
 	}));
 

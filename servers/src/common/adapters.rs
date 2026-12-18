@@ -372,7 +372,7 @@ where
 	chain_liveness_deferred_until: RecursiveRwLock<Option<Instant>>,
 }
 
-impl<B, P> mwc_p2p::ChainAdapter for NetToChainAdapter<B, P>
+impl<B, P> mwc_p2p::P2PChainAdapter for NetToChainAdapter<B, P>
 where
 	B: BlockChain,
 	P: PoolAdapter,
@@ -739,7 +739,7 @@ where
 					"Header {} from {} could not be processed: {}",
 					bh_hash, info.addr, e
 				);
-				if e.is_bad_data() && !e.requires_chain_recovery() {
+				if e.is_bad_data() {
 					return Ok(false);
 				}
 				return Err(e);
@@ -1228,7 +1228,6 @@ where
 		match result {
 			Ok(_) => {}
 			Err(e) if e.is_known_block() => {}
-			Err(e) if e.requires_chain_recovery() => return Err(e),
 			Err(e) if reconstructed && (e.is_bad_data() || e.is_not_found()) => {
 				// The local transaction pool may have supplied a different proof.
 				self.request_announced_block(peer, hash, height);
@@ -1380,8 +1379,7 @@ where
 				return;
 			}
 		};
-		let bad_peer_data =
-			err.is_bad_data() && !err.is_known_block() && !err.requires_chain_recovery();
+		let bad_peer_data = err.is_bad_data() && !err.is_known_block();
 		for source_peer in source_peers {
 			let parse_peer = source_peer.strip_prefix("tor://").unwrap_or(source_peer);
 			let peer_addr = match PeerAddr::from_str(parse_peer) {
@@ -1955,7 +1953,7 @@ mod test {
 		use mwc_crates::tempfile::TempDir;
 		use mwc_keychain::{ExtKeychain, Keychain};
 		use mwc_p2p::types::{Direction, PeerLiveInfo};
-		use mwc_p2p::{Capabilities, ChainAdapter};
+		use mwc_p2p::{Capabilities, P2PChainAdapter};
 		use mwc_pool::types::{NoopPoolAdapter, PoolConfig};
 		use mwc_util::StopState;
 

@@ -110,7 +110,7 @@ pub struct Server {
 	/// server config
 	pub config: ServerConfig,
 	/// handle to our network server
-	pub p2p: Arc<mwc_p2p::Server>,
+	pub p2p: Arc<mwc_p2p::P2PServer>,
 	/// data store access
 	pub chain: Arc<mwc_chain::Chain>,
 	/// in-memory transaction pool
@@ -237,6 +237,7 @@ impl Server {
 			None => HashSet::new(),
 		};
 
+		Self::remove_legacy_chain_data(Path::new(&config.db_root))?;
 		let shared_chain = Arc::new(
 			mwc_chain::Chain::init(
 				secp,
@@ -295,7 +296,7 @@ impl Server {
 		debug!("Capabilities: {:?}", capabilities);
 
 		let p2p_server = Arc::new(
-			mwc_p2p::Server::new(
+			mwc_p2p::P2PServer::new(
 				context_id,
 				&config.db_root,
 				capabilities,
@@ -626,6 +627,30 @@ impl Server {
 				))
 			})?;
 		Ok(Arc::new(lock_file))
+	}
+
+	/// Run under the server lock before creating the first MDBX chain database.
+	/// The old peer store used `peerV2` for the LMDB environment and `peers` for its table.
+	fn remove_legacy_chain_data(db_root: &Path) -> Result<(), Error> {
+		if db_root.join(mwc_store::ChainStore::DIR_NAME).try_exists()? {
+			return Ok(());
+		}
+
+		for entry in fs::read_dir(db_root)? {
+			let entry = entry?;
+			if matches!(
+				entry.file_name().to_str(),
+				Some("lmdb" | "header" | "txhashset" | "peers" | "peerV2")
+			) && entry.file_type()?.is_dir()
+			{
+				let path = entry.path();
+				info!("Removing legacy node data in {}", path.display());
+				fs::remove_dir_all(&path).map_err(|e| {
+					Error::ServerError(format!("Unable to remove {}: {}", path.display(), e))
+				})?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Remove chain data only while holding the server's exclusive database lock.
@@ -973,6 +998,75 @@ fn build_tls_config(config: &ServerConfig) -> Result<Option<TLSConfig>, Error> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	// A competing startup must leave the old data alone. The first successful
+	// startup removes only legacy directories, and later starts skip cleanup.
+	#[test]
+	fn first_mdbx_start_removes_legacy_directories_under_lock() {
+		global::set_local_chain_type(global::ChainTypes::Floonet);
+		global::set_local_nrd_enabled(false);
+		let secp = Secp256k1::with_caps(mwc_crates::secp::ContextFlag::Commit).unwrap();
+		let temp_dir = mwc_crates::tempfile::TempDir::new().unwrap();
+		let root = temp_dir.path().join("chain_data");
+		let config = ServerConfig {
+			db_root: root.to_str().unwrap().to_owned(),
+			chain_type: global::ChainTypes::Floonet,
+			..ServerConfig::default()
+		};
+		let start =
+			|| Server::create_server(&secp, 0, config.clone(), Arc::new(StopState::new()), false);
+
+		let lock = Server::one_mwc_at_a_time(&config).unwrap();
+		let legacy = ["lmdb", "header", "txhashset", "peers", "peerV2"];
+		for name in legacy {
+			fs::create_dir(root.join(name)).unwrap();
+			fs::write(root.join(name).join("data"), b"old").unwrap();
+		}
+		fs::write(root.join("node_tor_id"), b"keep").unwrap();
+		fs::create_dir_all(root.join("wallet_data/lmdb")).unwrap();
+
+		assert!(matches!(start(), Err(Error::ServerError(msg)) if msg.contains("exclusive lock")));
+		for name in legacy {
+			assert!(root.join(name).join("data").is_file());
+		}
+		drop(lock);
+
+		let server = start().unwrap();
+		for name in legacy {
+			assert!(!root.join(name).exists());
+		}
+		assert!(root.join(SERVER_LOCK_FILE).is_file());
+		assert!(root.join("chain_mdbx").is_dir());
+		assert!(root.join("peers_mdbx").is_dir());
+		assert!(root.join("wallet_data/lmdb").is_dir());
+		assert_eq!(fs::read(root.join("node_tor_id")).unwrap(), b"keep");
+		server.stop();
+
+		fs::create_dir(root.join("header")).unwrap();
+		let server = start().unwrap();
+		assert!(root.join("header").is_dir());
+		server.stop();
+	}
+
+	// A legacy name alone does not authorize deleting a file or following a
+	// directory link outside the node's data root.
+	#[cfg(unix)]
+	#[test]
+	fn legacy_cleanup_skips_files_and_symlinks() {
+		let temp_dir = mwc_crates::tempfile::TempDir::new().unwrap();
+		let root = temp_dir.path().join("chain_data");
+		fs::create_dir(&root).unwrap();
+		fs::write(root.join("header"), b"keep").unwrap();
+		let outside = temp_dir.path().join("outside");
+		fs::create_dir(&outside).unwrap();
+		fs::write(outside.join("data"), b"keep").unwrap();
+		std::os::unix::fs::symlink(&outside, root.join("lmdb")).unwrap();
+
+		Server::remove_legacy_chain_data(&root).unwrap();
+		assert_eq!(fs::read(root.join("header")).unwrap(), b"keep");
+		assert!(root.join("lmdb").is_symlink());
+		assert_eq!(fs::read(outside.join("data")).unwrap(), b"keep");
+	}
 
 	#[cfg(unix)]
 	#[test]

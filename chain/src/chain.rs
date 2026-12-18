@@ -20,14 +20,13 @@ use crate::error::Error;
 use crate::pibd_params::PibdParams;
 use crate::pipe;
 use crate::store;
-use crate::store::{ChainOperationKind, PendingChainOperation, PendingChainOperationGuard};
 use crate::txhashset;
-use crate::txhashset::{Desegmenter, PMMRHandle, Segmenter, TxHashSet};
+use crate::txhashset::{Desegmenter, HeaderPMMR, Segmenter, TxHashSet, TxHashSetTrees};
 use crate::types::{
 	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, HashHeight, NodeSyncStatus, Options,
 	PibdResetMode, SpentCommitmentRecord, SpentOutput, Tip, HEADERS_PER_BATCH,
 };
-use crate::ChainStore;
+use crate::ChainStateStore;
 use crate::{
 	store::Batch,
 	txhashset::{ExtensionPair, HeaderExtension},
@@ -45,58 +44,23 @@ use mwc_core::pow;
 use mwc_core::ser;
 use mwc_core::ser::ProtocolVersion;
 use mwc_core::{genesis, global};
-use mwc_crates::log::{debug, error, info, trace, warn};
+use mwc_crates::log::{debug, error, info, warn};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::{Commitment, RangeProof};
 use mwc_crates::secp::{ContextFlag, Secp256k1};
-use mwc_store::types::VariableSizeMetadataValidation;
-use mwc_store::Error::NotFoundErr;
 use mwc_util::{StopState, ToHex};
 use std::cmp::min;
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::convert::TryFrom;
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::{mpsc, Mutex};
-#[cfg(test)]
-use std::time::Duration;
 use std::time::Instant;
 
 const SPENT_COMMITMENT_INDEX_CLEAR_CHUNK_SIZE: usize = 10_000;
 const SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE: usize = 1_000;
 const HISTORICAL_BLOCK_DELETE_CHUNK: usize = 100;
-
-/// Result of finalizing the recovery marker for an operation whose successful
-/// value is produced only after its durable database batch has committed.
-enum PendingChainOperationCompletion<T> {
-	Complete(T),
-	CommittedNeedsRecovery { value: T, marker_error: Error },
-}
-
-/// Internal block-processing error classification.
-///
-/// Distinguish validation failures before commit from recovery failures after
-/// a durable commit, which must not be attributed to the block's supplier.
-enum BlockProcessingError {
-	NotCommitted(Error),
-	CommittedRecoveryFailed(Error),
-}
-
-#[cfg(test)]
-struct RewindBadBlockAfterBodySyncHook {
-	reached: mpsc::SyncSender<()>,
-	resume: Mutex<mpsc::Receiver<()>>,
-}
-
-impl From<Error> for BlockProcessingError {
-	fn from(error: Error) -> Self {
-		Self::NotCommitted(error)
-	}
-}
 
 /// Compare the portions of two block bodies committed by the header MMR roots.
 ///
@@ -109,17 +73,18 @@ pub(crate) fn bodies_equal_header_committed(
 	rhs: &TransactionBody,
 ) -> Result<bool, Error> {
 	let version = ProtocolVersion::local();
-	Ok(ser::ser_vec(context_id, &lhs.outputs, version, true)?
-		== ser::ser_vec(context_id, &rhs.outputs, version, true)?
-		&& ser::ser_vec(context_id, &lhs.kernels, version, true)?
-			== ser::ser_vec(context_id, &rhs.kernels, version, true)?)
+	Ok(
+		ser::serialize_network_vec(context_id, &lhs.outputs, version, true)?
+			== ser::serialize_network_vec(context_id, &rhs.outputs, version, true)?
+			&& ser::serialize_network_vec(context_id, &lhs.kernels, version, true)?
+				== ser::serialize_network_vec(context_id, &rhs.kernels, version, true)?,
+	)
 }
 
-/// Compare a candidate block with a trusted stored block across the v2 wire and
-/// v3 database representations.
+/// Compare a candidate block from a legacy peer with a trusted stored block.
 ///
 /// Protocol v0-v2 carries `(features, commitment)` for every input, while the
-/// v3 database format stores only the commitment. Consequently, the same valid
+/// database stores only the commitment. Consequently, the same valid
 /// block is `FeaturesAndCommit` on a legacy connection and `CommitOnly` after it
 /// is stored. `Inputs::eq_by_hash` correctly treats nonempty cross-representation
 /// inputs as unequal: for two unvalidated bodies, the missing feature cannot be
@@ -129,7 +94,7 @@ pub(crate) fn bodies_equal_header_committed(
 ///
 /// This helper is the narrow known-block exception. `stored` must be the already
 /// validated block loaded from the block store. Serializing both complete bodies
-/// as v3 removes legacy input features and orders those inputs by commitment,
+/// for storage removes legacy input features and orders those inputs by commitment,
 /// while still comparing every input commitment, output and rangeproof, kernel
 /// and signature, plus the exact header. It requires no parent or UTXO lookup.
 ///
@@ -155,10 +120,10 @@ pub(crate) fn blocks_equal_as_v3(
 /// maintains locking for the pipeline to avoid conflicting processing.
 pub struct Chain {
 	db_root: String,
-	store: Arc<store::ChainStore>, // Lock order (with childrer):   3
+	store: Arc<store::ChainStateStore>, // Lock order (with childrer):   3
 	adapter: Arc<dyn ChainAdapter + Send + Sync>,
 	txhashset: Arc<RecursiveRwLock<txhashset::TxHashSet>>, // Lock order (with childrer):   2
-	header_pmmr: Arc<RecursiveRwLock<txhashset::PMMRHandle<BlockHeader>>>, // Lock order  (with childrer):  1
+	header_pmmr: Arc<RecursiveRwLock<HeaderPMMR<'static>>>, // Lock order  (with childrer):  1
 	pibd_segmenter: Arc<RecursiveRwLock<Option<Segmenter>>>,
 	// POW verification function
 	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
@@ -167,17 +132,7 @@ pub struct Chain {
 	cache_header_difficulty: Arc<RecursiveRwLock<DifficultyCache>>,
 	pibd_params: Arc<PibdParams>,
 	stop_state: Option<Arc<StopState>>,
-	requires_init_recovery: Arc<AtomicBool>,
 	pibd_state_generation: Arc<AtomicU64>,
-	#[cfg(test)]
-	fail_next_process_block_marker_clear: AtomicBool,
-	#[cfg(test)]
-	fail_next_process_block_header_marker_clear: AtomicBool,
-	#[cfg(test)]
-	fail_next_committed_recovery_with_bad_data: AtomicBool,
-	#[cfg(test)]
-	rewind_bad_block_after_body_sync_hook:
-		RecursiveRwLock<Option<Arc<RewindBadBlockAfterBodySyncHook>>>,
 }
 
 /// A coherent read-only view of the header PMMR, body PMMRs, and chain store.
@@ -187,9 +142,9 @@ pub struct Chain {
 /// is in use.
 pub struct OutputReadSnapshot<'a> {
 	chain: &'a Chain,
-	header_pmmr: &'a PMMRHandle<BlockHeader>,
-	txhashset: &'a TxHashSet,
-	batch: Batch<'a>,
+	header_pmmr: &'a HeaderPMMR<'a>,
+	txhashset: &'a TxHashSetTrees<'a>,
+	batch: &'a Batch<'a>,
 }
 
 impl OutputReadSnapshot<'_> {
@@ -199,14 +154,14 @@ impl OutputReadSnapshot<'_> {
 	}
 
 	/// Return the earliest retained block tip from this snapshot.
-	pub fn get_tail(&self) -> Result<Tip, Error> {
+	pub fn get_tail_in_batch(&self) -> Result<Tip, Error> {
 		self.batch
 			.tail()
 			.map_err(|e| Error::StoreErr(e, "output snapshot get tail".to_owned()))
 	}
 
 	/// Load a block header by hash from this snapshot and verify its store key.
-	pub fn get_block_header(&self, hash: &Hash) -> Result<BlockHeader, Error> {
+	pub fn get_block_header_in_batch(&self, hash: &Hash) -> Result<BlockHeader, Error> {
 		crate::checked_header_by_hash(
 			self.get_context_id(),
 			hash,
@@ -216,13 +171,13 @@ impl OutputReadSnapshot<'_> {
 	}
 
 	/// Return unspent outputs by insertion index from this snapshot.
-	pub fn unspent_outputs_by_pmmr_index(
+	pub fn unspent_outputs_by_pmmr_index_in_batch(
 		&self,
 		start_index: u64,
 		max_count: u64,
 		max_pmmr_index: Option<u64>,
 	) -> Result<(u64, u64, Vec<Output>), Error> {
-		let output_mmr_size = self.txhashset.output_mmr_size();
+		let output_mmr_size = self.txhashset.output_mmr_size()?;
 		let last_index = match max_pmmr_index {
 			Some(index) => min(index, output_mmr_size),
 			None => output_mmr_size,
@@ -240,12 +195,12 @@ impl OutputReadSnapshot<'_> {
 	/// Return the header selected by the header PMMR at `height`.
 	///
 	/// This is a request-driven read path, not a PoW validation boundary. Normal
-	/// writes validate headers before persistence, and startup/recovery validates
+	/// writes validate headers before persistence, and startup validates
 	/// persisted ancestry. Revalidating Cuckoo PoW here would let API clients turn
 	/// cheap height lookups into expensive CPU work and create a DoS surface.
 	/// The checks below intentionally provide inexpensive store/PMMR consistency
 	/// checks only; raw local database modification is outside this threat model.
-	pub fn get_header_by_height(&self, height: u64) -> Result<BlockHeader, Error> {
+	pub fn get_header_by_height_in_batch(&self, height: u64) -> Result<BlockHeader, Error> {
 		let hash = self.header_pmmr.get_header_hash_by_height(height)?;
 		let header = self
 			.batch
@@ -266,7 +221,7 @@ impl OutputReadSnapshot<'_> {
 	/// Return the header at `height` on the body chain ending at this snapshot's head.
 	/// API height queries must use the same branch as the current output state,
 	/// even while the header PMMR is ahead or on a competing fork.
-	pub fn get_body_header_by_height(&self, height: u64) -> Result<BlockHeader, Error> {
+	pub fn get_body_header_by_height_in_batch(&self, height: u64) -> Result<BlockHeader, Error> {
 		let head = self
 			.batch
 			.head()
@@ -277,14 +232,14 @@ impl OutputReadSnapshot<'_> {
 		}
 		self.chain.body_chain_header_at_height_maybe_fast(
 			self.header_pmmr,
-			&self.batch,
+			self.batch,
 			&head,
 			height,
 		)
 	}
 
 	/// Load the full block whose complete header must equal `expected`.
-	pub fn get_block_for_header(&self, expected: &BlockHeader) -> Result<Block, Error> {
+	pub fn get_block_for_header_in_batch(&self, expected: &BlockHeader) -> Result<Block, Error> {
 		let expected_hash = expected.hash(self.get_context_id())?;
 		let stored_header = crate::checked_header_by_hash(
 			self.get_context_id(),
@@ -306,18 +261,13 @@ impl OutputReadSnapshot<'_> {
 		)
 	}
 
-	fn get_unspent_entry(
+	/// Return an unspent output identifier and its one-based PMMR position from
+	/// this snapshot without loading its rangeproof.
+	pub fn get_unspent_output_position_in_batch(
 		&self,
 		commit: Commitment,
 	) -> Result<Option<(OutputIdentifier, CommitPos)>, Error> {
-		let indexed_pos = self
-			.batch
-			.get_output_pos_height(&commit)
-			.map_err(|e| Error::StoreErr(e, "output snapshot get output position".to_owned()))?;
-		let Some((output, pos)) = self
-			.txhashset
-			.get_unspent_with_position(commit, indexed_pos)?
-		else {
+		let Some((output, pos)) = self.txhashset.lookup_unspent(commit, self.batch)? else {
 			return Ok(None);
 		};
 		let body_head = self
@@ -326,7 +276,7 @@ impl OutputReadSnapshot<'_> {
 			.map_err(|e| Error::StoreErr(e, "output snapshot get body head".to_owned()))?;
 		if self
 			.chain
-			.body_chain_header_for_output_pos(self.header_pmmr, &self.batch, &body_head, pos)?
+			.body_chain_header_for_output_pos(self.header_pmmr, self.batch, &body_head, pos)?
 			.is_none()
 		{
 			return Err(Error::InvalidPersistedChainState(format!(
@@ -339,41 +289,25 @@ impl OutputReadSnapshot<'_> {
 		Ok(Some((output, pos)))
 	}
 
-	/// Return an unspent output identifier and its one-based PMMR position from
-	/// this snapshot without loading its rangeproof.
-	pub fn get_unspent_output_position(
-		&self,
-		commit: Commitment,
-	) -> Result<Option<(OutputIdentifier, CommitPos)>, Error> {
-		self.get_unspent_entry(commit)
-	}
-
-	fn get_merkle_proof(
+	fn get_merkle_proof_in_batch(
 		&self,
 		output: &OutputIdentifier,
 		pos: CommitPos,
 	) -> Result<MerkleProof, Error> {
 		let pos0 = pos.pos.checked_sub(1).ok_or_else(|| {
 			Error::DataOverflow(format!(
-				"OutputReadSnapshot::get_merkle_proof pos={}",
+				"OutputReadSnapshot::get_merkle_proof_in_batch pos={}",
 				pos.pos
 			))
 		})?;
-		let indexed_pos0 = self.txhashset.get_output_pos(&output.commitment())?;
-		if indexed_pos0 != pos0 {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"output position changed inside snapshot for commitment {}: {} versus {}",
-				output.commitment().to_hex(),
-				pos0,
-				indexed_pos0
-			)));
-		}
-		let proof = self.txhashset.merkle_proof(output.commitment())?;
-		if proof.mmr_size != self.txhashset.output_mmr_size() {
+		let proof = self
+			.txhashset
+			.merkle_proof_in_batch(output.commitment(), pos0)?;
+		if proof.mmr_size != self.txhashset.output_mmr_size()? {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"merkle proof MMR size {} does not match output PMMR size {}",
 				proof.mmr_size,
-				self.txhashset.output_mmr_size()
+				self.txhashset.output_mmr_size()?
 			)));
 		}
 		Ok(proof)
@@ -381,31 +315,33 @@ impl OutputReadSnapshot<'_> {
 
 	/// Return the zero-based PMMR position and current-state Merkle proof for an
 	/// unspent commitment from this snapshot.
-	pub fn get_output_pos_and_merkle_proof(
+	pub fn get_output_pos_and_merkle_proof_in_batch(
 		&self,
 		commit: Commitment,
 	) -> Result<(u64, MerkleProof), Error> {
-		let Some((output, pos)) = self.get_unspent_entry(commit)? else {
+		let Some((output, pos)) = self.get_unspent_output_position_in_batch(commit)? else {
 			return Err(Error::OutputNotFound(commit.to_hex()));
 		};
 		let pos0 = pos.pos.checked_sub(1).ok_or_else(|| {
 			Error::DataOverflow(format!(
-				"OutputReadSnapshot::get_output_pos_and_merkle_proof pos={}",
+				"OutputReadSnapshot::get_output_pos_and_merkle_proof_in_batch pos={}",
 				pos.pos
 			))
 		})?;
-		let proof = self.get_merkle_proof(&output, pos)?;
+		let proof = self.get_merkle_proof_in_batch(&output, pos)?;
 		Ok((pos0, proof))
 	}
 
 	/// Read an output's unspent position and optional current-state Merkle proof
 	/// from this snapshot.
-	pub fn get_output_status(
+	pub fn get_output_status_in_batch(
 		&self,
 		expected: &OutputIdentifier,
 		include_merkle_proof: bool,
 	) -> Result<(Option<CommitPos>, Option<MerkleProof>), Error> {
-		let Some((stored, pos)) = self.get_unspent_entry(expected.commitment())? else {
+		let Some((stored, pos)) =
+			self.get_unspent_output_position_in_batch(expected.commitment())?
+		else {
 			return Ok((None, None));
 		};
 		if !ser::hashes_equal(self.get_context_id(), &stored, expected)? {
@@ -415,7 +351,7 @@ impl OutputReadSnapshot<'_> {
 			)));
 		}
 		let merkle_proof = if include_merkle_proof && expected.is_coinbase() {
-			Some(self.get_merkle_proof(&stored, pos)?)
+			Some(self.get_merkle_proof_in_batch(&stored, pos)?)
 		} else {
 			None
 		};
@@ -424,23 +360,22 @@ impl OutputReadSnapshot<'_> {
 
 	/// Read a complete unspent output and its optional current-state Merkle proof
 	/// from this snapshot.
-	pub fn get_unspent_output(
+	pub fn get_unspent_output_in_batch(
 		&self,
 		commit: Commitment,
 		include_merkle_proof: bool,
 	) -> Result<Option<(Output, OutputIdentifier, CommitPos, Option<MerkleProof>)>, Error> {
-		let Some((stored, pos)) = self.get_unspent_entry(commit)? else {
+		let Some((stored, pos)) = self.get_unspent_output_position_in_batch(commit)? else {
 			return Ok(None);
 		};
 		let pos0 = pos.pos.checked_sub(1).ok_or_else(|| {
 			Error::DataOverflow(format!(
-				"OutputReadSnapshot::get_unspent_output pos={}",
+				"OutputReadSnapshot::get_unspent_output_in_batch pos={}",
 				pos.pos
 			))
 		})?;
-		let output = txhashset::utxo_view(self.header_pmmr, self.txhashset, |utxo, _| {
-			utxo.get_unspent_output_at(pos0)
-		})?;
+		let output = txhashset::utxo_view_in_batch(self.header_pmmr, self.txhashset)?
+			.get_unspent_output_at_in_batch(pos0)?;
 		if !ser::hashes_equal(self.get_context_id(), &output.identifier(), &stored)? {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"output data at position {} does not match commitment {}",
@@ -449,7 +384,7 @@ impl OutputReadSnapshot<'_> {
 			)));
 		}
 		let merkle_proof = if include_merkle_proof && stored.is_coinbase() {
-			Some(self.get_merkle_proof(&stored, pos)?)
+			Some(self.get_merkle_proof_in_batch(&stored, pos)?)
 		} else {
 			None
 		};
@@ -458,48 +393,24 @@ impl OutputReadSnapshot<'_> {
 }
 
 impl Chain {
-	fn ensure_chain_robust(&self) -> Result<(), Error> {
-		if self.requires_init_recovery.load(Ordering::SeqCst) {
-			warn!("chain marked as requiring init recovery; attempting recovery before continuing");
-			self.recover_pending_chain_operation_checked("ensure_chain_robust")?;
-		}
-		Ok(())
+	// Keep the PMMR and the header records on the same read transaction.
+	fn with_header_read<T>(
+		&self,
+		f: impl FnOnce(&HeaderPMMR<'_>, &Batch<'_>) -> Result<T, Error>,
+	) -> Result<T, Error> {
+		let _guard = self.header_pmmr.read();
+		let batch = self.store.batch_read()?;
+		f(&HeaderPMMR::from_batch(&batch)?, &batch)
 	}
 
-	fn with_robust_header_pmmr_read<T, F>(&self, f: F) -> Result<T, Error>
-	where
-		F: Fn(&PMMRHandle<BlockHeader>) -> Result<T, Error>,
-	{
-		self.ensure_chain_robust()?;
-		loop {
-			let header_pmmr = self.header_pmmr.read();
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(header_pmmr);
-				self.ensure_chain_robust()?;
-				continue;
-			}
-			return f(&header_pmmr);
-		}
-	}
-
-	fn with_robust_chain_read<T, F>(&self, f: F) -> Result<T, Error>
-	where
-		F: Fn(&PMMRHandle<BlockHeader>, &TxHashSet) -> Result<T, Error>,
-	{
-		self.ensure_chain_robust()?;
-		loop {
-			let header_pmmr = self.header_pmmr.read();
-			let txhashset = self.txhashset.read();
-			// A writer may have failed while this reader was waiting for locks.
-			// Do not read txhashset/header state that now requires recovery.
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(txhashset);
-				drop(header_pmmr);
-				self.ensure_chain_robust()?;
-				continue;
-			}
-			return f(&header_pmmr, &txhashset);
-		}
+	fn with_chain_read<T>(
+		&self,
+		f: impl FnOnce(&HeaderPMMR<'_>, &TxHashSet) -> Result<T, Error>,
+	) -> Result<T, Error> {
+		let headers = self.header_pmmr.read();
+		let trees = self.txhashset.read();
+		self.store.batch_read()?.check_body_ready()?;
+		f(&headers, &trees)
 	}
 
 	/// Execute output-related reads against one coherent chain snapshot.
@@ -513,81 +424,21 @@ impl Chain {
 		F: Fn(&OutputReadSnapshot<'_>) -> Result<T, E>,
 	{
 		let result = self
-			.with_robust_chain_read(|header_pmmr, txhashset| {
+			.with_chain_read(|_, _| {
 				let batch = self
 					.store
 					.batch_read()
 					.map_err(|e| Error::StoreErr(e, "create output read snapshot".to_owned()))?;
 				let snapshot = OutputReadSnapshot {
 					chain: self,
-					header_pmmr,
-					txhashset,
-					batch,
+					header_pmmr: &HeaderPMMR::from_batch(&batch)?,
+					txhashset: &txhashset::TxHashSetTrees::from_batch(&batch, self.store.clone())?,
+					batch: &batch,
 				};
 				Ok(f(&snapshot))
 			})
 			.map_err(E::from)?;
 		result
-	}
-
-	fn ensure_header_pmmr_locked_for_marker(&self, op_name: &str) -> Result<(), Error> {
-		// Defensive invariant check: parking_lot does not expose lock ownership,
-		// so this proves only that the lock is not currently free.
-		if let Some(header_pmmr) = self.header_pmmr.try_write() {
-			drop(header_pmmr);
-			return Err(Error::Other(format!(
-				"{} attempted to set a chain operation marker without holding header_pmmr lock",
-				op_name
-			)));
-		}
-		Ok(())
-	}
-
-	fn set_pending_chain_operation_checked(
-		&self,
-		op: &PendingChainOperation,
-	) -> Result<PendingChainOperationGuard, Error> {
-		self.ensure_header_pmmr_locked_for_marker("set_pending_chain_operation")?;
-		match self.store.set_pending_chain_operation_if_absent(op) {
-			Ok(true) => Ok(PendingChainOperationGuard::new(
-				self.requires_init_recovery.clone(),
-			)),
-			Ok(false) => {
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
-				Err(Error::Other(
-					"pending chain operation requires chain init recovery".into(),
-				))
-			}
-			Err(e) => {
-				// A failed durable commit can have an uncertain outcome. Fail closed so
-				// the next top-level chain access checks for and recovers any marker.
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
-				Err(e.into())
-			}
-		}
-	}
-
-	fn clear_pending_chain_operation_checked(&self) -> Result<(), Error> {
-		match self.store.clear_pending_chain_operation() {
-			Ok(()) => Ok(()),
-			Err(e) => {
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
-				Err(e.into())
-			}
-		}
-	}
-
-	#[cfg(test)]
-	fn should_fail_process_marker_clear(&self, op_name: &str) -> bool {
-		match op_name {
-			"process_block_single" | "process_block_series" => self
-				.fail_next_process_block_marker_clear
-				.swap(false, Ordering::SeqCst),
-			"process_block_header" => self
-				.fail_next_process_block_header_marker_clear
-				.swap(false, Ordering::SeqCst),
-			_ => false,
-		}
 	}
 
 	/// Invalidate every PIBD producer or consumer derived from the current PMMR state.
@@ -607,277 +458,14 @@ impl Chain {
 			})
 			.map(|_| ())
 			.map_err(|_| {
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
 				Error::DataOverflow("PIBD state generation exhausted; restart is required".into())
 			})
-	}
-
-	#[cfg(test)]
-	fn wait_after_rewind_bad_block_body_sync(&self) {
-		let hook = self.rewind_bad_block_after_body_sync_hook.read().clone();
-		if let Some(hook) = hook {
-			hook.reached
-				.send(())
-				.expect("rewind_bad_block body-sync test receiver dropped");
-			hook.resume
-				.lock()
-				.expect("rewind_bad_block body-sync test mutex poisoned")
-				.recv()
-				.expect("rewind_bad_block body-sync test sender dropped");
-		}
-	}
-
-	fn recover_pending_chain_operation_checked(&self, recovery_context: &str) -> Result<(), Error> {
-		warn!("attempting recovery: {}", recovery_context);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
-		let mut header_pmmr = self.header_pmmr.write();
-		let mut txhashset = self.txhashset.write();
-		// Reserve a non-repeating generation before recovery can clear its durable
-		// marker. On exhaustion, leave both the marker and in-memory recovery latch
-		// installed so no old PIBD object can become current again.
-		self.advance_pibd_state_generation()?;
-		#[cfg(test)]
-		if self
-			.fail_next_committed_recovery_with_bad_data
-			.swap(false, Ordering::SeqCst)
-		{
-			self.requires_init_recovery.store(true, Ordering::SeqCst);
-			return Err(Error::InvalidRoot(
-				"forced local committed-recovery failure".into(),
-			));
-		}
-		match recover_pending_chain_operation(
-			&self.genesis,
-			&self.store,
-			&mut header_pmmr,
-			&mut txhashset,
-			&secp,
-			self.pow_verifier,
-			self.stop_state.clone(),
-		) {
-			Ok(()) => {
-				self.requires_init_recovery.store(false, Ordering::SeqCst);
-				Ok(())
-			}
-			Err(e) => {
-				error!(
-					"{} failed to recover pending chain operation: {}",
-					recovery_context, e
-				);
-				Err(e)
-			}
-		}
-	}
-
-	fn handle_failed_pending_chain_operation(
-		&self,
-		op_name: &str,
-		e: &Error,
-		marker_guard: &mut PendingChainOperationGuard,
-	) {
-		warn!(
-			"{} failed after marker was set; will attempt recovery: {}",
-			op_name, e
-		);
-		marker_guard.require_recovery();
-	}
-
-	fn set_readonly_pmmr_discard_marker(
-		&self,
-		op_name: &str,
-	) -> Result<PendingChainOperationGuard, Error> {
-		match self.store.pending_chain_operation() {
-			Ok(None) => {}
-			Ok(Some(existing_op)) => {
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
-				warn!(
-					"{} found existing pending {:?} marker; chain init recovery is required before readonly PMMR access",
-					op_name,
-					existing_op.kind()
-				);
-				return Err(Error::Other(
-					"pending chain operation requires chain init recovery".into(),
-				));
-			}
-			Err(e) => {
-				// An unreadable marker means we cannot prove that no interrupted
-				// operation requires recovery. Keep all later chain access fail-closed.
-				self.requires_init_recovery.store(true, Ordering::SeqCst);
-				return Err(e.into());
-			}
-		}
-
-		let op = prepare_reconcile_heads_operation(
-			&self.store,
-			ChainOperationKind::ReadonlyPmmrDiscard,
-		)?;
-		// This fails closed and latches recovery if another marker wins the
-		// conditional insert or if the durable commit has an uncertain outcome.
-		let marker_guard = self.set_pending_chain_operation_checked(&op)?;
-		trace!(
-			"{} set readonly PMMR discard recovery marker before operation",
-			op_name
-		);
-		Ok(marker_guard)
-	}
-
-	fn finish_readonly_pmmr_discard_marker<T>(
-		&self,
-		op_name: &str,
-		res: Result<T, Error>,
-		mut marker_guard: PendingChainOperationGuard,
-	) -> Result<T, Error> {
-		match res {
-			Ok(res) => {
-				if self.requires_init_recovery.load(Ordering::SeqCst) {
-					warn!(
-						"{} completed while chain init recovery was required; retaining readonly PMMR recovery marker",
-						op_name
-					);
-					marker_guard.require_recovery();
-					return Err(Error::Other(
-						"pending chain operation requires chain init recovery".into(),
-					));
-				}
-				self.clear_pending_chain_operation_checked()?;
-				// A non-PMMR path can latch recovery while the durable marker is
-				// being cleared. Never publish a successful result in that case.
-				if self.requires_init_recovery.load(Ordering::SeqCst) {
-					marker_guard.require_recovery();
-					return Err(Error::Other(
-						"pending chain operation requires chain init recovery".into(),
-					));
-				}
-				marker_guard.disarm();
-				Ok(res)
-			}
-			Err(e) => {
-				if e.is_txhashset_discard_failure() {
-					error!(
-						"{} failed to discard txhashset/header PMMR changes; chain marked for recovery: {}",
-						op_name, e
-					);
-					marker_guard.require_recovery();
-					Err(e)
-				} else {
-					match self.clear_pending_chain_operation_checked() {
-						Ok(()) => {
-							marker_guard.disarm();
-							Err(e)
-						}
-						Err(clear_err) => {
-							error!(
-								"{} failed before readonly PMMR state changed: {}; additionally failed to clear readonly PMMR discard recovery marker: {}",
-								op_name, e, clear_err
-							);
-							// Keep the primary operation error as the caller-visible result.
-							// clear_pending_chain_operation_checked() marks init recovery on failure;
-							// the clear failure is logged here for diagnostics.
-							Err(e)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Caller must hold the PMMR lock(s) for the readonly operation before
-	// setting this marker. This keeps marker lifetime serialized with the
-	// operation that can fail to discard PMMR state.
-	fn with_locked_readonly_pmmr_discard_marker<T, F>(
-		&self,
-		op_name: &str,
-		f: F,
-	) -> Result<T, Error>
-	where
-		F: FnOnce() -> Result<T, Error>,
-	{
-		self.ensure_header_pmmr_locked_for_marker(op_name)?;
-		// Recovery takes the PMMR locks itself, so it cannot be performed here.
-		// Reject the operation instead, ensuring no caller can run the closure
-		// against state that a preceding writer left marked as uncertain.
-		if self.requires_init_recovery.load(Ordering::SeqCst) {
-			warn!(
-				"{} refused readonly PMMR access because chain init recovery is required",
-				op_name
-			);
-			return Err(Error::Other(
-				"pending chain operation requires chain init recovery".into(),
-			));
-		}
-
-		let marker_guard = self.set_readonly_pmmr_discard_marker(op_name)?;
-		let res = f();
-		self.finish_readonly_pmmr_discard_marker(op_name, res, marker_guard)
-	}
-
-	fn finish_pending_chain_operation<T>(
-		&self,
-		op_name: &str,
-		res: Result<T, Error>,
-		state_may_have_changed: bool,
-		mut marker_guard: PendingChainOperationGuard,
-	) -> Result<PendingChainOperationCompletion<T>, Error> {
-		match res {
-			Ok(res) => {
-				#[cfg(test)]
-				let clear_res = if self.should_fail_process_marker_clear(op_name) {
-					self.requires_init_recovery.store(true, Ordering::SeqCst);
-					Err(Error::Other(format!(
-						"forced pending marker clear failure for {}",
-						op_name
-					)))
-				} else {
-					self.clear_pending_chain_operation_checked()
-				};
-				#[cfg(not(test))]
-				let clear_res = self.clear_pending_chain_operation_checked();
-
-				match clear_res {
-					Ok(()) => {
-						marker_guard.disarm();
-						Ok(PendingChainOperationCompletion::Complete(res))
-					}
-					Err(marker_error) => {
-						// The operation's batch is already committed. Retain its value
-						// while recovery reconciles PMMR state and clears the marker.
-						marker_guard.require_recovery();
-						Ok(PendingChainOperationCompletion::CommittedNeedsRecovery {
-							value: res,
-							marker_error,
-						})
-					}
-				}
-			}
-			Err(e) => {
-				if state_may_have_changed || e.requires_chain_recovery() {
-					self.handle_failed_pending_chain_operation(op_name, &e, &mut marker_guard);
-					Err(e)
-				} else {
-					match self.clear_pending_chain_operation_checked() {
-						Ok(()) => {
-							marker_guard.disarm();
-							Err(e)
-						}
-						Err(clear_err) => {
-							error!(
-								"{} failed before chain state changed: {}; additionally failed to clear pending chain operation marker: {}",
-								op_name, e, clear_err
-							);
-							// Returning original error, clear error doesn't matter for caller
-							Err(e)
-						}
-					}
-				}
-			}
-		}
 	}
 
 	/// Initializes the blockchain and returns a new Chain instance. Does a
 	/// check on the current chain head to make sure it exists and creates one
 	/// based on the genesis block if necessary. Routine persisted blockchain
-	/// validation can be skipped, but genesis validation and incomplete-operation
-	/// recovery remain mandatory initialization safety checks.
+	/// validation is optional. Genesis verification always runs.
 	pub fn init(
 		secp: &Secp256k1,
 		context_id: u32,
@@ -900,63 +488,33 @@ impl Chain {
 			);
 		}
 
-		let store = Arc::new(store::ChainStore::new(context_id, &db_root)?);
+		let store = Arc::new(store::ChainStateStore::new(context_id, &db_root)?);
 
 		let pibd_params = Arc::new(PibdParams::new());
 
-		// Reset obsolete storage or activated blocks missing S2C openings before rebuilding state.
-		store.reset_legacy_blocks()?;
-
-		// open the txhashset, creating a new one if necessary
-		let mut txhashset =
-			txhashset::TxHashSet::open(db_root.clone(), store.clone(), None, &secp)?;
-
-		let mut header_pmmr = PMMRHandle::new(
-			Path::new(&db_root).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			context_id,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)?;
-
-		migrate_legacy_body_tail(&store, stop_state.as_deref())?;
-		mark_interrupted_pibd_for_recovery(&genesis, &store, &txhashset)?;
-
-		// A full body reset rebuilds its indexes from genesis. Run it before
-		// attempting to rebuild old indexes from bodies a PIBD import lacks.
-		let resetting_body = matches!(
-			store.pending_chain_operation()?,
-			Some(
-				PendingChainOperation::PibdReset
-					| PendingChainOperation::PibdResetBoth
-					| PendingChainOperation::ResetToGenesis
-			)
-		);
-		if !resetting_body {
-			// Migrate legacy positions-only per-block spent indexes to the exact
-			// occurrence format before recovery can rewind blocks that carry them.
-			// The output PMMR is open at this point, so the migration resolves each
-			// active-window legacy position's commitment from retained leaf data.
-			Chain::migrate_spent_index(&store, &txhashset, stop_state.clone())?;
-
-			// The spent-occurrence index must be complete before recovery runs:
-			// rewind and reconciliation paths consume it. An index left incomplete
-			// by a crash or an older version is rebuilt from the retained full
-			// blocks here.
-			Chain::init_spent_commitment_index(&store, stop_state.clone())?;
-		}
-
-		recover_pending_chain_operation(
-			&genesis,
-			&store,
-			&mut header_pmmr,
-			&mut txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-		)?;
-
+		let mut txhashset = TxHashSet::open(store.clone());
+		let mut header_pmmr = HeaderPMMR::new(&store);
+		// Endorsements of a PIBD snapshot belong to the current session.
+		// A successor full block confirms it and establishes BODY_TAIL.
+		let restart_import = {
+			let batch = store.batch_read()?;
+			if batch.get_bool_flag(store::PIBD_IN_PROGRESS)? {
+				// An interrupted import may have committed only part of the PMMRs.
+				Some(PibdResetMode::Body)
+			} else {
+				match batch.head() {
+					Ok(head) if head.height > 0 && !batch.block_exists(&head.last_block_h)? => {
+						match batch.tail() {
+							Err(mwc_store::Error::NotFoundErr(_)) => Some(PibdResetMode::Body),
+							Ok(_) => None,
+							Err(e) => return Err(e.into()),
+						}
+					}
+					Ok(_) | Err(mwc_store::Error::NotFoundErr(_)) => None,
+					Err(e) => return Err(e.into()),
+				}
+			}
+		};
 		setup_head(
 			&genesis,
 			&store,
@@ -965,8 +523,8 @@ impl Chain {
 			&secp,
 			pow_verifier,
 			stop_state.clone(),
-			skip_start_blockchain_validation,
-			None,
+			skip_start_blockchain_validation && restart_import.is_none(),
+			restart_import,
 		)?;
 
 		// Initialize the output_pos index based on UTXO set
@@ -994,9 +552,6 @@ impl Chain {
 				stop_state.clone(),
 			)?;
 		}
-		// Re-check after recovery and head setup: on a fresh DB the head did not
-		// exist at the first call, and recovery may have reset chain state.
-		// No-op if the index is already complete.
 		Chain::init_spent_commitment_index(&store, stop_state.clone())?;
 
 		let chain = Chain {
@@ -1012,16 +567,7 @@ impl Chain {
 			cache_header_difficulty: Arc::new(RecursiveRwLock::new(DifficultyCache::new())),
 			pibd_params,
 			stop_state,
-			requires_init_recovery: Arc::new(AtomicBool::new(false)),
 			pibd_state_generation: Arc::new(AtomicU64::new(0)),
-			#[cfg(test)]
-			fail_next_process_block_marker_clear: AtomicBool::new(false),
-			#[cfg(test)]
-			fail_next_process_block_header_marker_clear: AtomicBool::new(false),
-			#[cfg(test)]
-			fail_next_committed_recovery_with_bad_data: AtomicBool::new(false),
-			#[cfg(test)]
-			rewind_bad_block_after_body_sync_hook: RecursiveRwLock::new(None),
 		};
 
 		chain.apply_invalid_blocks(secp, invalid_blocks)?;
@@ -1035,7 +581,6 @@ impl Chain {
 		secp: &Secp256k1,
 		invalid_blocks: HashSet<Hash>,
 	) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		// Publish the denylist before rewinding so concurrent block/header
 		// processing cannot re-accept the denied hash after the rewind.
 		pipe::init_invalid_block_hashes(self.get_context_id(), invalid_blocks.clone());
@@ -1049,20 +594,21 @@ impl Chain {
 		&self.pibd_params
 	}
 
+	/// Whether the body contains an unfinished PIBD import.
+	pub fn is_pibd_in_progress(&self) -> Result<bool, Error> {
+		let batch = self.store.batch_read()?;
+		Ok(batch.get_bool_flag(store::PIBD_IN_PROGRESS)?)
+	}
+
 	/// Clear stored bodies and rebuild genesis state. `Both` also resets the
 	/// header chain and removes non-genesis headers.
 	pub fn reset_pibd_chain(&self, mode: PibdResetMode) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
-		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
-
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		let operation = match mode {
-			PibdResetMode::Body => PendingChainOperation::PibdReset,
-			PibdResetMode::Both => PendingChainOperation::PibdResetBoth,
-		};
-		let mut marker_guard = self.set_pending_chain_operation_checked(&operation)?;
-		let res = reset_pibd_chain_state(
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		self.advance_pibd_state_generation()?;
+		crate::validation::reset(self.get_context_id());
+		setup_head(
 			&self.genesis,
 			&self.store,
 			&mut header_pmmr,
@@ -1070,25 +616,9 @@ impl Chain {
 			&secp,
 			self.pow_verifier,
 			self.stop_state.clone(),
-			mode,
-		);
-
-		match res {
-			Ok(()) => {
-				self.advance_pibd_state_generation()?;
-				self.clear_pending_chain_operation_checked()?;
-				marker_guard.disarm();
-				Ok(())
-			}
-			Err(e) => {
-				self.handle_failed_pending_chain_operation(
-					"reset_pibd_chain",
-					&e,
-					&mut marker_guard,
-				);
-				Err(e)
-			}
-		}
+			true,
+			Some(mode),
+		)
 	}
 
 	/// Reset the selected body and/or header heads to a retained header.
@@ -1100,73 +630,31 @@ impl Chain {
 		header: &BlockHeader,
 		reset: ChainHeadReset,
 	) -> Result<bool, Error> {
-		self.ensure_chain_robust()?;
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		let op = match reset {
-			ChainHeadReset::Headers { .. } => {
-				prepare_reconcile_heads_operation(&self.store, ChainOperationKind::ProcessHeader)?
-			}
-			ChainHeadReset::Body | ChainHeadReset::Both => prepare_reset_chain_head_operation(
-				&self.store,
-				header,
-				matches!(reset, ChainHeadReset::Both),
-			)?,
-		};
-		let marker_guard = self.set_pending_chain_operation_checked(&op)?;
-		let mut state_may_have_changed = false;
-		let result = (|| {
-			let changed = reset_chain_head_state(
-				&self.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				secp,
-				header,
-				reset,
-				&mut state_may_have_changed,
-			)?;
-			if changed && !matches!(reset, ChainHeadReset::Headers { .. }) {
-				self.advance_pibd_state_generation()?;
-			}
-			Ok(changed)
-		})();
-		let completion = self.finish_pending_chain_operation(
-			"reset_chain_head",
-			result,
-			state_may_have_changed,
-			marker_guard,
+		let changed = reset_chain_head_state(
+			&self.store,
+			&mut header_pmmr,
+			&mut txhashset,
+			secp,
+			header,
+			reset,
 		)?;
-		drop(txhashset);
-		drop(header_pmmr);
-		match completion {
-			PendingChainOperationCompletion::Complete(changed) => Ok(changed),
-			PendingChainOperationCompletion::CommittedNeedsRecovery {
-				value,
-				marker_error,
-			} => {
-				warn!(
-					"reset_chain_head completed but failed to clear the recovery marker: {}",
-					marker_error
-				);
-				self.recover_pending_chain_operation_checked("reset_chain_head marker cleanup")
-					.map_err(|error| {
-						Error::committed_recovery_failed("reset_chain_head marker cleanup", error)
-					})?;
-				Ok(value)
-			}
+		if changed && !matches!(reset, ChainHeadReset::Headers { .. }) {
+			self.advance_pibd_state_generation()?
 		}
+		Ok(changed)
 	}
 
 	/// Clear stored bodies and rebuild genesis PMMRs and indexes from scratch.
 	/// Retains and validates the header chain for subsequent synchronization.
 	pub fn reset_chain_head_to_genesis(&self) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		let mut marker_guard =
-			self.set_pending_chain_operation_checked(&PendingChainOperation::ResetToGenesis)?;
-		let res = reset_chain_head_to_genesis_state(
+		self.advance_pibd_state_generation()?;
+		crate::validation::reset(self.get_context_id());
+		setup_head(
 			&self.genesis,
 			&self.store,
 			&mut header_pmmr,
@@ -1174,24 +662,9 @@ impl Chain {
 			&secp,
 			self.pow_verifier,
 			self.stop_state.clone(),
-			true,
-		);
-		match res {
-			Ok(()) => {
-				self.advance_pibd_state_generation()?;
-				self.clear_pending_chain_operation_checked()?;
-				marker_guard.disarm();
-				Ok(())
-			}
-			Err(e) => {
-				self.handle_failed_pending_chain_operation(
-					"reset_chain_head_to_genesis",
-					&e,
-					&mut marker_guard,
-				);
-				Err(e)
-			}
-		}
+			false,
+			Some(PibdResetMode::Body),
+		)
 	}
 
 	/// Are we running with archive_mode enabled?
@@ -1202,7 +675,7 @@ impl Chain {
 	/// Return our shared header MMR handle.
 	/// Note, caller is responsible for locking in correct order. See the comment at declaration
 	#[cfg(test)]
-	pub fn get_header_pmmr_for_test(&self) -> Arc<RecursiveRwLock<PMMRHandle<BlockHeader>>> {
+	pub fn get_header_pmmr_for_test(&self) -> Arc<RecursiveRwLock<HeaderPMMR<'static>>> {
 		self.header_pmmr.clone()
 	}
 
@@ -1221,7 +694,7 @@ impl Chain {
 	/// Shared store instance.
 	/// Note, caller is responsible for locking in correct order. See the comment at declaration
 	#[cfg(any(test, feature = "test-support"))]
-	pub fn get_store_for_tests(&self) -> Arc<store::ChainStore> {
+	pub fn get_store_for_tests(&self) -> Arc<store::ChainStateStore> {
 		self.store.clone()
 	}
 
@@ -1236,12 +709,11 @@ impl Chain {
 		secp: &Secp256k1,
 		invalid_blocks: &HashSet<Hash>,
 	) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		for hash in invalid_blocks {
 			let header = match self.get_block_header(hash) {
 				Ok(header) => header,
-				Err(Error::StoreErr(NotFoundErr(_), _)) => continue,
+				Err(Error::StoreErr(mwc_store::Error::NotFoundErr(_), _)) => continue,
 				Err(e) => return Err(e),
 			};
 
@@ -1253,329 +725,276 @@ impl Chain {
 				)));
 			}
 
-			loop {
-				self.ensure_chain_robust()?;
-				let mut header_pmmr = self.header_pmmr.write();
-				// A writer may have marked recovery while this call was waiting
-				// for header_pmmr. Drop the lock before attempting recovery.
-				if self.requires_init_recovery.load(Ordering::SeqCst) {
-					drop(header_pmmr);
-					continue;
-				}
+			let mut header_pmmr = self.header_pmmr.write();
 
-				let read_batch = self.store.batch_read()?;
-				let persisted_header_head = read_batch
-					.header_head()
-					.map_err(|e| Error::StoreErr(e, "header head".to_owned()))?;
-				// `last_block_h` is the authoritative HEADER_HEAD selector. Rebuild
-				// the redundant Tip fields before using its cached height to bound a
-				// PMMR membership check.
-				let (old_header_head_header, old_header_head) = canonical_tip_header(
-					"rewind_bad_block HEADER_HEAD",
-					&persisted_header_head,
-					&read_batch,
-				)?;
-				let old_body_head = read_batch
-					.head()
-					.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))?;
+			let read_batch = self.store.batch_read()?;
+			let persisted_header_head = read_batch
+				.header_head()
+				.map_err(|e| Error::StoreErr(e, "header head".to_owned()))?;
+			// `last_block_h` is the authoritative HEADER_HEAD selector. Rebuild
+			// the redundant Tip fields before using its cached height to bound a
+			// PMMR membership check.
+			let (old_header_head_header, old_header_head) = canonical_tip_header(
+				"rewind_bad_block HEADER_HEAD",
+				&persisted_header_head,
+				&read_batch,
+			)?;
+			let old_body_head = read_batch
+				.head()
+				.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))?;
 
-				// Establish whether the initially loaded denied header is relevant
-				// before following its prev_hash. Canonical cleanup may retain an
-				// off-chain child after deleting its formerly canonical parent; that
-				// detached child must not turn an otherwise successful denylist pass
-				// into a persistent missing-header error.
-				let mut rewind_headers = self.is_on_current_chain_with_header_pmmr(
-					&header_pmmr,
-					Tip::try_from_header(&header)?,
-					old_header_head.clone(),
-				)?;
-				let mut rewind_body =
-					self.is_on_body_chain_with_batch(&read_batch, &header, &old_body_head)?;
-				if !rewind_headers && !rewind_body {
-					break;
-				}
+			// Establish whether the initially loaded denied header is relevant
+			// before following its prev_hash. Canonical cleanup may retain an
+			// off-chain child after deleting its formerly canonical parent; that
+			// detached child must not turn an otherwise successful denylist pass
+			// into a persistent missing-header error.
+			let read_headers = HeaderPMMR::from_batch(&read_batch)?;
+			let mut rewind_headers = self.is_on_current_chain_in_batch(
+				&read_headers,
+				Tip::try_from_header(&header)?,
+				old_header_head.clone(),
+			)?;
+			let mut rewind_body =
+				self.check_body_chain_membership(&read_batch, &header, &old_body_head)?;
+			if !rewind_headers && !rewind_body {
+				continue;
+			}
 
-				// The header is active on at least one durable chain. Missing or
-				// malformed ancestry from this point is active-chain corruption and
-				// must remain fatal.
-				let mut ancestry_visited = HashSet::new();
-				let mut prev_header = crate::checked_previous_header(
+			// The header is active on at least one durable chain. Missing or
+			// malformed ancestry from this point is active-chain corruption and
+			// must remain fatal.
+			let mut ancestry_visited = HashSet::new();
+			let mut prev_header = crate::checked_previous_header(
+				context_id,
+				&header,
+				&mut ancestry_visited,
+				"rewind_bad_block ancestry",
+				|hash| read_batch.get_block_header(hash),
+			)?;
+			let mut denied_headers = vec![header.clone()];
+			// A stronger implementation could batch all denied current-chain
+			// blocks into one atomic rewind, but validation is expected to
+			// report a single bad block in normal operation. Keep this per-hash
+			// path, but do not choose a rewind target that is also denied if a
+			// HashSet happens to visit adjacent bad blocks descendant-first.
+			while invalid_blocks.contains(&prev_header.hash(context_id)?) {
+				denied_headers.push(prev_header.clone());
+				prev_header = crate::checked_previous_header(
 					context_id,
-					&header,
+					&prev_header,
 					&mut ancestry_visited,
-					"rewind_bad_block ancestry",
+					"rewind_bad_block denied ancestry",
 					|hash| read_batch.get_block_header(hash),
 				)?;
-				let mut denied_headers = vec![header.clone()];
-				// A stronger implementation could batch all denied current-chain
-				// blocks into one atomic rewind, but validation is expected to
-				// report a single bad block in normal operation. Keep this per-hash
-				// path, but do not choose a rewind target that is also denied if a
-				// HashSet happens to visit adjacent bad blocks descendant-first.
-				while invalid_blocks.contains(&prev_header.hash(context_id)?) {
-					denied_headers.push(prev_header.clone());
-					prev_header = crate::checked_previous_header(
+			}
+			let new_head = Tip::try_from_header(&prev_header)?;
+
+			// HEADER_HEAD and BODY_HEAD may legitimately be on competing forks.
+			// Determine membership independently, considering every adjacent denied
+			// ancestor that the rewind target skips.
+			for denied_header in denied_headers.iter().skip(1) {
+				if rewind_headers {
+					break;
+				}
+				if self.is_on_current_chain_in_batch(
+					&read_headers,
+					Tip::try_from_header(denied_header)?,
+					old_header_head.clone(),
+				)? {
+					rewind_headers = true;
+					break;
+				}
+			}
+
+			for denied_header in denied_headers.iter().skip(1) {
+				if rewind_body {
+					break;
+				}
+				if self.check_body_chain_membership(&read_batch, denied_header, &old_body_head)? {
+					rewind_body = true;
+					break;
+				}
+			}
+			debug!(
+				"rewind_bad_block: found denied header {} at {}; rewind_headers={}, rewind_body={}",
+				header_hash, header.height, rewind_headers, rewind_body
+			);
+
+			// Preflight the complete body cleanup path before changing state. Rewinding below BODY_TAIL would
+			// leave the tail above HEAD and pointing at a deleted full block.
+			let mut body_cleanup_headers = Vec::new();
+			if rewind_body {
+				let body_tail = read_batch
+					.tail()
+					.map_err(|e| Error::StoreErr(e, "body tail".to_owned()))?;
+				if body_tail.height > old_body_head.height {
+					return Err(Error::InvalidPersistedChainState(format!(
+						"rewind_bad_block BODY_TAIL height {} is above BODY_HEAD height {}",
+						body_tail.height, old_body_head.height
+					)));
+				}
+				let canonical_tail = self.body_chain_header_at_height(
+					&read_batch,
+					&old_body_head,
+					body_tail.height,
+				)?;
+				let canonical_tail_hash = canonical_tail.hash(context_id)?;
+				let body_tail_hash = body_tail.hash(context_id)?;
+				if canonical_tail_hash != body_tail_hash {
+					return Err(Error::InvalidPersistedChainState(format!(
+						"rewind_bad_block BODY_TAIL {} at height {} is not on the body chain; found {}",
+						body_tail_hash, body_tail.height, canonical_tail_hash
+					)));
+				}
+				if new_head.height < body_tail.height {
+					return Err(Error::Other(format!(
+						"rewind_bad_block cannot rewind BODY_HEAD to {} at height {} below BODY_TAIL {} at height {}; a full chain-state reset is required",
+						new_head.hash(context_id)?,
+						new_head.height,
+						body_tail_hash,
+						body_tail.height
+					)));
+				}
+
+				let old_body_hash = old_body_head.hash(context_id)?;
+				let mut current = read_batch.get_block_header(&old_body_hash)?;
+				let computed_body_hash = current.hash(context_id)?;
+				if computed_body_hash != old_body_hash {
+					return Err(Error::InvalidPersistedChainState(format!(
+						"rewind_bad_block BODY_HEAD selected {}, header hashes to {}",
+						old_body_hash, computed_body_hash
+					)));
+				}
+				let mut cleanup_visited = HashSet::new();
+				while current.height > new_head.height {
+					crate::checked_block_for_header(
 						context_id,
-						&prev_header,
-						&mut ancestry_visited,
-						"rewind_bad_block denied ancestry",
+						&current,
+						"rewind_bad_block body cleanup preflight",
+						|hash| read_batch.get_block(hash),
+					)?;
+					let previous = crate::checked_previous_header(
+						context_id,
+						&current,
+						&mut cleanup_visited,
+						"rewind_bad_block body cleanup ancestry",
 						|hash| read_batch.get_block_header(hash),
 					)?;
+					body_cleanup_headers.push(current);
+					current = previous;
 				}
-				let new_head = Tip::try_from_header(&prev_header)?;
-
-				// HEADER_HEAD and BODY_HEAD may legitimately be on competing forks.
-				// Determine membership independently, considering every adjacent denied
-				// ancestor that the rewind target skips.
-				for denied_header in denied_headers.iter().skip(1) {
-					if rewind_headers {
-						break;
-					}
-					if self.is_on_current_chain_with_header_pmmr(
-						&header_pmmr,
-						Tip::try_from_header(denied_header)?,
-						old_header_head.clone(),
-					)? {
-						rewind_headers = true;
-						break;
-					}
+				if current != prev_header {
+					return Err(Error::InvalidPersistedChainState(format!(
+						"rewind_bad_block body cleanup reached {} at height {}, expected {} at height {}",
+						current.hash(context_id)?,
+						current.height,
+						prev_header.hash(context_id)?,
+						prev_header.height
+					)));
 				}
+				// The loop above authenticates only descendants that will be
+				// deleted. The target remains in the retained body window and
+				// becomes BODY_HEAD, so require its exact full-block record too.
+				crate::checked_block_for_header(
+					context_id,
+					&prev_header,
+					"rewind_bad_block body target preflight",
+					|hash| read_batch.get_block(hash),
+				)?;
+			}
 
-				for denied_header in denied_headers.iter().skip(1) {
-					if rewind_body {
-						break;
-					}
-					if self.is_on_body_chain_with_batch(
-						&read_batch,
-						denied_header,
-						&old_body_head,
-					)? {
-						rewind_body = true;
-						break;
-					}
-				}
-				debug!(
-					"rewind_bad_block: found denied header {} at {}; rewind_headers={}, rewind_body={}",
-					header_hash, header.height, rewind_headers, rewind_body
-				);
-
-				// Preflight the complete body cleanup path before mutating a PMMR or
-				// setting the durable recovery marker. Rewinding below BODY_TAIL would
-				// leave the tail above HEAD and pointing at a deleted full block.
-				let mut body_cleanup_headers = Vec::new();
-				if rewind_body {
-					let body_tail = read_batch
-						.tail()
-						.map_err(|e| Error::StoreErr(e, "body tail".to_owned()))?;
-					if body_tail.height > old_body_head.height {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"rewind_bad_block BODY_TAIL height {} is above BODY_HEAD height {}",
-							body_tail.height, old_body_head.height
-						)));
-					}
-					let canonical_tail = self.body_chain_header_at_height(
-						&read_batch,
-						&old_body_head,
-						body_tail.height,
-					)?;
-					let canonical_tail_hash = canonical_tail.hash(context_id)?;
-					let body_tail_hash = body_tail.hash(context_id)?;
-					if canonical_tail_hash != body_tail_hash {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"rewind_bad_block BODY_TAIL {} at height {} is not on the body chain; found {}",
-							body_tail_hash, body_tail.height, canonical_tail_hash
-						)));
-					}
-					if new_head.height < body_tail.height {
-						return Err(Error::Other(format!(
-							"rewind_bad_block cannot rewind BODY_HEAD to {} at height {} below BODY_TAIL {} at height {}; a full chain-state reset is required",
-							new_head.hash(context_id)?,
-							new_head.height,
-							body_tail_hash,
-							body_tail.height
-						)));
-					}
-
-					let old_body_hash = old_body_head.hash(context_id)?;
-					let mut current = read_batch.get_block_header(&old_body_hash)?;
-					let computed_body_hash = current.hash(context_id)?;
-					if computed_body_hash != old_body_hash {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"rewind_bad_block BODY_HEAD selected {}, header hashes to {}",
-							old_body_hash, computed_body_hash
-						)));
-					}
-					let mut cleanup_visited = HashSet::new();
-					while current.height > new_head.height {
+			// Preflight the header cleanup path and every optional full block.
+			// A full block must remain paired with its header until delete_block()
+			// has removed its dependent records.
+			let mut header_cleanup_headers = Vec::new();
+			if rewind_headers {
+				let mut current = old_header_head_header.clone();
+				let mut cleanup_visited = HashSet::new();
+				while current.height > new_head.height {
+					let current_hash = current.hash(context_id)?;
+					if read_batch.block_exists(&current_hash)? {
 						crate::checked_block_for_header(
 							context_id,
 							&current,
-							"rewind_bad_block body cleanup preflight",
+							"rewind_bad_block header cleanup preflight",
 							|hash| read_batch.get_block(hash),
 						)?;
-						let previous = crate::checked_previous_header(
-							context_id,
-							&current,
-							&mut cleanup_visited,
-							"rewind_bad_block body cleanup ancestry",
-							|hash| read_batch.get_block_header(hash),
-						)?;
-						body_cleanup_headers.push(current);
-						current = previous;
 					}
-					if current != prev_header {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"rewind_bad_block body cleanup reached {} at height {}, expected {} at height {}",
-							current.hash(context_id)?,
-							current.height,
-							prev_header.hash(context_id)?,
-							prev_header.height
-						)));
-					}
-					// The loop above authenticates only descendants that will be
-					// deleted. The target remains in the retained body window and
-					// becomes BODY_HEAD, so require its exact full-block record too.
-					crate::checked_block_for_header(
+					let previous = crate::checked_previous_header(
 						context_id,
-						&prev_header,
-						"rewind_bad_block body target preflight",
-						|hash| read_batch.get_block(hash),
+						&current,
+						&mut cleanup_visited,
+						"rewind_bad_block header cleanup ancestry",
+						|hash| read_batch.get_block_header(hash),
 					)?;
+					header_cleanup_headers.push(current);
+					current = previous;
 				}
-
-				// Preflight the header cleanup path and every optional full block.
-				// A full block must remain paired with its header until delete_block()
-				// has removed its dependent records.
-				let mut header_cleanup_headers = Vec::new();
-				if rewind_headers {
-					let mut current = old_header_head_header.clone();
-					let mut cleanup_visited = HashSet::new();
-					while current.height > new_head.height {
-						let current_hash = current.hash(context_id)?;
-						if read_batch.block_exists(&current_hash)? {
-							crate::checked_block_for_header(
-								context_id,
-								&current,
-								"rewind_bad_block header cleanup preflight",
-								|hash| read_batch.get_block(hash),
-							)?;
-						}
-						let previous = crate::checked_previous_header(
-							context_id,
-							&current,
-							&mut cleanup_visited,
-							"rewind_bad_block header cleanup ancestry",
-							|hash| read_batch.get_block_header(hash),
-						)?;
-						header_cleanup_headers.push(current);
-						current = previous;
-					}
-					if current != prev_header {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"rewind_bad_block header cleanup reached {} at height {}, expected {} at height {}",
-							current.hash(context_id)?,
-							current.height,
-							prev_header.hash(context_id)?,
-							prev_header.height
-						)));
-					}
+				if current != prev_header {
+					return Err(Error::InvalidPersistedChainState(format!(
+						"rewind_bad_block header cleanup reached {} at height {}, expected {} at height {}",
+						current.hash(context_id)?,
+						current.height,
+						prev_header.hash(context_id)?,
+						prev_header.height
+					)));
 				}
-				drop(read_batch);
-
-				// A body rewind needs both PMMR locks and an LMDB writer. Acquire
-				// them in the documented header_pmmr -> txhashset -> store order.
-				// Keep the optional body guard alive until the marker is finalized so
-				// readers cannot pair speculative PMMR sizes with old database heads.
-				let mut body_txhashset = if rewind_body {
-					Some(self.txhashset.write())
-				} else {
-					None
-				};
-				let op = prepare_reconcile_heads_operation(
-					&self.store,
-					ChainOperationKind::RewindBadBlock,
-				)?;
-				let mut marker_guard = self.set_pending_chain_operation_checked(&op)?;
-				let res = (|| {
-					let mut batch = self.store.batch_write()?;
-
-					if let Some(txhashset) = body_txhashset.as_deref_mut() {
-						debug!(
-							"rewind_bad_block: rewinding BODY_HEAD to {} at {}",
-							prev_header.hash(context_id)?,
-							prev_header.height
-						);
-
-						txhashset::extending(
-							&mut header_pmmr,
-							txhashset,
-							&mut batch,
-							|ext, batch| {
-								self.rewind_and_apply_fork(secp, &prev_header, ext, batch)?;
-								ext.extension.validate_roots(&prev_header)?;
-								ext.extension.validate_sizes(&prev_header)?;
-								// HEADER_HEAD is independent and may be on a competing fork.
-								batch.save_body_head(&new_head)?;
-								Ok(())
-							},
-						)?;
-
-						for removed_header in &body_cleanup_headers {
-							batch.delete_block(&removed_header.hash(context_id)?)?;
-						}
-					}
-					#[cfg(test)]
-					if rewind_body {
-						self.wait_after_rewind_bad_block_body_sync();
-					}
-
-					if rewind_headers {
-						debug!(
-							"rewind_bad_block: rewinding HEADER_HEAD to {} at {}",
-							prev_header.hash(context_id)?,
-							prev_header.height
-						);
-						txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, batch| {
-							self.rewind_and_apply_header_fork(&prev_header, ext, batch)?;
-							batch.save_header_head(&new_head)?;
-							Ok(())
-						})?;
-
-						for removed_header in &header_cleanup_headers {
-							let removed_hash = removed_header.hash(context_id)?;
-							// delete_block() requires the separately stored header, so the
-							// full block and its dependent indices must be removed first.
-							if batch.block_exists(&removed_hash)? {
-								batch.delete_block(&removed_hash)?;
-							}
-							batch.delete_block_header(&removed_hash)?;
-						}
-					}
-
-					batch.commit()?;
-					// The committed rewind invalidates every PIBD snapshot derived from
-					// the previous PMMR state. Advance the generation before clearing the
-					// marker and while the affected PMMR write guards remain held.
-					self.advance_pibd_state_generation()?;
-
-					Ok(())
-				})();
-				match res {
-					Ok(()) => {
-						self.clear_pending_chain_operation_checked()?;
-						marker_guard.disarm();
-					}
-					Err(e) => {
-						self.handle_failed_pending_chain_operation(
-							"rewind_bad_block",
-							&e,
-							&mut marker_guard,
-						);
-						return Err(e);
-					}
-				}
-				break;
 			}
+			drop(read_batch);
+
+			let mut body_txhashset = if rewind_body {
+				Some(self.txhashset.write())
+			} else {
+				None
+			};
+			let mut batch = self.store.batch_write()?;
+
+			if let Some(txhashset) = body_txhashset.as_deref_mut() {
+				debug!(
+					"rewind_bad_block: rewinding BODY_HEAD to {} at {}",
+					prev_header.hash(context_id)?,
+					prev_header.height
+				);
+
+				txhashset::extending(&mut header_pmmr, txhashset, &mut batch, |ext, batch| {
+					self.rewind_and_apply_fork(secp, &prev_header, ext, batch)?;
+					ext.extension.validate_roots_in_batch(&prev_header)?;
+					ext.extension.validate_sizes_in_batch(&prev_header)?;
+					// HEADER_HEAD is independent and may be on a competing fork.
+					batch.save_body_head(&new_head)?;
+					Ok(())
+				})?;
+
+				for removed_header in &body_cleanup_headers {
+					batch.delete_block(&removed_header.hash(context_id)?)?;
+				}
+			}
+
+			if rewind_headers {
+				debug!(
+					"rewind_bad_block: rewinding HEADER_HEAD to {} at {}",
+					prev_header.hash(context_id)?,
+					prev_header.height
+				);
+				txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, batch| {
+					self.rewind_and_apply_header_fork(&prev_header, ext, batch)?;
+					batch.save_header_head(&new_head)?;
+					Ok(())
+				})?;
+
+				for removed_header in &header_cleanup_headers {
+					let removed_hash = removed_header.hash(context_id)?;
+					// delete_block() requires the separately stored header, so the
+					// full block and its dependent indices must be removed first.
+					if batch.block_exists(&removed_hash)? {
+						batch.delete_block(&removed_hash)?;
+					}
+					batch.delete_block_header(&removed_hash)?;
+				}
+			}
+
+			self.advance_pibd_state_generation()?;
+			batch.commit()?;
 		}
 
 		Ok(())
@@ -1634,14 +1053,13 @@ impl Chain {
 			.ok_or_else(|| Error::InvalidBlocksSeries("empty block batch".into()))?;
 		// Report failures only after processing has released its chain locks.
 		let result = (|| {
-			self.ensure_chain_robust()?;
 			for block in blocks {
 				pipe::validate_header_context_id(self.store.get_context_id(), &block.header)?;
 			}
 			self.check_block(first, opts)?;
 			match self.process_blocks_impl(secp, blocks, opts) {
 				Ok(tip) => Ok(tip),
-				Err(BlockProcessingError::NotCommitted(error)) => {
+				Err(error) => {
 					// A duplicate may have been committed concurrently after the
 					// initial check. Preserve its normal known-block classification.
 					if error.is_known_block() {
@@ -1652,20 +1070,6 @@ impl Chain {
 						debug!("Block processing failed: {}", error);
 					}
 					Err(error)
-				}
-				Err(BlockProcessingError::CommittedRecoveryFailed(error)) => {
-					error!(
-						"Committed block could not complete chain recovery: {}",
-						error
-					);
-					Err(Error::committed_recovery_failed(
-						if blocks.len() == 1 {
-							"process_block_single committed marker cleanup"
-						} else {
-							"process_block_series committed marker cleanup"
-						},
-						error,
-					))
 				}
 			}
 		})();
@@ -1706,7 +1110,6 @@ impl Chain {
 	/// So we need a way to convert blocks from CommitOnly to FeaturesAndCommit.
 	/// Validating the inputs against the utxo_view allows us to look the outputs up.
 	pub fn convert_block_v2(&self, secp: &Secp256k1, block: Block) -> Result<Block, Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		debug!(
 			"convert_block_v2: {} at {} ({} -> v2)",
@@ -1729,27 +1132,25 @@ impl Chain {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
 
-			self.with_locked_readonly_pmmr_discard_marker("convert_block_v2", || {
-				txhashset::extending_readonly(
-					self.store.get_context_id(),
-					&mut header_pmmr,
-					&mut txhashset,
-					|ext, batch| {
-						let previous_header = crate::checked_previous_header(
-							context_id,
-							&block.header,
-							&mut HashSet::new(),
-							"convert_block_v2 predecessor",
-							|hash| batch.get_block_header(hash),
-						)?;
-						self.rewind_and_apply_fork(secp, &previous_header, ext, batch)?;
-						ext.extension
-							.utxo_view(ext.header_extension)
-							.validate_inputs(&block.inputs(), batch)
-							.map(|outputs| outputs.into_iter().map(|(out, _)| out).collect())
-					},
-				)
-			})
+			txhashset::extending_readonly(
+				self.store.get_context_id(),
+				&mut header_pmmr,
+				&mut txhashset,
+				|ext, batch| {
+					let previous_header = crate::checked_previous_header(
+						context_id,
+						&block.header,
+						&mut HashSet::new(),
+						"convert_block_v2 predecessor",
+						|hash| batch.get_block_header(hash),
+					)?;
+					self.rewind_and_apply_fork(secp, &previous_header, ext, batch)?;
+					ext.extension
+						.utxo_view_in_batch(ext.header_extension)
+						.validate_inputs(&block.inputs(), batch)
+						.map(|outputs| outputs.into_iter().map(|(out, _)| out).collect())
+				},
+			)
 		}?;
 		let inputs = Inputs::from_output_identifiers(context_id, inputs.as_slice())?;
 		Ok(Block {
@@ -1793,7 +1194,6 @@ impl Chain {
 	/// Quick check for "known" duplicate block up to and including current chain head.
 	/// Returns an error if this block is "known".
 	pub fn is_known(&self, header: &BlockHeader) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		let head = self.head()?;
 		let header_hash = header.hash(context_id)?;
@@ -1813,7 +1213,7 @@ impl Chain {
 		let bh = b.hash(context_id)?;
 		let existing = match self.store.get_block(&bh) {
 			Ok(existing) => existing,
-			Err(NotFoundErr(_)) => return Ok(()),
+			Err(mwc_store::Error::NotFoundErr(_)) => return Ok(()),
 			Err(e) => return Err(Error::StoreErr(e, "chain get exact known block".to_owned())),
 		};
 
@@ -1855,87 +1255,59 @@ impl Chain {
 		Ok(())
 	}
 
-	/// Commit the batch and publish each block only after recovery succeeds.
+	/// Publish accepted blocks only after the outer transaction commits.
 	fn process_blocks_impl(
 		&self,
 		secp: &mut Secp256k1,
 		blocks: &[Block],
 		opts: Options,
-	) -> Result<Option<Tip>, BlockProcessingError> {
+	) -> Result<Option<Tip>, Error> {
 		let op_name = if blocks.len() == 1 {
 			"process_block_single"
 		} else {
 			"process_block_series"
 		};
-		let mut state_may_have_changed = false;
-		let completion = {
+		let (head, accepted, body_head) = {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
-			let op =
-				prepare_reconcile_heads_operation(&self.store, ChainOperationKind::ProcessBlock)?;
-			let marker_guard = self.set_pending_chain_operation_checked(&op)?;
-			let res = (|| {
-				let context_id = self.store.get_context_id();
-				let batch = self.store.batch_write()?;
-				let mut body_head = batch.head()?;
-				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
+			let context_id = self.store.get_context_id();
+			let batch = self.store.batch_write()?;
+			batch.check_body_ready()?;
+			let mut body_head = batch.head()?;
+			let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
 
-				let (head, fork_point) = pipe::process_blocks_series(
-					self.store.get_context_id(),
-					blocks,
-					&mut ctx,
-					&mut state_may_have_changed,
-					secp,
-				)?;
+			let (head, fork_point) = pipe::process_blocks_series_in_batch(
+				self.store.get_context_id(),
+				blocks,
+				&mut ctx,
+				secp,
+			)?;
 
-				// Prepare every fallible input to the acceptance callback before the
-				// durable commit. A successful commit must leave only marker recovery
-				// and infallible publication work.
-				let mut fork_point = Tip::try_from_header(&fork_point)?;
-				let mut accepted = Vec::with_capacity(blocks.len());
-				for b in blocks {
-					let prev = ctx.batch.get_previous_header(&b.header).map_err(|e| {
-						Error::StoreErr(e, format!("{} get previous header", op_name))
-					})?;
-					let tip = Tip::try_from_header(&b.header)?;
-					let block_head =
-						(tip.total_difficulty > body_head.total_difficulty).then_some(tip);
-					let status = self.determine_status(
-						block_head,
-						Tip::try_from_header(&prev)?,
-						body_head,
-						fork_point,
-					);
-					accepted.push((status, b.hash(context_id)?));
-					if let Some(tip) = block_head {
-						body_head = tip;
-						fork_point = tip;
-					}
-				}
-				ctx.batch.commit()?;
-
-				Ok((head, accepted, body_head))
-			})();
-			self.finish_pending_chain_operation(op_name, res, state_may_have_changed, marker_guard)
-		}?;
-
-		let (head, accepted, body_head) = match completion {
-			PendingChainOperationCompletion::Complete(value) => value,
-			PendingChainOperationCompletion::CommittedNeedsRecovery {
-				value,
-				marker_error,
-			} => {
-				warn!(
-					"{} committed its blocks but failed to clear the recovery marker; recovering before publishing acceptance: {}",
-					op_name, marker_error
+			// Prepare callback data before publishing the transaction.
+			let mut fork_point = Tip::try_from_header(&fork_point)?;
+			let mut accepted = Vec::with_capacity(blocks.len());
+			for b in blocks {
+				let prev = ctx
+					.batch
+					.get_previous_header(&b.header)
+					.map_err(|e| Error::StoreErr(e, format!("{} get previous header", op_name)))?;
+				let tip = Tip::try_from_header(&b.header)?;
+				let block_head = (tip.total_difficulty > body_head.total_difficulty).then_some(tip);
+				let status = self.determine_status(
+					block_head,
+					Tip::try_from_header(&prev)?,
+					body_head,
+					fork_point,
 				);
-				self.recover_pending_chain_operation_checked(&format!(
-					"{} committed marker cleanup",
-					op_name
-				))
-				.map_err(BlockProcessingError::CommittedRecoveryFailed)?;
-				value
+				accepted.push((status, b.hash(context_id)?));
+				if let Some(tip) = block_head {
+					body_head = tip;
+					fork_point = tip;
+				}
 			}
+			ctx.batch.commit()?;
+
+			(head, accepted, body_head)
 		};
 
 		if blocks.len() > 1 {
@@ -1963,69 +1335,30 @@ impl Chain {
 	/// Note: This will update header MMR and corresponding header_head
 	/// if total work increases (on the header chain).
 	pub fn process_block_header(&self, bh: &BlockHeader, opts: Options) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		pipe::validate_header_context_id(context_id, bh)?;
 		pipe::validate_header_hash(context_id, &bh.hash(context_id)?)?;
 		// Most propagated headers are repeats. Check an exact stored header in a
-		// read-only snapshot before taking the two global write locks or creating
-		// the durable operation marker. The header_pmmr read lock serializes this
+		// read-only snapshot before taking the two write locks. The header_pmmr read lock serializes this
 		// check against header-state writers (e.g. reset_chain_head): without it a
 		// downward transition could commit a lower HEADER_HEAD concurrently, and a
 		// header classified as non-improving against the old head would be skipped
 		// even though it must now be reapplied. The check inside the locked
 		// pipeline stays authoritative for stored headers that now need reapplying.
-		let is_known = self.with_robust_header_pmmr_read(|_| {
-			let batch = self.store.batch_read()?;
+		let is_known = self.with_header_read(|_, batch| {
 			let header_head = batch.header_head()?;
-			pipe::is_exact_known_header(context_id, bh, &header_head, &batch)
+			pipe::is_exact_known_header(context_id, bh, &header_head, batch)
 		})?;
 		if is_known {
 			return Ok(());
 		}
-		let mut state_may_have_changed = false;
-		let completion = {
-			let mut header_pmmr = self.header_pmmr.write();
-			let mut txhashset = self.txhashset.write();
-			let op =
-				prepare_reconcile_heads_operation(&self.store, ChainOperationKind::ProcessHeader)?;
-			let marker_guard = self.set_pending_chain_operation_checked(&op)?;
-			let res = (|| {
-				let batch = self.store.batch_write()?;
-				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
-				pipe::process_block_header(context_id, bh, &mut ctx, &mut state_may_have_changed)?;
-				ctx.batch.commit()?;
-				Ok(())
-			})();
-			self.finish_pending_chain_operation(
-				"process_block_header",
-				res,
-				state_may_have_changed,
-				marker_guard,
-			)
-		}?;
-
-		match completion {
-			PendingChainOperationCompletion::Complete(()) => Ok(()),
-			PendingChainOperationCompletion::CommittedNeedsRecovery {
-				value: (),
-				marker_error,
-			} => {
-				warn!(
-					"process_block_header committed its header but failed to clear the recovery marker; recovering before returning success: {}",
-					marker_error
-				);
-				self.recover_pending_chain_operation_checked(
-					"process_block_header committed marker cleanup",
-				)
-				.map_err(|e| {
-					Error::committed_recovery_failed(
-						"process_block_header committed marker cleanup",
-						e,
-					)
-				})
-			}
-		}
+		let mut header_pmmr = self.header_pmmr.write();
+		let mut txhashset = self.txhashset.write();
+		let batch = self.store.batch_write()?;
+		let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
+		pipe::process_block_header_in_batch(context_id, bh, &mut ctx)?;
+		ctx.batch.commit()?;
+		Ok(())
 	}
 
 	/// Attempt to add new headers to the header chain (or fork).
@@ -2037,7 +1370,6 @@ impl Chain {
 		headers: &[BlockHeader],
 		opts: Options,
 	) -> Result<bool, Error> {
-		self.ensure_chain_robust()?;
 		if headers.is_empty() {
 			return Ok(false);
 		}
@@ -2046,50 +1378,24 @@ impl Chain {
 			pipe::validate_header_context_id(context_id, header)?;
 		}
 		// Check the selected chain and stored headers in one read snapshot before
-		// taking the write locks and creating a recovery marker.
-		if self.with_robust_header_pmmr_read(|header_pmmr| {
-			let batch = self.store.batch_read()?;
-			pipe::is_known_header_batch(context_id, headers, header_pmmr, &batch)
+		// taking the write locks.
+		if self.with_header_read(|header_pmmr, batch| {
+			pipe::are_headers_known(context_id, headers, header_pmmr, batch)
 		})? {
 			return Ok(false);
 		}
 		{
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
-			let op =
-				prepare_reconcile_heads_operation(&self.store, ChainOperationKind::SyncHeaders)?;
-			// Set the recovery marker before validation and deliberately treat any
-			// later error as recovery-worthy. Some current errors can happen before
-			// PMMR or batch state changes, but this path is storage-recovery
-			// sensitive: future validation changes may move mutations earlier, and
-			// misclassifying a partial mutation as harmless is worse than doing an
-			// unnecessary recovery pass.
-			let mut marker_guard = self.set_pending_chain_operation_checked(&op)?;
-			let res = (|| {
-				let batch = self.store.batch_write()?;
+			let batch = self.store.batch_write()?;
 
-				// Sync the chunk of block headers, updating header_head if total work increases.
-				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
-				let has_new_headers = pipe::process_block_headers(context_id, headers, &mut ctx)?;
-				ctx.batch.commit()?;
+			// Sync the chunk of block headers, updating header_head if total work increases.
+			let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
+			let has_new_headers =
+				pipe::process_block_headers_in_batch(context_id, headers, &mut ctx)?;
+			ctx.batch.commit()?;
 
-				Ok(has_new_headers)
-			})();
-			match res {
-				Ok(has_new_headers) => {
-					self.clear_pending_chain_operation_checked()?;
-					marker_guard.disarm();
-					Ok(has_new_headers)
-				}
-				Err(e) => {
-					self.handle_failed_pending_chain_operation(
-						"sync_block_headers",
-						&e,
-						&mut marker_guard,
-					);
-					Err(e)
-				}
-			}
+			Ok(has_new_headers)
 		}
 	}
 
@@ -2098,7 +1404,7 @@ impl Chain {
 		&'a self,
 		opts: Options,
 		batch: store::Batch<'a>,
-		header_pmmr: &'a mut txhashset::PMMRHandle<BlockHeader>,
+		header_pmmr: &'a mut HeaderPMMR<'static>,
 		txhashset: &'a mut txhashset::TxHashSet,
 	) -> Result<pipe::BlockContext<'a>, Error> {
 		Ok(pipe::BlockContext {
@@ -2129,19 +1435,16 @@ impl Chain {
 	) -> Result<Option<(OutputIdentifier, CommitPos, BlockHeader)>, Error> {
 		let mut attempted_repair = false;
 		loop {
-			let read_res = self.with_robust_chain_read(|header_pmmr, txhashset| {
-				let batch = self
-					.store
-					.batch_read()
-					.map_err(|e| Error::StoreErr(e, "chain get unspent batch".to_owned()))?;
-				match txhashset.get_unspent(commit)? {
+			let read_res = self.with_output_read_snapshot(|snapshot| -> Result<_, Error> {
+				let batch = snapshot.batch;
+				match snapshot.txhashset.lookup_unspent(commit, batch)? {
 					Some((out, pos)) => {
 						let body_head = batch
 							.head()
 							.map_err(|e| Error::StoreErr(e, "chain get unspent head".to_owned()))?;
 						match self.body_chain_header_for_output_pos(
-							header_pmmr,
-							&batch,
+							snapshot.header_pmmr,
+							batch,
 							&body_head,
 							pos,
 						)? {
@@ -2189,7 +1492,7 @@ impl Chain {
 
 	fn body_chain_header_for_output_pos(
 		&self,
-		header_pmmr: &PMMRHandle<BlockHeader>,
+		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
 		body_head: &Tip,
 		pos: CommitPos,
@@ -2228,9 +1531,9 @@ impl Chain {
 
 	/// Retrieves an unspent output using its PMMR position
 	pub fn get_unspent_output_at(&self, pos0: u64) -> Result<Output, Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|header_pmmr, txhashset| {
 			txhashset::utxo_view(header_pmmr, txhashset, |utxo, _| {
-				utxo.get_unspent_output_at(pos0)
+				utxo.get_unspent_output_at_in_batch(pos0)
 			})
 		})
 	}
@@ -2265,200 +1568,179 @@ impl Chain {
 			.map(|tx| tx.validation_transaction(context_id, secp))
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(Error::Other)?;
-		loop {
-			self.ensure_chain_robust()?;
-			let mut header_pmmr = self.header_pmmr.write();
-			let mut txhashset = self.txhashset.write();
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(txhashset);
-				drop(header_pmmr);
-				continue;
-			}
-			return self.with_locked_readonly_pmmr_discard_marker("test_mempool_accept", || {
-				txhashset::extending_readonly(
-					context_id,
-					&mut header_pmmr,
-					&mut txhashset,
-					|ext, batch| {
-						let head = batch.head_header()?;
-						let tip = head.hash(context_id)?;
-						let next_height = head
-							.height
-							.checked_add(1)
-							.ok_or_else(|| Error::DataOverflow("preflight height".into()))?;
-						self.rewind_and_apply_header_fork(&head, ext.header_extension, batch)?;
-						let mut response = MempoolAcceptResponse::new(request, tip, head.height);
-						if let Some(expected) = request.expected_tip {
-							let on_chain = match batch.get_block_header(&expected) {
-								Ok(anchor) if anchor.height <= head.height => {
-									ext.header_extension
-										.get_header_hash_by_height(anchor.height)?
-										== Some(expected)
-								}
-								Ok(_) => false,
-								Err(err) if err.store_error_is_not_found() => false,
-								Err(err) => return Err(err.into()),
-							};
-							if !on_chain {
-								response.reject(
-									"tip",
-									"Requested anchor is not on the current body chain".into(),
-								);
-								return Ok(response);
-							}
+		let mut header_pmmr = self.header_pmmr.write();
+		let mut txhashset = self.txhashset.write();
+		txhashset::extending_readonly(
+			context_id,
+			&mut header_pmmr,
+			&mut txhashset,
+			|ext, batch| {
+				let head = batch.head_header()?;
+				let tip = head.hash(context_id)?;
+				let next_height = head
+					.height
+					.checked_add(1)
+					.ok_or_else(|| Error::DataOverflow("preflight height".into()))?;
+				self.rewind_and_apply_header_fork(&head, ext.header_extension, batch)?;
+				let mut response = MempoolAcceptResponse::new(request, tip, head.height);
+				if let Some(expected) = request.expected_tip {
+					let on_chain = match batch.get_block_header(&expected) {
+						Ok(anchor) if anchor.height <= head.height => {
+							ext.header_extension
+								.get_header_hash_by_height_in_batch(anchor.height)?
+								== Some(expected)
 						}
-						if !batch.is_kernel_pos_index_complete()? {
-							return Err(Error::KernelPosIndexIncomplete);
-						}
-						let mut dependencies = PreflightDependencies::default();
-						let empty_pool = PreflightPoolState::default();
-						for (index, (request, tx)) in
-							request.transactions.iter().zip(&transactions).enumerate()
-						{
-							let result = &mut response.transactions[index];
-							// Check mined kernels before any balance, UTXO or replay checks.
-							// The full kernel index has no replay-window age limit.
-							let mut already_confirmed = false;
-							for kernel in &request.kernels {
-								if let Some(excess) = kernel.excess {
-									if batch
-										.kernel_pos_iter(&excess)?
-										.next()
-										.transpose()?
-										.is_some()
-									{
-										already_confirmed = true;
-										break;
-									}
-								}
-							}
-							if already_confirmed {
-								result.reject(
-									"already_confirmed",
-									"Transaction kernel already confirmed on the current chain"
-										.into(),
-								);
-								continue;
-							}
-							let pool = pool_state.get(index).unwrap_or(&empty_pool);
-							result.already_known = pool.already_known;
-							for conflict in &pool.conflicts {
-								result.reject("pool", conflict.clone());
-							}
-							request.check_balance(tx, secp, result);
-							result.valid_from_height = tx.lock_height();
-							let mut available = dependencies.check(request, result);
-							// Intentionally trust pool parents' admission-time validation here.
-							// Preflight does not wait for pool reconciliation or revalidate
-							// pool ancestors, so a stale parent can temporarily fund a child
-							// in this advisory result. Normal admission validates independently.
-							available.extend_from_slice(&pool.available_inputs);
-							if !request.allow_future_height
-								&& result.valid_from_height > next_height
+						Ok(_) => false,
+						Err(err) if err.store_error_is_not_found() => false,
+						Err(err) => return Err(err.into()),
+					};
+					if !on_chain {
+						response.reject(
+							"tip",
+							"Requested anchor is not on the current body chain".into(),
+						);
+						return Ok(response);
+					}
+				}
+				if !batch.is_kernel_pos_index_complete()? {
+					return Err(Error::KernelPosIndexIncomplete);
+				}
+				let mut dependencies = PreflightDependencies::default();
+				let empty_pool = PreflightPoolState::default();
+				for (index, (request, tx)) in
+					request.transactions.iter().zip(&transactions).enumerate()
+				{
+					let result = &mut response.transactions[index];
+					// Check mined kernels before any balance, UTXO or replay checks.
+					// The full kernel index has no replay-window age limit.
+					let mut already_confirmed = false;
+					for kernel in &request.kernels {
+						if let Some(excess) = kernel.excess {
+							if batch
+								.kernel_pos_iter(&excess)?
+								.next()
+								.transpose()?
+								.is_some()
 							{
-								result.reject(
-									"height",
-									format!(
-										"Transaction is locked until height {}",
-										result.valid_from_height
-									),
-								);
+								already_confirmed = true;
+								break;
 							}
-							if request.is_complete {
-								let fee = tx.fee()?;
-								if fee < tx.accept_fee(context_id)? {
-									result.reject(
-										"fee",
-										"Transaction fee is below node policy".into(),
-									);
-								}
-							}
-							if tx.kernels().iter().any(|k| k.is_nrd()) {
-								if head.version < mwc_core::core::HeaderVersion(4) {
-									result.reject(
-										"kernels",
-										"NRD kernels are not active at this height".into(),
-									);
-								} else {
-									result.record(
-										"kernels",
-										ext.extension.apply_kernels(
-											tx.kernels(),
-											next_height,
-											batch,
-											false,
-										),
-									);
-								}
-							}
-							if !tx.outputs().is_empty() {
-								result.record(
-									"replay",
-									pipe::check_against_spent_output(
-										&tx.body,
-										head.height,
-										None,
-										None,
-										ext.header_extension,
-										batch,
-									),
-								);
-							}
-							let utxo = ext.extension.utxo_view(ext.header_extension);
-							result.record("outputs", utxo.validate_outputs(tx.outputs(), batch));
-							let check_inputs = || -> Result<(), Error> {
-								let mut chain_inputs = Vec::new();
-								for input in &request.inputs {
-									let output = if let Some(output) = available
-										.iter()
-										.find(|o| o.commitment() == input.commitment)
-									{
-										*output
-									} else {
-										let one = Inputs::CommitOnly(vec![
-											mwc_core::core::CommitWrapper::from(input.commitment),
-										]);
-										let outputs = utxo.validate_inputs(&one, batch)?;
-										let output = outputs[0].0;
-										chain_inputs.push(output);
-										output
-									};
-									if input
-										.features
-										.is_some_and(|features| features != output.features)
-									{
-										return Err(Error::InputMismatch(input.commitment));
-									}
-								}
-								let inputs =
-									Inputs::from_output_identifiers(context_id, &chain_inputs)?;
-								utxo.verify_coinbase_maturity(
-									context_id,
-									&inputs,
+						}
+					}
+					if already_confirmed {
+						result.reject(
+							"already_confirmed",
+							"Transaction kernel already confirmed on the current chain".into(),
+						);
+						continue;
+					}
+					let pool = pool_state.get(index).unwrap_or(&empty_pool);
+					result.already_known = pool.already_known;
+					for conflict in &pool.conflicts {
+						result.reject("pool", conflict.clone());
+					}
+					request.check_balance(tx, secp, result);
+					result.valid_from_height = tx.lock_height();
+					let mut available = dependencies.check(request, result);
+					// Intentionally trust pool parents' admission-time validation here.
+					// Preflight does not wait for pool reconciliation or revalidate
+					// pool ancestors, so a stale parent can temporarily fund a child
+					// in this advisory result. Normal admission validates independently.
+					available.extend_from_slice(&pool.available_inputs);
+					if !request.allow_future_height && result.valid_from_height > next_height {
+						result.reject(
+							"height",
+							format!(
+								"Transaction is locked until height {}",
+								result.valid_from_height
+							),
+						);
+					}
+					if request.is_complete {
+						let fee = tx.fee()?;
+						if fee < tx.accept_fee(context_id)? {
+							result.reject("fee", "Transaction fee is below node policy".into());
+						}
+					}
+					if tx.kernels().iter().any(|k| k.is_nrd()) {
+						if head.version < mwc_core::core::HeaderVersion(4) {
+							result.reject(
+								"kernels",
+								"NRD kernels are not active at this height".into(),
+							);
+						} else {
+							result.record(
+								"kernels",
+								ext.extension.apply_kernels(
+									tx.kernels(),
 									next_height,
 									batch,
-								)
-							};
-							match check_inputs() {
-								Err(Error::AlreadySpent(commitment)) => result.reject(
-									"input_missing",
-									format!("Input is not unspent: {:?}", commitment),
+									false,
 								),
-								result_inputs => result.record("inputs", result_inputs),
-							}
-							dependencies.remember(request, result);
+							);
 						}
-						Ok(response.finish())
-					},
-				)
-			});
-		}
+					}
+					if !tx.outputs().is_empty() {
+						result.record(
+							"replay",
+							pipe::check_against_spent_output(
+								&tx.body,
+								head.height,
+								None,
+								None,
+								ext.header_extension,
+								batch,
+							),
+						);
+					}
+					let utxo = ext.extension.utxo_view_in_batch(ext.header_extension);
+					result.record("outputs", utxo.validate_outputs(tx.outputs(), batch));
+					let check_inputs = || -> Result<(), Error> {
+						let mut chain_inputs = Vec::new();
+						for input in &request.inputs {
+							let output = if let Some(output) = available
+								.iter()
+								.find(|o| o.commitment() == input.commitment)
+							{
+								*output
+							} else {
+								let one =
+									Inputs::CommitOnly(vec![mwc_core::core::CommitWrapper::from(
+										input.commitment,
+									)]);
+								let outputs = utxo.validate_inputs(&one, batch)?;
+								let output = outputs[0].0;
+								chain_inputs.push(output);
+								output
+							};
+							if input
+								.features
+								.is_some_and(|features| features != output.features)
+							{
+								return Err(Error::InputMismatch(input.commitment));
+							}
+						}
+						let inputs = Inputs::from_output_identifiers(context_id, &chain_inputs)?;
+						utxo.verify_coinbase_maturity(context_id, &inputs, next_height, batch)
+					};
+					match check_inputs() {
+						Err(Error::AlreadySpent(commitment)) => result.reject(
+							"input_missing",
+							format!("Input is not unspent: {:?}", commitment),
+						),
+						result_inputs => result.record("inputs", result_inputs),
+					}
+					dependencies.remember(request, result);
+				}
+				Ok(response.finish())
+			},
+		)
 	}
 
 	/// Whether any transaction kernel is already mined on the current body chain.
 	/// Read the full kernel index in one chain snapshot, without an age limit.
 	pub fn has_mined_kernel(&self, tx: &Transaction) -> Result<bool, Error> {
-		self.with_robust_chain_read(|_, _| {
+		self.with_chain_read(|_, _| {
 			let batch = self.store.batch_read()?;
 			if !batch.is_kernel_pos_index_complete()? {
 				return Err(Error::KernelPosIndexIncomplete);
@@ -2479,7 +1761,6 @@ impl Chain {
 
 	/// Validate the tx against the current UTXO set and recent kernels (NRD relative lock heights).
 	pub fn validate_tx(&self, tx: &Transaction) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		self.validate_tx_against_utxo(tx)?;
 		self.validate_tx_kernels(tx)?;
 		Ok(())
@@ -2488,7 +1769,7 @@ impl Chain {
 	/// Validate candidate outputs against the current UTXO set without checking
 	/// transaction inputs or kernels.
 	pub fn validate_outputs(&self, outputs: &[Output]) -> Result<(), Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|header_pmmr, txhashset| {
 			txhashset::utxo_view(header_pmmr, txhashset, |utxo, batch| {
 				utxo.validate_outputs(outputs, batch)
 			})
@@ -2508,38 +1789,32 @@ impl Chain {
 			return Ok(());
 		}
 
-		self.ensure_chain_robust()?;
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
 
-		self.with_locked_readonly_pmmr_discard_marker("validate_tx_kernels", || {
-			txhashset::extending_readonly(
-				self.store.get_context_id(),
-				&mut header_pmmr,
-				&mut txhashset,
-				|ext, batch| {
-					// Do not call next_block_height() here. We already hold the
-					// header_pmmr and txhashset write locks, and that public path can
-					// trigger init recovery which needs the same locks.
-					let head = batch.head()?;
-					let next_block_height = head.height.checked_add(1).ok_or_else(|| {
-						Error::DataOverflow(format!(
-							"Chain::validate_tx_kernels, head.height={}",
-							head.height
-						))
-					})?;
-					ext.extension
-						.apply_kernels(tx.kernels(), next_block_height, batch, false)
-				},
-			)
-		})
+		txhashset::extending_readonly(
+			self.store.get_context_id(),
+			&mut header_pmmr,
+			&mut txhashset,
+			|ext, batch| {
+				let head = batch.head()?;
+				let next_block_height = head.height.checked_add(1).ok_or_else(|| {
+					Error::DataOverflow(format!(
+						"Chain::validate_tx_kernels, head.height={}",
+						head.height
+					))
+				})?;
+				ext.extension
+					.apply_kernels(tx.kernels(), next_block_height, batch, false)
+			},
+		)
 	}
 
 	fn validate_tx_against_utxo(
 		&self,
 		tx: &Transaction,
 	) -> Result<Vec<(OutputIdentifier, CommitPos)>, Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|header_pmmr, txhashset| {
 			txhashset::utxo_view(header_pmmr, txhashset, |utxo, batch| {
 				utxo.validate_tx(tx, batch)
 			})
@@ -2554,7 +1829,7 @@ impl Chain {
 		&self,
 		inputs: &Inputs,
 	) -> Result<Vec<(OutputIdentifier, CommitPos)>, Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|header_pmmr, txhashset| {
 			txhashset::utxo_view(header_pmmr, txhashset, |utxo, batch| {
 				utxo.validate_inputs(inputs, batch)
 			})
@@ -2571,7 +1846,7 @@ impl Chain {
 	/// Verify we are not attempting to spend a coinbase output
 	/// that has not yet sufficiently matured.
 	pub fn verify_coinbase_maturity(&self, inputs: &Inputs) -> Result<(), Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|header_pmmr, txhashset| {
 			txhashset::utxo_view(header_pmmr, txhashset, |utxo, batch| {
 				let head = batch
 					.head()
@@ -2591,7 +1866,6 @@ impl Chain {
 	/// Verify that the tx has a lock_height that is less than or equal to
 	/// the height of the next block.
 	pub fn verify_tx_lock_height(&self, tx: &Transaction) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let height = self.next_block_height()?;
 		if tx.lock_height() <= height {
 			Ok(())
@@ -2605,93 +1879,66 @@ impl Chain {
 	/// (need to be version 3 or bigger)
 	/// Do we need to do the check here? we are doing check for every tx regardless of the kernel version.
 	pub fn replay_attack_check(&self, tx: &Transaction) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let mut header_pmmr = self.header_pmmr.write();
 
-		self.with_locked_readonly_pmmr_discard_marker("replay_attack_check", || {
-			let batch_read = self.store.batch_read()?;
-			txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
-				let body_header = batch.head_header()?;
-				self.rewind_and_apply_header_fork(&body_header, ext, batch)?;
-				pipe::check_against_spent_output(
-					&tx.body,
-					body_header.height,
-					None,
-					None,
-					ext,
-					batch,
-				)?;
-				Ok(())
-			})
+		let batch_read = self.store.batch_read()?;
+		batch_read.check_body_ready()?;
+		txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
+			let body_header = batch.head_header()?;
+			self.rewind_and_apply_header_fork(&body_header, ext, batch)?;
+			pipe::check_against_spent_output(&tx.body, body_header.height, None, None, ext, batch)?;
+			Ok(())
 		})
 	}
 
 	/// Validate the current chain state.
 	/// Explicit API requests rerun the selected txhashset checks.
 	pub fn validate(&self, secp: &Secp256k1, fast_validation: bool) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
+		let mut header_pmmr = self.header_pmmr.write();
+		let mut txhashset = self.txhashset.write();
 
-		loop {
-			let mut header_pmmr = self.header_pmmr.write();
-			let mut txhashset = self.txhashset.write();
+		crate::validation::reset_txhashset(self.get_context_id(), fast_validation);
+		// We want to lock first and read the header next. Otherwise after the lock header might be different
+		let header = self.store.head_header()?;
 
-			// A writer may have failed while this thread was waiting for locks.
-			// Do not validate PMMR/txhashset state that now requires recovery.
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(txhashset);
-				drop(header_pmmr);
-				self.ensure_chain_robust()?;
-				continue;
-			}
-
-			crate::validation::reset_txhashset(self.get_context_id(), fast_validation);
-			return self.with_locked_readonly_pmmr_discard_marker("validate", || {
-				// We want to lock first and read the header next. Otherwise after the lock header might be different
-				let header = self.store.head_header()?;
-
-				// Now create an extension from the txhashset and validate against the
-				// latest block header. Rewind the extension to the specified header to
-				// ensure the view is consistent.
-				txhashset::extending_readonly(
-					self.store.get_context_id(),
-					&mut header_pmmr,
-					&mut txhashset,
-					|ext, batch| {
-						self.rewind_and_apply_fork(secp, &header, ext, batch)?;
-						ext.extension.validate(
-							&self.genesis.header,
-							fast_validation,
-							None,
-							&header,
-							None,
-							secp,
-						)?;
-						Ok(())
-					},
-				)
-			});
-		}
+		// Now create an extension from the txhashset and validate against the
+		// latest block header. Rewind the extension to the specified header to
+		// ensure the view is consistent.
+		txhashset::extending_readonly(
+			self.store.get_context_id(),
+			&mut header_pmmr,
+			&mut txhashset,
+			|ext, batch| {
+				self.rewind_and_apply_fork(secp, &header, ext, batch)?;
+				ext.extension.validate_in_batch(
+					&self.genesis.header,
+					fast_validation,
+					None,
+					&header,
+					None,
+					secp,
+				)?;
+				Ok(())
+			},
+		)
 	}
 
 	/// Sets prev_root on a brand new block header by applying the previous header to the header MMR.
 	pub fn set_prev_root_only(&self, header: &mut BlockHeader) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let prev_root = {
 			let mut header_pmmr = self.header_pmmr.write();
 
-			self.with_locked_readonly_pmmr_discard_marker("set_prev_root_only", || {
-				let batch_read = self.store.batch_read()?;
-				txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
-					let prev_header = crate::checked_previous_header(
-						self.store.get_context_id(),
-						header,
-						&mut HashSet::new(),
-						"set_prev_root_only predecessor",
-						|hash| batch.get_block_header(hash),
-					)?;
-					self.rewind_and_apply_header_fork(&prev_header, ext, batch)?;
-					ext.root()
-				})
+			let batch_read = self.store.batch_read()?;
+			txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
+				let prev_header = crate::checked_previous_header(
+					self.store.get_context_id(),
+					header,
+					&mut HashSet::new(),
+					"set_prev_root_only predecessor",
+					|hash| batch.get_block_header(hash),
+				)?;
+				self.rewind_and_apply_header_fork(&prev_header, ext, batch)?;
+				ext.root_in_batch()
 			})
 		}?;
 
@@ -2704,46 +1951,47 @@ impl Chain {
 	/// Sets the txhashset roots on a brand new block by applying the block on
 	/// the current txhashset state.
 	pub fn set_txhashset_roots(&self, secp: &Secp256k1, b: &mut Block) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		let (prev_root, roots, sizes) = {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
 
-			self.with_locked_readonly_pmmr_discard_marker("set_txhashset_roots", || {
-				txhashset::extending_readonly(
-					self.store.get_context_id(),
-					&mut header_pmmr,
-					&mut txhashset,
-					|ext, batch| {
-						let previous_header = crate::checked_previous_header(
-							self.store.get_context_id(),
-							&b.header,
-							&mut HashSet::new(),
-							"set_txhashset_roots predecessor",
-							|hash| batch.get_block_header(hash),
-						)?;
-						self.rewind_and_apply_fork(secp, &previous_header, ext, batch)?;
+			txhashset::extending_readonly(
+				self.store.get_context_id(),
+				&mut header_pmmr,
+				&mut txhashset,
+				|ext, batch| {
+					let previous_header = crate::checked_previous_header(
+						self.store.get_context_id(),
+						&b.header,
+						&mut HashSet::new(),
+						"set_txhashset_roots predecessor",
+						|hash| batch.get_block_header(hash),
+					)?;
+					self.rewind_and_apply_fork(secp, &previous_header, ext, batch)?;
 
-						// rewind_and_apply_fork validates roots/sizes only for fork blocks it
-						// reapplies; when previous_header is already on the current body chain
-						// that list is empty and rewind only truncates to header-declared
-						// positions. Verify the parent state before deriving new consensus roots.
-						ext.extension.validate_roots(&previous_header)?;
-						ext.extension.validate_sizes(&previous_header)?;
+					// rewind_and_apply_fork checks roots and sizes only for blocks
+					// it reapplies. If the parent is already on the body chain, the rewind
+					// only truncates to the positions in its header. Verify the parent state
+					// before deriving new consensus roots.
+					ext.extension.validate_roots_in_batch(&previous_header)?;
+					ext.extension.validate_sizes_in_batch(&previous_header)?;
 
-						let extension = &mut ext.extension;
-						let header_extension = &mut ext.header_extension;
+					let extension = &mut ext.extension;
+					let header_extension = &mut ext.header_extension;
 
-						// Retrieve the header root before we apply the new block
-						let prev_root = header_extension.root()?;
+					// Retrieve the header root before we apply the new block
+					let prev_root = header_extension.root_in_batch()?;
 
-						// Apply the latest block to the chain state via the extension.
-						extension.apply_block(b, header_extension, batch)?;
+					// Apply the latest block to the chain state via the extension.
+					extension.apply_block(b, header_extension, batch)?;
 
-						Ok((prev_root, extension.roots()?, extension.sizes()))
-					},
-				)
-			})
+					Ok((
+						prev_root,
+						extension.roots_in_batch()?,
+						extension.sizes_in_batch(),
+					))
+				},
+			)
 		}?;
 
 		// Set the output and kernel MMR sizes.
@@ -2783,9 +2031,11 @@ impl Chain {
 	) -> Result<MerkleProof, Error> {
 		let out_id = out_id.as_ref();
 		let commit = out_id.commitment();
-		let context_id = self.store.get_context_id();
-		self.with_robust_chain_read(|_, txhashset| {
-			let Some((stored_out, _)) = txhashset.get_unspent(commit)? else {
+		self.with_output_read_snapshot(|snapshot| {
+			let context_id = snapshot.get_context_id();
+			let Some((stored_out, pos)) =
+				snapshot.txhashset.lookup_unspent(commit, snapshot.batch)?
+			else {
 				return Err(Error::OutputSpent);
 			};
 			if !ser::hashes_equal(context_id, &stored_out, out_id)? {
@@ -2794,7 +2044,7 @@ impl Chain {
 					commit.to_hex()
 				)));
 			}
-			txhashset.merkle_proof(commit)
+			snapshot.get_merkle_proof_in_batch(&stored_out, pos)
 		})
 	}
 
@@ -2804,7 +2054,7 @@ impl Chain {
 	/// This is the commitment-only variant used by the legacy txhashset API. It
 	/// has the same current-state-only contract as [`Chain::get_merkle_proof`].
 	pub fn get_merkle_proof_for_pos(&self, commit: Commitment) -> Result<MerkleProof, Error> {
-		self.with_robust_chain_read(|_, txhashset| txhashset.merkle_proof(commit))
+		self.with_chain_read(|_, txhashset| txhashset.merkle_proof(commit))
 	}
 
 	/// Rewind and apply fork with the chain specific header validation (denylist) rules.
@@ -2844,12 +2094,9 @@ impl Chain {
 	///
 	pub fn segmenter(&self) -> Result<Segmenter, Error> {
 		loop {
-			self.ensure_chain_robust()?;
 			// The archive header corresponds to the data we will segment.
 			let archive_header = self.txhashset_archive_header()?;
 
-			// Use the cached segmenter only if it was built after the most recent
-			// recovery and recovery has not been latched again.
 			if let Some(x) = self.pibd_segmenter.read().as_ref() {
 				if x.header() == &archive_header && x.is_current() {
 					return Ok(x.clone());
@@ -2859,25 +2106,13 @@ impl Chain {
 			// We have no current cached segmenter. Take the write lock before
 			// initializing so concurrent callers do not all run the expensive path.
 			let mut cache = self.pibd_segmenter.write();
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(cache);
-				continue;
-			}
 			if let Some(x) = cache.as_ref() {
 				if x.header() == &archive_header && x.is_current() {
 					return Ok(x.clone());
 				}
 			}
 
-			let segmenter = match self.init_segmenter(&archive_header) {
-				Ok(segmenter) => segmenter,
-				Err(_) if self.requires_init_recovery.load(Ordering::SeqCst) => {
-					drop(cache);
-					self.ensure_chain_robust()?;
-					continue;
-				}
-				Err(e) => return Err(e),
-			};
+			let segmenter = self.init_segmenter(&archive_header)?;
 			if !segmenter.is_current() {
 				drop(cache);
 				continue;
@@ -2900,7 +2135,7 @@ impl Chain {
 	pub fn header_hashes_root(&self, header: &BlockHeader) -> Result<Hash, Error> {
 		let context_id = self.store.get_context_id();
 		let header_hash = header.hash(context_id)?;
-		self.with_robust_header_pmmr_read(|header_pmmr| {
+		self.with_header_read(|header_pmmr, _| {
 			let current_header_hash = header_pmmr.get_header_hash_by_height(header.height)?;
 			if current_header_hash != header_hash {
 				return Err(Error::ChainInSyncing(format!(
@@ -2944,116 +2179,113 @@ impl Chain {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
 
-			self.with_locked_readonly_pmmr_discard_marker("init_segmenter", || {
-				// `last_block_h` is the authoritative HEAD selector. Rebuild the
-				// redundant Tip fields from its selected header in one DB snapshot
-				// before deriving the archive period. In particular, a stale cached
-				// height must not make an older, otherwise valid archive acceptable.
-				let archive_height = {
-					let batch = self.store.batch_read()?;
-					let persisted_body_head = batch
-						.head()
-						.map_err(|e| Error::StoreErr(e, "init_segmenter HEAD".to_owned()))?;
-					let (_, canonical_body_head) = canonical_tip_header(
-						"init_segmenter HEAD",
-						&persisted_body_head,
-						&batch,
-					)?;
-					Self::height_2_archive_height(context_id, canonical_body_head.height)
-				};
-				if header.height != archive_height {
-					return Err(Error::ChainInSyncing(format!(
-						"archive header {} at {} no longer matches current archive height {}",
-						header_hash, header.height, archive_height
-					)));
-				}
+			// `last_block_h` is the authoritative HEAD selector. Rebuild the
+			// redundant Tip fields from its selected header in one DB snapshot
+			// before deriving the archive period. In particular, a stale cached
+			// height must not make an older, otherwise valid archive acceptable.
+			let archive_height = {
+				let batch = self.store.batch_read()?;
+				batch.check_body_ready()?;
+				let persisted_body_head = batch
+					.head()
+					.map_err(|e| Error::StoreErr(e, "init_segmenter HEAD".to_owned()))?;
+				let (_, canonical_body_head) =
+					canonical_tip_header("init_segmenter HEAD", &persisted_body_head, &batch)?;
+				Self::height_2_archive_height(context_id, canonical_body_head.height)
+			};
+			if header.height != archive_height {
+				return Err(Error::ChainInSyncing(format!(
+					"archive header {} at {} no longer matches current archive height {}",
+					header_hash, header.height, archive_height
+				)));
+			}
 
-				let current_header_hash = header_pmmr.get_header_hash_by_height(archive_height)?;
-				if current_header_hash != header_hash {
-					return Err(Error::ChainInSyncing(format!(
-						"archive header {} at {} no longer matches current header {}",
-						header_hash, header.height, current_header_hash
-					)));
-				}
-				let local_output_mmr_size = txhashset.output_mmr_size();
-				let local_kernel_mmr_size = txhashset.kernel_mmr_size();
-				let local_rangeproof_mmr_size = txhashset.rangeproof_mmr_size();
+			let current_header_hash = header_pmmr.get_header_hash_by_height(archive_height)?;
+			if current_header_hash != header_hash {
+				return Err(Error::ChainInSyncing(format!(
+					"archive header {} at {} no longer matches current header {}",
+					header_hash, header.height, current_header_hash
+				)));
+			}
+			let local_output_mmr_size = txhashset.output_mmr_size()?;
+			let local_kernel_mmr_size = txhashset.kernel_mmr_size()?;
+			let local_rangeproof_mmr_size = txhashset.rangeproof_mmr_size()?;
 
-				if header.output_mmr_size > local_output_mmr_size
-					|| header.kernel_mmr_size > local_kernel_mmr_size
-					|| header.output_mmr_size > local_rangeproof_mmr_size
+			if header.output_mmr_size > local_output_mmr_size
+				|| header.kernel_mmr_size > local_kernel_mmr_size
+				|| header.output_mmr_size > local_rangeproof_mmr_size
+			{
+				return Err(Error::ChainInSyncing(format!(
+					"Header expected mmr size: output:{} kernel:{}.  Chains mmr size: output:{} kernel:{} rangeproof:{}",
+					header.output_mmr_size,
+					header.kernel_mmr_size,
+					local_output_mmr_size,
+					local_kernel_mmr_size,
+					local_rangeproof_mmr_size
+				)));
+			}
+
+			txhashset::extending_readonly(
+				context_id,
+				&mut header_pmmr,
+				&mut txhashset,
+				|ext, batch| {
+					let extension = &mut ext.extension;
+					extension.rewind(header, batch, None)?;
+					Ok(extension.build_bitmap_accumulator_in_batch()?)
+				},
+			)
+			.and_then(|bitmap_snapshot| {
+				// Creating headers hashes PIBD data. With that we can download headers in parallel.
+				let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
 				{
-					return Err(Error::ChainInSyncing(format!("Header expected mmr size: output:{} kernel:{}.  Chains mmr size: output:{} kernel:{} rangeproof:{}",
-														 header.output_mmr_size, header.kernel_mmr_size, local_output_mmr_size, local_kernel_mmr_size, local_rangeproof_mmr_size)));
+					let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
+
+					let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
+					for i in 0..hash_num {
+						let data = header_pmmr
+							.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
+							.map_err(|e| {
+								Error::Other(format!(
+									"init_segmenter internal error, header data is expected below horizon, {}",
+									e
+								))
+							})?;
+						segm_header_pmmr.push(&data).map_err(|s| {
+							Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
+						})?;
+					}
 				}
 
-				txhashset::extending_readonly(
-					context_id,
-					&mut header_pmmr,
-					&mut txhashset,
-					|ext, batch| {
-						let extension = &mut ext.extension;
-						extension.rewind(header, batch, None)?;
-						Ok(extension.build_bitmap_accumulator()?)
-					},
-				)
-				.and_then(|bitmap_snapshot| {
-					// Creating headers hashes PIBD data. With that we can download headers in parallel.
-					let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
-					{
-						let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
+				let output_pmmr = txhashset.output_pmmr_at(header);
+				let output_pmmr_root = output_pmmr
+					.root()
+					.map_err(|e| Error::Other(format!("Invalid output_pmmr, {}", e)))?;
+				if header.output_root != output_pmmr_root {
+					return Err(Error::InvalidRoot("output PMMR root mismatch".into()));
+				}
 
-						let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
-						for i in 0..hash_num {
-							let data = header_pmmr
-								.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
-								.map_err(|e| {
-									Error::Other(format!(
-										"init_segmenter internal error, header data is expected below horizon, {}",
-										e
-									))
-								})?;
-							segm_header_pmmr.push(&data).map_err(|s| {
-								Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
-							})?;
-						}
-					}
+				let rangeproof_pmmr = txhashset.rangeproof_pmmr_at(header);
+				let rangeproof_pmmr_root = rangeproof_pmmr
+					.root()
+					.map_err(|e| Error::Other(format!("Invalid rangeproof_pmmr, {}", e)))?;
+				if header.range_proof_root != rangeproof_pmmr_root {
+					return Err(Error::InvalidRoot("rangeproof PMMR root mismatch".into()));
+				}
 
-					// Validate the live PMMR roots while the same locks and recovery
-					// marker still protect the snapshot. A separate read here would
-					// reopen a wait-then-read race with a failing writer.
-					let output_pmmr = txhashset.output_pmmr_at(header);
-					let output_pmmr_root = output_pmmr
-						.root()
-						.map_err(|e| Error::Other(format!("Invalid output_pmmr, {}", e)))?;
-					if header.output_root != output_pmmr_root {
-						return Err(Error::InvalidRoot("output PMMR root mismatch".into()));
-					}
+				let kernel_pmmr = txhashset.kernel_pmmr_at(header);
+				let kernel_pmmr_root = kernel_pmmr
+					.root()
+					.map_err(|e| Error::Other(format!("Invalid kernel_pmmr, {}", e)))?;
+				if header.kernel_root != kernel_pmmr_root {
+					return Err(Error::InvalidRoot("kernel PMMR root mismatch".into()));
+				}
 
-					let rangeproof_pmmr = txhashset.rangeproof_pmmr_at(header);
-					let rangeproof_pmmr_root = rangeproof_pmmr
-						.root()
-						.map_err(|e| Error::Other(format!("Invalid rangeproof_pmmr, {}", e)))?;
-					if header.range_proof_root != rangeproof_pmmr_root {
-						return Err(Error::InvalidRoot(
-							"rangeproof PMMR root mismatch".into(),
-						));
-					}
-
-					let kernel_pmmr = txhashset.kernel_pmmr_at(header);
-					let kernel_pmmr_root = kernel_pmmr
-						.root()
-						.map_err(|e| Error::Other(format!("Invalid kernel_pmmr, {}", e)))?;
-					if header.kernel_root != kernel_pmmr_root {
-						return Err(Error::InvalidRoot("kernel PMMR root mismatch".into()));
-					}
-
-					Ok((
-						bitmap_snapshot,
-						segm_header_pmmr_backend,
-						self.pibd_state_generation.load(Ordering::SeqCst),
-					))
-				})
+				Ok((
+					bitmap_snapshot,
+					segm_header_pmmr_backend,
+					self.pibd_state_generation.load(Ordering::SeqCst),
+				))
 			})
 		}?;
 
@@ -3064,50 +2296,46 @@ impl Chain {
 			self.txhashset.clone(),
 			bitmap_snapshot,
 			header.clone(),
-			self.requires_init_recovery.clone(),
 			self.pibd_state_generation.clone(),
 			state_generation,
 		)
 	}
 
-	/// initialize a desegmenter, which is capable of extending the hashset by appending
-	/// PIBD segments of the three PMMR trees + Bitmap PMMR
-	/// header should be the same header as selected for the txhashset.zip archive
+	/// Start a new PIBD import. Keep the selected headers and replace the body
+	/// with genesis before accepting the first segment.
 	pub fn init_desegmenter(
 		&self,
-		archive_header_hegiht: u64,
+		archive_header_height: u64,
 		bitmap_root_hash: Hash,
 	) -> Result<Desegmenter, Error> {
-		loop {
-			self.ensure_chain_robust()?;
-			let state_generation = self.pibd_state_generation.load(Ordering::SeqCst);
-			// Even if not all headers are uploaded, headers through the archive height
-			// must be present so PIBD can request segments for this exact header.
-			let archive_header = self.get_header_by_height(archive_header_hegiht)?;
-			debug!(
-				"init_desegmenter: initializing new desegmenter for {} at {}",
-				archive_header.hash(self.store.get_context_id())?,
-				archive_header.height
-			);
-
-			let desegmenter = Desegmenter::new_guarded(
-				self.txhashset.clone(),
-				self.header_pmmr.clone(),
-				archive_header,
-				bitmap_root_hash,
-				self.genesis.header.clone(),
-				self.store.clone(),
-				self.requires_init_recovery.clone(),
-				self.pibd_state_generation.clone(),
-				state_generation,
-			)?;
-			// Close the construction race with recovery. Every operation repeats this
-			// check, so recovery starting after this point still makes the returned
-			// instance permanently stale.
-			if desegmenter.is_current() {
-				return Ok(desegmenter);
-			}
-		}
+		let archive_header = self.get_header_by_height(archive_header_height)?;
+		let mut header_pmmr = self.header_pmmr.write();
+		let mut trees = self.txhashset.write();
+		let mut batch = self.store.batch_write()?;
+		HeaderPMMR::from_batch(&batch)?
+			.authenticate_header_at_height(archive_header_height, &archive_header)?;
+		self.advance_pibd_state_generation()?;
+		let session = Desegmenter::new_guarded(
+			self.txhashset.clone(),
+			self.header_pmmr.clone(),
+			archive_header,
+			bitmap_root_hash,
+			self.genesis.header.clone(),
+			self.store.clone(),
+			self.pibd_state_generation.clone(),
+			self.pibd_state_generation.load(Ordering::SeqCst),
+		)?;
+		initialize_body(
+			&self.genesis,
+			&mut header_pmmr,
+			&mut trees,
+			&mut batch,
+			&Secp256k1::with_caps(ContextFlag::Commit)?,
+		)?;
+		batch.save_body_tail(&Tip::try_from_header(&self.genesis.header)?)?;
+		batch.set_bool_flag(store::PIBD_IN_PROGRESS, true)?;
+		batch.commit()?;
+		Ok(session)
 	}
 
 	/// Static method to convert height to archive height. Used in chain and also in Sync process
@@ -3126,11 +2354,10 @@ impl Chain {
 	/// and no longer support requesting arbitrary txhashsets.
 	/// Here we return the header of the txhashset we are currently offering to peers.
 	pub fn txhashset_archive_header(&self) -> Result<BlockHeader, Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		// Derive the archive period from the header selected by HEAD rather than
 		// trusting its redundant cached height. Keep the selector and selected
-		// header in one LMDB snapshot.
+		// header in one MDBX snapshot.
 		let body_head = {
 			let batch = self.store.batch_read()?;
 			let persisted_body_head = batch
@@ -3164,7 +2391,6 @@ impl Chain {
 	/// Return the Block Header at the txhashset horizon, considering only the
 	/// contents of the header PMMR
 	pub fn txhashset_archive_header_header_only(&self) -> Result<BlockHeader, Error> {
-		self.ensure_chain_robust()?;
 		let header_head = self.header_head()?;
 		let txhashset_height =
 			Self::height_2_archive_height(self.store.get_context_id(), header_head.height);
@@ -3176,22 +2402,18 @@ impl Chain {
 	/// the next header is known but we do not yet have the full block.
 	/// i.e. This is the last known full block and all subsequent blocks are missing.
 	pub fn fork_point(&self) -> Result<BlockHeader, Error> {
-		// Preserve lock order: header_pmmr (1) before store (3). A store batch retains
-		// the LMDB resize read lock and must not be live while acquiring header_pmmr.
-		self.with_robust_header_pmmr_read(|header_pmmr| {
+		self.with_header_read(|header_pmmr, batch| {
 			let context_id = self.store.get_context_id();
-			let batch = self.store.batch_read()?;
 			let stored_body_head = batch.head()?;
 			let stored_header_head = batch.header_head()?;
 			// Verify the header stored under the HEAD selector hashes back to it,
 			// and rebuild the Tip from the header so `height` is not a stale cache.
-			let (mut current, _) = canonical_tip_header("HEAD", &stored_body_head, &batch)?;
+			let (mut current, _) = canonical_tip_header("HEAD", &stored_body_head, batch)?;
 			// Header-chain membership is bounded by HEADER_HEAD, not the body HEAD.
 			// A higher-work header fork may legitimately end below the body HEAD.
-			let (_, header_head) =
-				canonical_tip_header("HEADER_HEAD", &stored_header_head, &batch)?;
+			let (_, header_head) = canonical_tip_header("HEADER_HEAD", &stored_header_head, batch)?;
 			let mut visited = HashSet::new();
-			while !self.is_on_current_chain_with_header_pmmr(
+			while !self.is_on_current_chain_in_batch(
 				header_pmmr,
 				Tip::try_from_header(&current)?,
 				header_head,
@@ -3206,11 +2428,6 @@ impl Chain {
 			}
 			Ok(current)
 		})
-	}
-
-	/// Clean the temporary sandbox folder
-	pub fn clean_txhashset_sandbox(&self) -> Result<(), Error> {
-		txhashset::clean_txhashset_folder(&self.get_tmp_dir())
 	}
 
 	/// Specific tmp dir.
@@ -3469,7 +2686,6 @@ impl Chain {
 	/// * removes historical blocks and associated data from the db (unless archive mode)
 	///
 	pub fn compact(&self, stop_state: Arc<StopState>) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
 		if stop_state.is_stopped() {
 			return Err(Error::Stopped);
 		}
@@ -3490,200 +2706,113 @@ impl Chain {
 
 		let cleanup_tail = {
 			// Take a write lock on the txhashet and start a new writeable db batch.
-			let header_pmmr = self.header_pmmr.read();
+			let _header_guard = self.header_pmmr.read();
 			let mut txhashset = self.txhashset.write();
 			if stop_state.is_stopped() {
 				return Err(Error::Stopped);
 			}
-			// Select and authenticate the exact compact horizon before installing
-			// the marker. Once installed, this target lets recovery publish the
-			// matching BODY_TAIL even if the PMMR file replacements reached disk but
-			// the enclosing LMDB batch did not.
-			let (
-				op,
-				planned_body_head,
-				planned_header_head,
-				planned_body_tail,
-				horizon_header,
-				target_body_tail,
-			) = {
-				let batch = self.store.batch_read()?;
-				let stored_body_head = batch.head()?;
-				let (body_head_header, body_head) =
-					canonical_tip_header("compact HEAD", &stored_body_head, &batch)?;
-				let stored_header_head = batch.header_head()?;
-				let (_, header_head) =
-					canonical_tip_header("compact HEADER_HEAD", &stored_header_head, &batch)?;
-				let stored_body_tail = batch.tail()?;
-				let (body_tail_header, body_tail) =
-					canonical_tip_header("compact BODY_TAIL", &stored_body_tail, &batch)?;
+			let batch = self.store.batch_write()?;
+			batch.check_body_ready()?;
+			let stored_body_head = batch.head()?;
+			let (body_head_header, body_head) =
+				canonical_tip_header("compact HEAD", &stored_body_head, &batch)?;
+			let stored_header_head = batch.header_head()?;
+			canonical_tip_header("compact HEADER_HEAD", &stored_header_head, &batch)?;
+			let stored_body_tail = batch.tail()?;
+			let (body_tail_header, body_tail) =
+				canonical_tip_header("compact BODY_TAIL", &stored_body_tail, &batch)?;
 
-				if body_tail.height > body_head.height {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"compact BODY_TAIL height {} is above HEAD height {}",
-						body_tail.height, body_head.height
-					)));
-				}
-				// A queued compact call may have become ineligible while waiting.
-				// Repeat the decision from these canonical tips in this same snapshot.
-				let (should_compact, next_compact) = Self::compact_eligibility_for_heights(
-					context_id,
-					body_tail.height,
-					body_head.height,
-				)?;
-				if !should_compact {
-					Self::validate_compact_tail_ancestry(
-						context_id,
-						&batch,
-						&body_head_header,
-						&body_tail_header,
-						&body_tail,
-						"compact queued eligibility",
-					)?;
-					debug!(
-						"compact: skipping queued compaction (next at {})",
-						next_compact
-					);
-					return Ok(());
-				}
-
-				let horizon_height = body_head
-					.height
-					.saturating_sub(global::cut_through_horizon(context_id) as u64);
-				let horizon_header =
-					self.body_chain_header_at_height(&batch, &body_head, horizon_height)?;
-				let horizon_hash = horizon_header.hash(context_id)?;
-				let header_pmmr_hash = header_pmmr.get_header_hash_by_height(horizon_height)?;
-				if header_pmmr_hash != horizon_hash {
-					return Err(Error::ChainInSyncing(format!(
-						"compact horizon {} at {} is not on current header chain",
-						horizon_hash, horizon_height
-					)));
-				}
-				let body_head_hash = body_head.hash(context_id)?;
-				let header_pmmr_body_hash =
-					header_pmmr.get_header_hash_by_height(body_head.height)?;
-				if header_pmmr_body_hash != body_head_hash {
-					return Err(Error::ChainInSyncing(format!(
-						"compact body head {} at {} is not on current header chain",
-						body_head_hash, body_head.height
-					)));
-				}
-
-				let target_body_tail = Tip::try_from_header(&horizon_header)?;
-				if target_body_tail.height < body_tail.height {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"compact target BODY_TAIL height {} is below current BODY_TAIL height {}",
-						target_body_tail.height, body_tail.height
-					)));
-				}
-				// The target is on the body chain and is now known to be at or above
-				// BODY_TAIL, so validate the current tail by traversing only the short
-				// interval between them instead of walking down from HEAD a second time.
+			if body_tail.height > body_head.height {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"compact BODY_TAIL height {} is above HEAD height {}",
+					body_tail.height, body_head.height
+				)));
+			}
+			// A queued compact call may have become ineligible while waiting.
+			// Repeat the decision from these canonical tips in this same snapshot.
+			let (should_compact, next_compact) = Self::compact_eligibility_for_heights(
+				context_id,
+				body_tail.height,
+				body_head.height,
+			)?;
+			if !should_compact {
 				Self::validate_compact_tail_ancestry(
 					context_id,
 					&batch,
-					&horizon_header,
+					&body_head_header,
 					&body_tail_header,
 					&body_tail,
-					"compact BODY_TAIL ancestry",
+					"compact queued eligibility",
 				)?;
-				// Recovery requires this exact retained full-block record. Establish
-				// that precondition before the durable marker or any PMMR mutation.
-				crate::checked_block_for_header(
-					context_id,
-					&horizon_header,
-					"compact target BODY_TAIL preflight",
-					|hash| batch.get_block(hash),
-				)?;
-
-				let op = PendingChainOperation::Compact {
-					original_body_head: body_head,
-					original_header_head: header_head,
-					target_body_tail,
-				};
-				(
-					op,
-					body_head,
-					header_head,
-					body_tail,
-					horizon_header,
-					target_body_tail,
-				)
-			};
-			let mut marker_guard = self.set_pending_chain_operation_checked(&op)?;
-			let res = (|| {
-				let batch = self.store.batch_write()?;
-
-				// The PMMR locks make this stable in normal operation. Recheck after
-				// the marker commit so an unexpected out-of-band selector change cannot
-				// apply a horizon planned for a different chain.
-				let stored_body_head = batch.head()?;
-				let (_, current_body_head) =
-					canonical_tip_header("compact current HEAD", &stored_body_head, &batch)?;
-				let stored_header_head = batch.header_head()?;
-				let (_, current_header_head) = canonical_tip_header(
-					"compact current HEADER_HEAD",
-					&stored_header_head,
-					&batch,
-				)?;
-				let stored_body_tail = batch.tail()?;
-				let (_, current_body_tail) =
-					canonical_tip_header("compact current BODY_TAIL", &stored_body_tail, &batch)?;
-				if current_body_head != planned_body_head
-					|| current_header_head != planned_header_head
-					|| current_body_tail != planned_body_tail
-				{
-					return Err(Error::ChainInSyncing(
-						"compact chain selectors changed after planning the durable horizon".into(),
-					));
-				}
-				if target_body_tail.height < current_body_tail.height {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"compact target BODY_TAIL height {} is below current BODY_TAIL height {} after marker installation",
-						target_body_tail.height, current_body_tail.height
-					)));
-				}
-
-				// Compact the txhashset itself (rewriting the pruned backend files).
-
-				txhashset.compact(&horizon_header, &batch)?;
-				if stop_state.is_stopped() {
-					return Err(Error::Stopped);
-				}
-
-				// NOTE:  Compaction selects a different horizon
-				// block from txhashset horizon/PIBD segmenter. That block is allways above or equal
-				// It is expected, we don't want all nodes go into compaction at the same time becase
-				// it might take a while on slow hardware.
-
-				// Archive is 2 days + 12 hours.  horizon is a week. Guaranteed that archive_header.height is larger than horizon height
-				debug_assert!(
-					Self::height_2_archive_height(context_id, planned_body_head.height)
-						> horizon_header.height
+				debug!(
+					"compact: skipping queued compaction (next at {})",
+					next_compact
 				);
-
-				batch.save_body_tail(&target_body_tail)?;
-
-				// Rebuilding discards old NRD entries until incremental pruning is available.
-				txhashset.init_recent_kernel_pos_index(&batch, None, Some(stop_state.clone()))?;
-
-				// Commit all the above db changes.
-				batch.commit()?;
-				Ok(horizon_header)
-			})();
-			match res {
-				Ok(horizon_header) => {
-					self.clear_pending_chain_operation_checked()?;
-					marker_guard.disarm();
-					Ok(Some(horizon_header))
-				}
-				Err(e) => {
-					self.handle_failed_pending_chain_operation("compact", &e, &mut marker_guard);
-					Err(e)
-				}
+				return Ok(());
 			}
-		}?;
+
+			let horizon_height = body_head
+				.height
+				.saturating_sub(global::cut_through_horizon(context_id) as u64);
+			let horizon_header =
+				self.body_chain_header_at_height(&batch, &body_head, horizon_height)?;
+			let horizon_hash = horizon_header.hash(context_id)?;
+			let header_pmmr = HeaderPMMR::from_batch(&batch)?;
+			let header_pmmr_hash = header_pmmr.get_header_hash_by_height(horizon_height)?;
+			if header_pmmr_hash != horizon_hash {
+				return Err(Error::ChainInSyncing(format!(
+					"compact horizon {} at {} is not on current header chain",
+					horizon_hash, horizon_height
+				)));
+			}
+			let body_head_hash = body_head.hash(context_id)?;
+			let header_pmmr_body_hash = header_pmmr.get_header_hash_by_height(body_head.height)?;
+			if header_pmmr_body_hash != body_head_hash {
+				return Err(Error::ChainInSyncing(format!(
+					"compact body head {} at {} is not on current header chain",
+					body_head_hash, body_head.height
+				)));
+			}
+
+			let target_body_tail = Tip::try_from_header(&horizon_header)?;
+			if target_body_tail.height < body_tail.height {
+				return Err(Error::InvalidPersistedChainState(format!(
+					"compact target BODY_TAIL height {} is below current BODY_TAIL height {}",
+					target_body_tail.height, body_tail.height
+				)));
+			}
+			// The target is on the body chain and is now known to be at or above
+			// BODY_TAIL, so validate the current tail by traversing only the short
+			// interval between them instead of walking down from HEAD a second time.
+			Self::validate_compact_tail_ancestry(
+				context_id,
+				&batch,
+				&horizon_header,
+				&body_tail_header,
+				&body_tail,
+				"compact BODY_TAIL ancestry",
+			)?;
+			crate::checked_block_for_header(
+				context_id,
+				&horizon_header,
+				"compact target BODY_TAIL preflight",
+				|hash| batch.get_block(hash),
+			)?;
+
+			txhashset.compact(&horizon_header, &batch)?;
+			if stop_state.is_stopped() {
+				return Err(Error::Stopped);
+			}
+
+			batch.save_body_tail(&target_body_tail)?;
+
+			// Rebuilding discards old NRD entries until incremental pruning is available.
+			txhashset.init_recent_kernel_pos_index(&batch, None, Some(stop_state.clone()))?;
+
+			// Commit all the above db changes.
+			batch.commit()?;
+			Some(horizon_header)
+		};
 
 		if let Some(cleanup_tail) = cleanup_tail {
 			self.remove_historical_blocks(&cleanup_tail, stop_state.as_ref())?;
@@ -3694,22 +2823,22 @@ impl Chain {
 	/// Returns up to distance unpruned outputs found by scanning backward in
 	/// the output sum tree. Pruned outputs do not count toward distance.
 	pub fn get_last_n_output(&self, distance: u64) -> Result<Vec<(Hash, OutputIdentifier)>, Error> {
-		self.with_robust_chain_read(|_, txhashset| Ok(txhashset.last_n_output(distance)?))
+		self.with_chain_read(|_, txhashset| Ok(txhashset.last_n_output(distance)?))
 	}
 
 	/// As above, for rangeproofs.
 	pub fn get_last_n_rangeproof(&self, distance: u64) -> Result<Vec<(Hash, RangeProof)>, Error> {
-		self.with_robust_chain_read(|_, txhashset| Ok(txhashset.last_n_rangeproof(distance)?))
+		self.with_chain_read(|_, txhashset| Ok(txhashset.last_n_rangeproof(distance)?))
 	}
 
 	/// As above, for kernels.
 	pub fn get_last_n_kernel(&self, distance: u64) -> Result<Vec<(Hash, TxKernel)>, Error> {
-		self.with_robust_chain_read(|_, txhashset| Ok(txhashset.last_n_kernel(distance)?))
+		self.with_chain_read(|_, txhashset| Ok(txhashset.last_n_kernel(distance)?))
 	}
 
 	/// Return Commit's MMR position
 	pub fn get_output_pos(&self, commit: &Commitment) -> Result<u64, Error> {
-		self.with_robust_chain_read(|_, txhashset| Ok(txhashset.get_output_pos(commit)?))
+		self.with_chain_read(|_, txhashset| Ok(txhashset.get_output_pos(commit)?))
 	}
 
 	/// outputs by insertion index
@@ -3720,7 +2849,7 @@ impl Chain {
 		max_pmmr_index: Option<u64>,
 	) -> Result<(u64, u64, Vec<Output>), Error> {
 		self.with_output_read_snapshot(|snapshot| {
-			snapshot.unspent_outputs_by_pmmr_index(start_index, max_count, max_pmmr_index)
+			snapshot.unspent_outputs_by_pmmr_index_in_batch(start_index, max_count, max_pmmr_index)
 		})
 	}
 
@@ -3730,11 +2859,7 @@ impl Chain {
 		start_block_height: u64,
 		end_block_height: Option<u64>,
 	) -> Result<(u64, u64), Error> {
-		self.with_robust_header_pmmr_read(|header_pmmr| {
-			let batch = self
-				.store
-				.batch_read()
-				.map_err(|e| Error::StoreErr(e, "block height range read batch".to_owned()))?;
+		self.with_header_read(|header_pmmr, batch| {
 			let body_head = batch
 				.head()
 				.map_err(|e| Error::StoreErr(e, "block height range body head".to_owned()))?;
@@ -3757,7 +2882,7 @@ impl Chain {
 			} else {
 				let start_header = self.body_chain_header_at_height_maybe_fast(
 					header_pmmr,
-					&batch,
+					batch,
 					&body_head,
 					start_block_height - 1,
 				)?;
@@ -3770,7 +2895,7 @@ impl Chain {
 			};
 			let end_header = self.body_chain_header_at_height_maybe_fast(
 				header_pmmr,
-				&batch,
+				batch,
 				&body_head,
 				end_block_height,
 			)?;
@@ -3781,7 +2906,6 @@ impl Chain {
 
 	/// Tip (head) of the block chain.
 	pub fn head(&self) -> Result<Tip, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.head()
 			.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))
@@ -3789,7 +2913,6 @@ impl Chain {
 
 	/// Tail of the block chain in this node after compact (cross-block cut-through)
 	pub fn tail(&self) -> Result<Tip, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.tail()
 			.map_err(|e| Error::StoreErr(e, "chain tail".to_owned()))
@@ -3797,7 +2920,6 @@ impl Chain {
 
 	/// Tip (head) of the header chain.
 	pub fn header_head(&self) -> Result<Tip, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.header_head()
 			.map_err(|e| Error::StoreErr(e, "header head".to_owned()))
@@ -3805,7 +2927,6 @@ impl Chain {
 
 	/// Block header for the chain head
 	pub fn head_header(&self) -> Result<BlockHeader, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.head_header()
 			.map_err(|e| Error::StoreErr(e, "chain head header".to_owned()))
@@ -3813,7 +2934,7 @@ impl Chain {
 
 	/// Load a full block and require its complete header to equal `expected`.
 	pub fn get_block_for_header(&self, expected: &BlockHeader) -> Result<Block, Error> {
-		self.with_robust_chain_read(|_, _| {
+		self.with_chain_read(|_, _| {
 			let batch = self
 				.store
 				.batch_read()
@@ -3842,7 +2963,6 @@ impl Chain {
 
 	/// Gets the earliest stored block (tail)
 	pub fn get_tail(&self) -> Result<Tip, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.tail()
 			.map_err(|e| Error::StoreErr(e, "chain get tail".to_owned()))
@@ -3850,7 +2970,6 @@ impl Chain {
 
 	/// Gets a block header by hash
 	pub fn get_block_header(&self, h: &Hash) -> Result<BlockHeader, Error> {
-		self.ensure_chain_robust()?;
 		crate::checked_header_by_hash(self.store.get_context_id(), h, "chain get header", |hash| {
 			self.store.get_block_header(hash)
 		})
@@ -3858,7 +2977,6 @@ impl Chain {
 
 	/// Get previous block header.
 	pub fn get_previous_header(&self, header: &BlockHeader) -> Result<BlockHeader, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.get_previous_header(header)
 			.map_err(|e| Error::StoreErr(e, "chain get previous header".to_owned()))
@@ -3866,7 +2984,6 @@ impl Chain {
 
 	/// Get block_sums by header hash.
 	pub fn get_block_sums(&self, h: &Hash) -> Result<BlockSums, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.get_block_sums(h)
 			.map_err(|e| Error::StoreErr(e, "chain get block_sums".to_owned()))
@@ -3875,24 +2992,22 @@ impl Chain {
 	/// Return the header at `height` on the body chain ending at head().
 	/// Resolve the head and height together so a concurrent reorg cannot mix branches.
 	pub fn get_body_header_by_height(&self, height: u64) -> Result<BlockHeader, Error> {
-		self.with_output_read_snapshot(|snapshot| snapshot.get_body_header_by_height(height))
+		self.with_output_read_snapshot(|snapshot| {
+			snapshot.get_body_header_by_height_in_batch(height)
+		})
 	}
 
 	/// Gets the block header selected by the header PMMR at the provided height.
 	/// Note: Takes a read lock on the header_pmmr.
 	///
 	/// Do not add PoW verification to this request-reachable getter. Header PoW is
-	/// authenticated during admission and controlled startup/recovery. Repeating
+	/// authenticated during admission and controlled startup. Repeating
 	/// Cuckoo verification per lookup would expose attacker-controlled CPU work;
 	/// this method deliberately performs only cheap persisted-state consistency
 	/// checks and trusts those validation boundaries.
 	pub fn get_header_by_height(&self, height: u64) -> Result<BlockHeader, Error> {
-		self.with_robust_header_pmmr_read(|header_pmmr| {
+		self.with_header_read(|header_pmmr, batch| {
 			let hash = header_pmmr.get_header_hash_by_height(height)?;
-			let batch = self
-				.store
-				.batch_read()
-				.map_err(|e| Error::StoreErr(e, "chain get header by height batch".to_owned()))?;
 			let header = batch
 				.get_block_header(&hash)
 				.map_err(|e| Error::StoreErr(e, format!("chain get header by height {}", hash)))?;
@@ -3909,7 +3024,7 @@ impl Chain {
 	}
 
 	fn set_spent_commitment_record_index_complete(
-		store: &ChainStore,
+		store: &ChainStateStore,
 		complete: bool,
 	) -> Result<(), Error> {
 		let batch = store.batch_write().map_err(|e| {
@@ -3924,7 +3039,7 @@ impl Chain {
 		})
 	}
 
-	fn clear_spent_commitment_index(store: &ChainStore) -> Result<(), Error> {
+	fn clear_spent_commitment_index(store: &ChainStateStore) -> Result<(), Error> {
 		loop {
 			let batch = store.batch_write().map_err(|e| {
 				Error::StoreErr(e, "clear spent commitment index write batch".to_owned())
@@ -3986,7 +3101,7 @@ impl Chain {
 	}
 
 	pub(crate) fn init_spent_commitment_index(
-		store: &ChainStore,
+		store: &ChainStateStore,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
 		let batch = store
@@ -4010,7 +3125,7 @@ impl Chain {
 
 		// `last_block_h` is the authoritative body HEAD selector; use its selected
 		// header rather than the redundant persisted Tip height. The same helper
-		// supplies the canonical body window to both rebuild and migration.
+		// supplies the canonical body window for the rebuild.
 		let (header, canonical_head, window_start, mut canonical_headers) =
 			Self::canonical_body_headers_in_horizon(
 				store.get_context_id(),
@@ -4022,7 +3137,7 @@ impl Chain {
 			// PIBD only retains full bodies from BODY_TAIL onward.
 			match batch.tail() {
 				Ok(tail) => canonical_headers.retain(|header| header.height >= tail.height),
-				Err(NotFoundErr(_)) => {}
+				Err(mwc_store::Error::NotFoundErr(_)) => {}
 				Err(e) => return Err(Error::StoreErr(e, "spent index BODY_TAIL".into())),
 			}
 			// An incomplete index left by a crash or an older version is rebuilt
@@ -4062,254 +3177,6 @@ impl Chain {
 		Self::init_empty_spent_commitment_record_index(store)
 	}
 
-	/// One-time migration of per-block spent indexes written before the exact
-	/// occurrence format (positions only) to the current `SpentOutput` format.
-	///
-	/// Iterates the raw `BLOCK_SPENT_PREFIX` records keyed by block hash. A
-	/// record is migrated only when the header stored under its key exists,
-	/// verifiably belongs to the canonical chain, and sits strictly above the
-	/// cut-through horizon boundary. Records at or below the boundary are deleted:
-	/// they are derived caches that are not needed to rewind to the boundary.
-	/// Archive mode retains historical full blocks, not these inactive indexes.
-	/// Dangling records and active-window fork records are also deleted.
-	///
-	/// Positions come from the legacy entry. The commitment at each position is
-	/// resolved authoritatively from the output MMR leaf data, which compaction
-	/// deliberately preserves for every in-window spend. No full block or input
-	/// ordering is needed: each position identifies its exact output occurrence,
-	/// so duplicated commitments migrate exactly. The output creation height is
-	/// carried over from the legacy entry; it is not independently verified.
-	pub(crate) fn migrate_spent_index(
-		store: &ChainStore,
-		txhashset: &TxHashSet,
-		stop_state: Option<Arc<StopState>>,
-	) -> Result<(), Error> {
-		let now = Instant::now();
-		let context_id = store.get_context_id();
-		let (window_start, canonical_hashes) = {
-			let batch = store
-				.batch_read()
-				.map_err(|e| Error::StoreErr(e, "spent index migration read batch".into()))?;
-			if batch.is_spent_index_migrated()? {
-				return Ok(());
-			}
-			let head = match batch.head() {
-				Ok(head) => head,
-				Err(e) if e.store_error_is_not_found() => {
-					// Fresh DB before head setup: no blocks to migrate yet. The
-					// flag is set on a later start, once a head exists.
-					return Ok(());
-				}
-				Err(e) => return Err(Error::StoreErr(e, "spent index migration read head".into())),
-			};
-			info!("Migrating spent index, might take some time...");
-			let (_, _, window_start, canonical_headers) = Self::canonical_body_headers_in_horizon(
-				context_id,
-				&head,
-				&batch,
-				"spent index migration HEAD",
-			)?;
-			// The migration must inspect every spent-index record so it can delete
-			// stale and fork entries. Membership in this bounded body-HEAD ancestry
-			// distinguishes the canonical records without consulting HEADER_HEAD.
-			let mut canonical_hashes = HashSet::with_capacity(canonical_headers.len());
-			for header in canonical_headers {
-				canonical_hashes.insert(header.hash(context_id)?);
-			}
-			(window_start, canonical_hashes)
-		};
-
-		let mut processed = 0u64;
-		let mut migrated = 0u64;
-		let mut deleted = 0u64;
-		let mut last_key: Option<Vec<u8>> = None;
-		loop {
-			if let Some(stop_state) = stop_state.as_ref() {
-				if stop_state.is_stopped() {
-					return Err(Error::Stopped);
-				}
-			}
-			// Use a fresh read transaction for each chunk and release it before
-			// opening the write batch. Besides avoiding a long-lived LMDB snapshot,
-			// this permits batch_write() to resize the map as migrated values grow.
-			let chunk = {
-				let read_batch = store
-					.batch_read()
-					.map_err(|e| Error::StoreErr(e, "spent index migration read batch".into()))?;
-				let start = last_key.as_deref().unwrap_or(&[]);
-				let mut keys = read_batch
-					.spent_index_key_iter_from(start)
-					.map_err(|e| Error::StoreErr(e, "spent index migration records iter".into()))?;
-				let mut chunk = Vec::with_capacity(SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE);
-				while chunk.len() < SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE {
-					let Some(key) = keys.next() else {
-						break;
-					};
-					let key = key.map_err(|e| {
-						Error::StoreErr(e, "spent index migration load record key".into())
-					})?;
-					// iter_from() is inclusive. Skip the last committed key when it
-					// survived the preceding chunk as a migrated/current record.
-					if last_key.as_deref() == Some(key.as_slice()) {
-						continue;
-					}
-					chunk.push(key);
-				}
-				chunk
-			};
-			if chunk.is_empty() {
-				break;
-			}
-			if let Some(first) = chunk.first() {
-				info!(
-					"Migrating spent index, processing {} records, starting from hash {}",
-					chunk.len(),
-					Self::spent_index_key_hash(first)?
-				);
-			}
-			let batch = store
-				.batch_write()
-				.map_err(|e| Error::StoreErr(e, "spent index migration write batch".into()))?;
-			for key in &chunk {
-				let block_hash = Self::spent_index_key_hash(key)?;
-				let header = match batch.get_block_header(&block_hash) {
-					Ok(header) => header,
-					Err(e) if e.store_error_is_not_found() => {
-						debug!(
-							"spent index migration: deleting record for {} with no stored header",
-							block_hash
-						);
-						batch.delete(key).map_err(|e| {
-							Error::StoreErr(e, "spent index migration delete record".into())
-						})?;
-						deleted += 1;
-						continue;
-					}
-					Err(e) => {
-						return Err(Error::StoreErr(
-							e,
-							format!("spent index migration load header {}", block_hash),
-						));
-					}
-				};
-				let stored_hash = header.hash(context_id)?;
-				if stored_hash != block_hash {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"spent index migration: header stored under {} hashes to {}",
-						block_hash, stored_hash
-					)));
-				}
-				if header.height <= window_start {
-					debug!(
-						"spent index migration: deleting inactive record for block {} at height {} at or below window start {}",
-						block_hash, header.height, window_start
-					);
-					batch.delete(key).map_err(|e| {
-						Error::StoreErr(e, "spent index migration delete record".into())
-					})?;
-					deleted += 1;
-					continue;
-				}
-				if !canonical_hashes.contains(&block_hash) {
-					debug!(
-						"spent index migration: deleting record for non-canonical block {} at height {}",
-						block_hash, header.height
-					);
-					batch.delete(key).map_err(|e| {
-						Error::StoreErr(e, "spent index migration delete record".into())
-					})?;
-					deleted += 1;
-					continue;
-				}
-				match batch.get_spent_index(&block_hash) {
-					// Already in the exact occurrence format.
-					Ok(_) => {}
-					Err(current_err) => {
-						let legacy = match batch.get_spent_index_legacy(&block_hash) {
-							Ok(legacy) => legacy,
-							Err(_) => {
-								// The legacy read is only a compatibility
-								// fallback. Report the original current-format
-								// error, which describes the entry as it is
-								// expected to be.
-								return Err(Error::StoreErr(
-									current_err,
-									format!(
-										"spent index migration load spent index {}",
-										block_hash
-									),
-								));
-							}
-						};
-						let mut entries = Vec::with_capacity(legacy.len());
-						for position in &legacy {
-							if position.height >= header.height {
-								return Err(Error::InvalidPersistedChainState(format!(
-									"spent index migration: legacy spent index of block {} at height {} pairs an input with an output created at height {}",
-									block_hash, header.height, position.height
-								)));
-							}
-							let commitment = txhashset
-								.output_commitment_at_pos(position.pos)?
-								.ok_or_else(|| {
-									Error::InvalidPersistedChainState(format!(
-										"spent index migration: no retained output data at position {} spent by block {} at height {}",
-										position.pos, block_hash, header.height
-									))
-								})?;
-							entries.push(SpentOutput {
-								commitment,
-								position: *position,
-							});
-						}
-						batch.save_spent_index(&block_hash, &entries).map_err(|e| {
-							Error::StoreErr(
-								e,
-								format!("spent index migration save spent index {}", block_hash),
-							)
-						})?;
-						migrated += 1;
-					}
-				}
-			}
-			let committed_last_key = chunk.last().cloned();
-			processed += chunk.len() as u64;
-			batch
-				.commit()
-				.map_err(|e| Error::StoreErr(e, "spent index migration commit".into()))?;
-			last_key = committed_last_key;
-		}
-		{
-			let batch = store
-				.batch_write()
-				.map_err(|e| Error::StoreErr(e, "spent index migration marker batch".into()))?;
-			batch.set_spent_index_migrated(true)?;
-			batch
-				.commit()
-				.map_err(|e| Error::StoreErr(e, "spent index migration marker commit".into()))?;
-		}
-		info!(
-			"Spent index migration: {} entries migrated, {} deleted ({} records scanned, window start {}) in {}s",
-			migrated,
-			deleted,
-			processed,
-			window_start,
-			now.elapsed().as_secs()
-		);
-		Ok(())
-	}
-
-	/// Extract the block hash from a raw `BLOCK_SPENT_PREFIX` record key.
-	fn spent_index_key_hash(key: &[u8]) -> Result<Hash, Error> {
-		if key.len() != 2 + Hash::LEN {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"spent index migration: malformed spent index key {:?}",
-				key
-			)));
-		}
-		Ok(Hash::from_vec(&key[2..]))
-	}
-
 	/// Rebuild the exact spent-occurrence index from canonical full blocks
 	/// strictly above `window_start`.
 	///
@@ -4324,7 +3191,7 @@ impl Chain {
 	/// one horizon are rejected, and compaction only authenticates this body-chain
 	/// window. Older and noncanonical records are therefore not rebuild inputs.
 	fn rebuild_spent_commitment_index(
-		store: &ChainStore,
+		store: &ChainStateStore,
 		window_start: u64,
 		mut canonical_headers: Vec<BlockHeader>,
 		stop_state: Option<Arc<StopState>>,
@@ -4421,24 +3288,8 @@ impl Chain {
 		}
 	}
 
-	/// Load one retained block's spent occurrences for the rebuild as
-	/// (commitment, position) pairs.
-	///
-	/// Entries are expected in the exact `SpentOutput` format; legacy
-	/// positions-only entries are converted by
-	/// `migrate_spent_index` before the rebuild runs. The
-	/// commitment multiset is cross-checked against the authenticated body
-	/// inputs before any position is used.
-	///
-	/// `BLOCK_SPENT_PREFIX` is trusted local derived state, not peer-supplied
-	/// position data. Production entries are written from the exact `CommitPos`
-	/// values returned by UTXO validation when the block is applied. Migrated
-	/// entries retain those previously validated positions and additionally
-	/// resolve their commitments from the raw output PMMR. This rebuild therefore
-	/// deliberately preserves each cached position after authenticating the full
-	/// block against its canonical header and checking the commitment multiset.
-	/// Re-resolving an occurrence from the commitment alone would be incorrect
-	/// because a commitment can be reused after its earlier occurrence is spent.
+	/// Check spent commitments against the authenticated body before using their
+	/// exact positions. Commitments can be reused after an earlier spend.
 	fn load_spent_index_for_rebuild(
 		batch: &Batch<'_>,
 		block_hash: Hash,
@@ -4511,13 +3362,13 @@ impl Chain {
 	}
 
 	pub(crate) fn init_empty_spent_commitment_record_index(
-		store: &ChainStore,
+		store: &ChainStateStore,
 	) -> Result<(), Error> {
 		// PIBD restores state, not old block bodies. Replay protection is
 		// intentionally best effort after that point: this empty index describes
 		// the locally retained post-snapshot block window and is populated as body
 		// sync validates subsequent blocks. It must not be used as a reason to
-		// reset the chain during PIBD, reorg, or recovery.
+		// reset the chain during PIBD or a reorg.
 		info!("Initializing empty spent commitment replay index for PIBD state");
 		Self::set_spent_commitment_record_index_complete(store, false)?;
 		Self::clear_spent_commitment_index(store)?;
@@ -4541,38 +3392,26 @@ impl Chain {
 		commit: &Commitment,
 		invalid_pos: CommitPos,
 	) -> Result<(), Error> {
-		self.ensure_chain_robust()?;
-		loop {
-			let txhashset = self.txhashset.read();
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(txhashset);
-				self.ensure_chain_robust()?;
-				continue;
+		let txhashset = self.txhashset.read();
+
+		let batch = self
+			.store
+			.batch_write()
+			.map_err(|e| Error::StoreErr(e, "rebuild output_pos index write batch".to_owned()))?;
+
+		batch.check_body_ready()?;
+		match batch.get_output_pos_height(commit)? {
+			Some(current_pos) if current_pos == invalid_pos => {
+				batch.delete_output_pos_height(commit)?;
 			}
-
-			let batch = self.store.batch_write().map_err(|e| {
-				Error::StoreErr(e, "rebuild output_pos index write batch".to_owned())
-			})?;
-
-			match batch.get_output_pos_height(commit)? {
-				Some(current_pos) if current_pos == invalid_pos => {
-					batch.delete_output_pos_height(commit)?;
-				}
-				_ => {}
-			}
-
-			txhashset.init_output_pos_index(&batch, None, None)?;
-			if self.requires_init_recovery.load(Ordering::SeqCst) {
-				drop(batch);
-				drop(txhashset);
-				self.ensure_chain_robust()?;
-				continue;
-			}
-
-			return batch
-				.commit()
-				.map_err(|e| Error::StoreErr(e, "rebuild output_pos index commit".to_owned()));
+			_ => {}
 		}
+
+		txhashset.init_output_pos_index(&batch, None, None)?;
+
+		return batch
+			.commit()
+			.map_err(|e| Error::StoreErr(e, "rebuild output_pos index commit".to_owned()));
 	}
 
 	/// Gets the kernel with a given excess and the block height it is included in.
@@ -4582,7 +3421,7 @@ impl Chain {
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, Error> {
-		self.with_robust_chain_read(|header_pmmr, txhashset| {
+		self.with_chain_read(|_, txhashset| {
 			let batch = self
 				.store
 				.batch_read()
@@ -4610,6 +3449,8 @@ impl Chain {
 				return Err(Error::KernelPosIndexIncomplete);
 			}
 
+			let header_pmmr = HeaderPMMR::from_batch(&batch)?;
+			let txhashset = txhashset.snapshot(&batch)?;
 			let mut found = None;
 			for pos in batch.kernel_pos_iter(excess)? {
 				let kernel_pos = pos?;
@@ -4630,8 +3471,10 @@ impl Chain {
 					)));
 				}
 
-				let header = self.get_header_for_kernel_index_with_header_pmmr(
-					header_pmmr,
+				let header = self.find_header_for_kernel_index(
+					&header_pmmr,
+					&batch,
+					&head,
 					kernel_pos.pos,
 					Some(0),
 					Some(head.height),
@@ -4663,9 +3506,14 @@ impl Chain {
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<BlockHeader, Error> {
-		self.with_robust_header_pmmr_read(|header_pmmr| {
-			self.get_header_for_kernel_index_with_header_pmmr(
+		self.with_header_read(|header_pmmr, batch| {
+			let body_head = batch
+				.head()
+				.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))?;
+			self.find_header_for_kernel_index(
 				header_pmmr,
+				batch,
+				&body_head,
 				kernel_mmr_index,
 				min_height,
 				max_height,
@@ -4673,22 +3521,17 @@ impl Chain {
 		})
 	}
 
-	fn get_header_for_kernel_index_with_header_pmmr(
+	fn find_header_for_kernel_index(
 		&self,
-		header_pmmr: &PMMRHandle<BlockHeader>,
+		header_pmmr: &HeaderPMMR<'_>,
+		batch: &Batch<'_>,
+		body_head: &Tip,
 		kernel_mmr_index: u64,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<BlockHeader, Error> {
-		let batch = self
-			.store
-			.batch_read()
-			.map_err(|e| Error::StoreErr(e, "chain kernel header read batch".to_owned()))?;
-		let body_head = batch
-			.head()
-			.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))?;
 		let get_body_header = |height| {
-			self.body_chain_header_at_height_maybe_fast(header_pmmr, &batch, &body_head, height)
+			self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, body_head, height)
 		};
 
 		let min_height = min_height.unwrap_or(0);
@@ -4762,9 +3605,9 @@ impl Chain {
 		Ok(header)
 	}
 
-	fn is_on_current_chain_with_header_pmmr(
+	fn is_on_current_chain_in_batch(
 		&self,
-		header_pmmr: &PMMRHandle<BlockHeader>,
+		header_pmmr: &HeaderPMMR<'_>,
 		x: Tip,
 		header_head: Tip,
 	) -> Result<bool, Error> {
@@ -4820,7 +3663,7 @@ impl Chain {
 
 	fn body_chain_header_at_height_maybe_fast(
 		&self,
-		header_pmmr: &PMMRHandle<BlockHeader>,
+		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
 		body_head: &Tip,
 		height: u64,
@@ -4897,9 +3740,8 @@ impl Chain {
 		difficulty: mwc_core::pow::Difficulty,
 		head: Tip,
 	) -> Result<bool, Error> {
-		self.with_robust_header_pmmr_read(|header_pmmr| {
-			let batch = self.store.batch_read()?;
-			let (_, head) = canonical_tip_header("peer comparison tip", &head, &batch)?;
+		self.with_header_read(|header_pmmr, batch| {
+			let (_, head) = canonical_tip_header("peer comparison tip", &head, batch)?;
 			if difficulty > head.total_difficulty {
 				return Ok(true);
 			}
@@ -4907,34 +3749,17 @@ impl Chain {
 				return Ok(false);
 			}
 			let header =
-				self.body_chain_header_at_height_maybe_fast(header_pmmr, &batch, &head, height)?;
+				self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, height)?;
 			Ok(header.total_difficulty() == difficulty)
 		})
 	}
 
 	fn is_on_body_chain(&self, header: &BlockHeader, body_head: Tip) -> Result<bool, Error> {
 		let batch = self.store.batch_read()?;
-		let (mut current, canonical_head) = canonical_tip_header("BODY_HEAD", &body_head, &batch)?;
-		if header.height > canonical_head.height {
-			return Ok(false);
-		}
-
-		let context_id = self.store.get_context_id();
-		let mut visited = HashSet::new();
-		while current.height > header.height {
-			current = crate::checked_previous_header(
-				context_id,
-				&current,
-				&mut visited,
-				"is_on_body_chain ancestry",
-				|hash| batch.get_block_header(hash),
-			)?;
-		}
-
-		Ok(current == *header)
+		self.check_body_chain_membership(&batch, header, &body_head)
 	}
 
-	fn is_on_body_chain_with_batch(
+	fn check_body_chain_membership(
 		&self,
 		batch: &Batch<'_>,
 		header: &BlockHeader,
@@ -4954,36 +3779,33 @@ impl Chain {
 	/// Note: Uses the sync pmmr, not the header pmmr.
 	/// Note: This is based on the provided sync_head to support syncing against a fork.
 	pub fn get_locator_hashes(&self, sync_head: Tip, heights: &[u64]) -> Result<Vec<Hash>, Error> {
-		self.ensure_chain_robust()?;
 		let context_id = self.store.get_context_id();
 		let sync_head_hash = sync_head.hash(context_id)?;
 
 		let mut header_pmmr = self.header_pmmr.write();
 
-		self.with_locked_readonly_pmmr_discard_marker("get_locator_hashes", || {
-			let batch_read = self.store.batch_read()?;
-			txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
-				let header = batch.get_block_header(&sync_head_hash)?;
-				self.rewind_and_apply_header_fork(&header, ext, batch)?;
+		let batch_read = self.store.batch_read()?;
+		txhashset::header_extending_readonly(&mut header_pmmr, batch_read, |ext, batch| {
+			let header = batch.get_block_header(&sync_head_hash)?;
+			self.rewind_and_apply_header_fork(&header, ext, batch)?;
 
-				let mut hashes = Vec::with_capacity(heights.len());
+			let mut hashes = Vec::with_capacity(heights.len());
 
-				for h in heights {
-					if *h > sync_head.height {
-						return Err(Error::InvalidHeaderHeight(*h));
-					}
+			for h in heights {
+				if *h > sync_head.height {
+					return Err(Error::InvalidHeaderHeight(*h));
+				}
 
-					let hash = ext.get_header_hash_by_height(*h)?.ok_or_else(|| {
+				let hash = ext.get_header_hash_by_height_in_batch(*h)?.ok_or_else(|| {
 						Error::Other(format!(
 							"missing header PMMR entry for locator height {} after rewinding to sync head {} at height {}",
 							h, sync_head_hash, sync_head.height
 						))
 					})?;
-					hashes.push(hash);
-				}
+				hashes.push(hash);
+			}
 
-				Ok(hashes)
-			})
+			Ok(hashes)
 		})
 	}
 
@@ -4991,7 +3813,6 @@ impl Chain {
 	/// running backward. Specialized to return information pertaining to block
 	/// difficulty calculation (timestamp and previous difficulties).
 	pub fn difficulty_iter(&self) -> Result<store::DifficultyIter<'_>, Error> {
-		self.ensure_chain_robust()?;
 		let head = self.head()?;
 		self.difficulty_iter_from(head.last_block_h)
 	}
@@ -5000,13 +3821,11 @@ impl Chain {
 	/// running backward. Specialized to return information pertaining to block
 	/// difficulty calculation (timestamp and previous difficulties).
 	pub fn difficulty_iter_from(&self, start: Hash) -> Result<store::DifficultyIter<'_>, Error> {
-		self.ensure_chain_robust()?;
-		Ok(store::DifficultyIter::from(start, self.store.clone()))
+		Ok(store::DifficultyIter::new(start, self.store.clone()))
 	}
 
 	/// Check whether we have a block without reading it
 	pub fn block_exists(&self, h: &Hash) -> Result<bool, Error> {
-		self.ensure_chain_robust()?;
 		self.store
 			.block_exists(h)
 			.map_err(|e| Error::StoreErr(e, "chain block exists".to_owned()))
@@ -5018,23 +3837,21 @@ impl Chain {
 		locator: &[Hash],
 		block_header_num: u32,
 	) -> Result<Vec<mwc_core::core::BlockHeader>, crate::Error> {
-		self.ensure_chain_robust()?;
 		debug!("locator: {:?}", locator);
 
 		// Pin the body head and locator matching to one read snapshot. The header
 		// PMMR may be ahead or on another fork, so use it only through the body-chain lookup.
-		let headers = self.with_robust_header_pmmr_read(|header_pmmr| {
-			let batch = self.store.batch_read()?;
+		let headers = self.with_header_read(|header_pmmr, batch| {
 			let head = batch
 				.head()
 				.map_err(|e| Error::StoreErr(e, "locate headers body head".to_owned()))?;
-			let (_, head) = canonical_tip_header("locate headers body head", &head, &batch)?;
+			let (_, head) = canonical_tip_header("locate headers body head", &head, batch)?;
 			let context_id = self.store.get_context_id();
 			let mut common_height = None;
 			for hash in locator {
 				let header = match batch.get_block_header(hash) {
 					Ok(header) => header,
-					Err(NotFoundErr(_)) => continue,
+					Err(mwc_store::Error::NotFoundErr(_)) => continue,
 					Err(e) => return Err(Error::StoreErr(e, "locate headers locator".to_owned())),
 				};
 				if header.height > head.height {
@@ -5042,7 +3859,7 @@ impl Chain {
 				}
 				let body_header = self.body_chain_header_at_height_maybe_fast(
 					header_pmmr,
-					&batch,
+					batch,
 					&head,
 					header.height,
 				)?;
@@ -5059,12 +3876,8 @@ impl Chain {
 				return Ok(vec![]);
 			}
 			// count is bounded by head.height - hh, so the end cannot overflow.
-			let mut current = self.body_chain_header_at_height_maybe_fast(
-				header_pmmr,
-				&batch,
-				&head,
-				hh + count,
-			)?;
+			let mut current =
+				self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, hh + count)?;
 			let mut headers = vec![current.clone()];
 			let mut visited = HashSet::new();
 			for _ in 1..count {
@@ -5089,616 +3902,6 @@ impl Chain {
 	pub fn get_context_id(&self) -> u32 {
 		self.store.get_context_id()
 	}
-}
-
-const LEGACY_BODY_TAIL_MIGRATED: &str = "legacy_body_tail_migrated";
-
-/// V6 PIBD used the snapshot header as BODY_TAIL without storing its body.
-/// Move that boundary to its canonical successor once, or clear it when no
-/// successor exists so the existing PIBD restart path handles the snapshot.
-/// The following startup phases validate retained bodies and chain state.
-fn migrate_legacy_body_tail(
-	store: &ChainStore,
-	stop_state: Option<&StopState>,
-) -> Result<(), Error> {
-	let batch = store.batch_write()?;
-	if batch.get_bool_flag(LEGACY_BODY_TAIL_MIGRATED)?
-		|| batch.output_pos_index_complete()?.is_some()
-		|| batch
-			.get_chain_marker::<PendingChainOperation>(store::ChainMarker::LastChainOperation)?
-			.is_some()
-	{
-		return Ok(());
-	}
-	let head = match batch.head() {
-		Ok(head) => canonical_tip_header("legacy body tail HEAD", &head, &batch)?.0,
-		Err(NotFoundErr(_)) => return Ok(()),
-		Err(e) => return Err(Error::StoreErr(e, "legacy body tail HEAD".into())),
-	};
-	if head.height == 0 {
-		return Ok(());
-	}
-	if stop_state.is_some_and(StopState::is_stopped) {
-		return Err(Error::Stopped);
-	}
-	let (_, tail) = canonical_tip_header("legacy body tail BODY_TAIL", &batch.tail()?, &batch)?;
-	let context_id = store.get_context_id();
-	// Only the legacy snapshot boundary is eligible; ordinary missing bodies
-	// remain errors in the subsequent validation.
-	if tail.height > 0
-		&& tail.height % global::txhashset_archive_interval(context_id) == 0
-		&& !batch.block_exists(&tail.last_block_h)?
-	{
-		if head.hash(context_id)? == tail.last_block_h {
-			// Current PIBD leaves BODY_TAIL absent until the first full block.
-			// Normalize to that state; mark_interrupted_pibd_for_recovery handles it.
-			info!(
-				"Clearing legacy PIBD BODY_TAIL at height {}: no full block follows the snapshot",
-				tail.height
-			);
-			batch.delete_body_tail()?;
-		} else {
-			let next_height = tail
-				.height
-				.checked_add(1)
-				.ok_or_else(|| Error::DataOverflow("legacy BODY_TAIL successor height".into()))?;
-			let next = body_chain_ancestor_at_height(
-				context_id,
-				&batch,
-				&head,
-				next_height,
-				"legacy body tail successor",
-			)?;
-			if next.prev_hash != tail.last_block_h {
-				return Err(Error::InvalidPersistedChainState(
-					"legacy BODY_TAIL is not on the canonical body ancestry".into(),
-				));
-			}
-			info!(
-				"Migrating legacy PIBD BODY_TAIL from snapshot height {} to first retained height {}",
-				tail.height, next.height
-			);
-			batch.save_body_tail(&Tip::try_from_header(&next)?)?;
-		}
-	}
-	if stop_state.is_some_and(StopState::is_stopped) {
-		return Err(Error::Stopped);
-	}
-	batch.set_bool_flag(LEGACY_BODY_TAIL_MIGRATED, true)?;
-	batch.commit()?;
-	Ok(())
-}
-
-/// Restart PIBD if its import was interrupted or no subsequent full block was
-/// saved. Root endorsements are in memory, so keeping an unconfirmed import
-/// across restart would lose the session needed for failure recovery.
-fn mark_interrupted_pibd_for_recovery(
-	genesis: &Block,
-	store: &store::ChainStore,
-	txhashset: &TxHashSet,
-) -> Result<(), Error> {
-	let batch = store.batch_write()?;
-	let pending =
-		batch.get_chain_marker::<PendingChainOperation>(store::ChainMarker::LastChainOperation)?;
-	match &pending {
-		None => (),
-		Some(PendingChainOperation::ReconcileHeads {
-			kind:
-				ChainOperationKind::ProcessBlock
-				| ChainOperationKind::ProcessHeader
-				| ChainOperationKind::SyncHeaders
-				| ChainOperationKind::ReadonlyPmmrDiscard,
-			..
-		}) => (),
-		// Explicit resets and compaction keep their own recovery semantics.
-		_ => return Ok(()),
-	}
-	let stored_head = match batch.head() {
-		Ok(head) => head,
-		Err(NotFoundErr(_)) => return Ok(()),
-		Err(e) => return Err(Error::StoreErr(e, "interrupted PIBD load HEAD".into())),
-	};
-	let (_, head) = canonical_tip_header("HEAD", &stored_head, &batch)?;
-	let genesis_head = Tip::try_from_header(&genesis.header)?;
-	let reset = if head != genesis_head {
-		if head.height == 0 || batch.block_exists(&head.last_block_h)? {
-			return Ok(());
-		}
-		if let Some(PendingChainOperation::ReconcileHeads {
-			original_body_head, ..
-		}) = &pending
-		{
-			if original_body_head.last_block_h != head.last_block_h {
-				return Ok(());
-			}
-		}
-		match batch.tail() {
-			Err(NotFoundErr(_)) => (),
-			Err(e) => return Err(Error::StoreErr(e, "interrupted PIBD load BODY_TAIL".into())),
-			Ok(_) => return Ok(()),
-		}
-		warn!(
-			"PIBD import at height {} has no subsequent full block; resetting body state while preserving HEADER_HEAD to download PIBD again",
-			head.height,
-		);
-		// A preceding header operation may also have been interrupted. Use the
-		// existing reset that validates retained headers before clearing its marker.
-		PendingChainOperation::ResetToGenesis
-	} else {
-		if pending.is_some() {
-			return Ok(());
-		}
-		let expected_sizes = (
-			genesis.header.output_mmr_size,
-			genesis.header.output_mmr_size,
-			genesis.header.kernel_mmr_size,
-		);
-		let actual_sizes = (
-			txhashset.output_mmr_size(),
-			txhashset.rangeproof_mmr_size(),
-			txhashset.kernel_mmr_size(),
-		);
-		if actual_sizes == expected_sizes {
-			return Ok(());
-		}
-		warn!(
-			"Detected interrupted PIBD body state at genesis: output/rangeproof/kernel PMMR sizes are {}/{}/{}, expected {}/{}/{}. Scheduling a full PIBD body reset while preserving HEADER_HEAD",
-			actual_sizes.0,
-			actual_sizes.1,
-			actual_sizes.2,
-			expected_sizes.0,
-			expected_sizes.1,
-			expected_sizes.2,
-		);
-		PendingChainOperation::PibdReset
-	};
-	// Replace an interrupted ordinary operation atomically, before resetting data.
-	batch.set_chain_marker(store::ChainMarker::LastChainOperation, &reset)?;
-	batch.commit()?;
-	Ok(())
-}
-
-fn reset_pibd_chain_state(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-	mode: PibdResetMode,
-) -> Result<(), Error> {
-	if mode == PibdResetMode::Both {
-		validate_genesis_context_id(genesis, store.get_context_id())?;
-		validate_genesis_matches_header_pmmr(&genesis.hash(store.get_context_id())?, header_pmmr)?;
-		let head = Tip::try_from_header(&genesis.header)?;
-		let mut batch = store.batch_write()?;
-		// A previous attempt may have synced the truncated PMMR without committing
-		// HEADER_HEAD. Use genesis explicitly rather than resolving that old tip.
-		txhashset::header_extending_with_explicit_head(
-			header_pmmr,
-			&mut batch,
-			head,
-			|ext, batch| {
-				ext.rewind(&genesis.header)?;
-				batch.save_header_head(&head)?;
-				Ok(())
-			},
-		)?;
-		batch.commit()?;
-	}
-	reset_chain_head_to_genesis_state(
-		genesis,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		pow_verifier,
-		stop_state,
-		false,
-	)?;
-	if mode == PibdResetMode::Both {
-		// Body heads and indexes now refer only to genesis. Keep the full-reset
-		// marker until header cleanup also commits so restart repeats every step.
-		let batch = store.batch_write()?;
-		batch.clear_header_data_except_genesis(&genesis.hash(store.get_context_id())?)?;
-		batch.commit()?;
-	}
-	Ok(())
-}
-
-fn prepare_reset_chain_head_operation(
-	store: &store::ChainStore,
-	header: &BlockHeader,
-	rewind_headers: bool,
-) -> Result<PendingChainOperation, Error> {
-	pipe::validate_header_context_id(store.get_context_id(), header)?;
-	let batch = store.batch_read()?;
-	let original_body_head = batch.head()?;
-	let original_header_head = batch.header_head()?;
-	let requested_target = Tip::try_from_header(header)?;
-	let (_, target_body_head) = canonical_tip_header("reset target", &requested_target, &batch)?;
-	let target_header_head = if rewind_headers {
-		target_body_head
-	} else {
-		original_header_head
-	};
-	Ok(PendingChainOperation::ResetChainHead {
-		original_body_head,
-		original_header_head,
-		target_body_head,
-		target_header_head,
-		rewind_headers,
-	})
-}
-
-fn prepare_reconcile_heads_operation(
-	store: &store::ChainStore,
-	kind: ChainOperationKind,
-) -> Result<PendingChainOperation, Error> {
-	let batch = store.batch_read()?;
-	Ok(PendingChainOperation::ReconcileHeads {
-		kind,
-		original_body_head: batch.head()?,
-		original_header_head: batch.header_head()?,
-	})
-}
-
-fn recover_pending_chain_operation(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-) -> Result<(), Error> {
-	mark_interrupted_pibd_for_recovery(genesis, store, txhashset)?;
-	let op = match store.pending_chain_operation()? {
-		None => return Ok(()),
-		Some(op) => op,
-	};
-
-	warn!("Detected incomplete chain operation: {:?}", op.kind());
-	recover_marked_chain_operation(
-		genesis,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		pow_verifier,
-		stop_state,
-		&op,
-	)
-}
-
-fn recover_marked_chain_operation(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-	op: &PendingChainOperation,
-) -> Result<(), Error> {
-	crate::validation::reset(store.get_context_id());
-	let res = match op {
-		PendingChainOperation::PibdReset => reset_pibd_chain_state(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-			PibdResetMode::Body,
-		),
-		PendingChainOperation::PibdResetBoth => reset_pibd_chain_state(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-			PibdResetMode::Both,
-		),
-		PendingChainOperation::ResetToGenesis => reset_chain_head_to_genesis_state(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-			true,
-		),
-		PendingChainOperation::Compact {
-			original_body_head,
-			original_header_head,
-			target_body_tail,
-		} => recover_compact_chain_operation(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-			original_body_head,
-			original_header_head,
-			target_body_tail,
-		),
-		PendingChainOperation::ReconcileHeads {
-			kind: ChainOperationKind::Compact,
-			original_body_head,
-			original_header_head,
-		} => recover_legacy_compact_chain_operation(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state.clone(),
-			original_body_head,
-			original_header_head,
-		),
-		PendingChainOperation::ResetChainHead { .. }
-		| PendingChainOperation::ReconcileHeads { .. } => reconcile_pmmrs_to_db_heads(
-			genesis,
-			store,
-			header_pmmr,
-			txhashset,
-			secp,
-			pow_verifier,
-			stop_state,
-		),
-	};
-
-	match res {
-		Ok(()) => {
-			store.clear_pending_chain_operation()?;
-			Ok(())
-		}
-		Err(e) => {
-			// A marked-operation recovery failure means the code cannot prove that
-			// the durable DB selectors and PMMR files describe one state. Do not hide
-			// that failure by silently rebuilding the body at genesis. Keep the marker
-			// so every restart fails closed until the operator has investigated and
-			// explicitly cleaned, reset, or resynchronized the chain data.
-			error!(
-				"Failed to recover pending {:?}: {}. Automatic fallback reset is disabled; the pending marker is retained. Inspect the chain data and explicitly clean or reset it before restarting",
-				op.kind(),
-				e
-			);
-			Err(e)
-		}
-	}
-}
-
-/// Recover a compact marker written before the marker carried an explicit
-/// BODY_TAIL. The old operation selected its horizon deterministically from
-/// the recorded body head, so derive that target and then apply the same full
-/// validation as a new marker. If configuration changed incompatibly, the
-/// PMMR rewind-target checks fail closed and leave the marker installed.
-fn recover_legacy_compact_chain_operation(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-	original_body_head: &Tip,
-	original_header_head: &Tip,
-) -> Result<(), Error> {
-	let batch = store.batch_read()?;
-	let (body_head_header, canonical_body_head) = canonical_tip_header(
-		"legacy compact marker original HEAD",
-		original_body_head,
-		&batch,
-	)?;
-	let (_, canonical_header_head) = canonical_tip_header(
-		"legacy compact marker original HEADER_HEAD",
-		original_header_head,
-		&batch,
-	)?;
-	let horizon_height =
-		canonical_body_head
-			.height
-			.saturating_sub(u64::from(global::cut_through_horizon(
-				store.get_context_id(),
-			)));
-	let horizon_header = body_chain_ancestor_at_height(
-		store.get_context_id(),
-		&batch,
-		&body_head_header,
-		horizon_height,
-		"legacy compact marker horizon ancestry",
-	)?;
-	let target_body_tail = Tip::try_from_header(&horizon_header)?;
-	drop(batch);
-
-	warn!(
-		"Recovering legacy compact marker by deriving BODY_TAIL {} at height {} from recorded HEAD",
-		target_body_tail.last_block_h, target_body_tail.height
-	);
-	recover_compact_chain_operation(
-		genesis,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		pow_verifier,
-		stop_state,
-		&canonical_body_head,
-		&canonical_header_head,
-		&target_body_tail,
-	)
-}
-
-/// Recover the cross-durability boundary changed by chain compaction.
-///
-/// PMMR compaction replaces files before the LMDB batch containing BODY_TAIL
-/// commits. The marker's target tail is therefore the authoritative minimum
-/// rewind horizon if recovery observes the compacted files with an older DB
-/// tail. Validate it against both the durable body chain and every body PMMR
-/// before publishing it.
-fn recover_compact_chain_operation(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-	original_body_head: &Tip,
-	original_header_head: &Tip,
-	target_body_tail: &Tip,
-) -> Result<(), Error> {
-	let context_id = store.get_context_id();
-	let batch = store.batch_read()?;
-	let stored_body_head = batch.head()?;
-	let (body_head_header, body_head) =
-		canonical_tip_header("compact recovery HEAD", &stored_body_head, &batch)?;
-	let stored_header_head = batch.header_head()?;
-	let (_, header_head) =
-		canonical_tip_header("compact recovery HEADER_HEAD", &stored_header_head, &batch)?;
-	let (_, marker_body_head) =
-		canonical_tip_header("compact marker original HEAD", original_body_head, &batch)?;
-	let (_, marker_header_head) = canonical_tip_header(
-		"compact marker original HEADER_HEAD",
-		original_header_head,
-		&batch,
-	)?;
-	if marker_body_head != *original_body_head || marker_header_head != *original_header_head {
-		return Err(Error::InvalidPersistedChainState(
-			"compact recovery marker contains non-canonical original chain heads".into(),
-		));
-	}
-	if body_head != marker_body_head || header_head != marker_header_head {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"compact recovery chain heads changed after the horizon was selected: marker HEAD {:?}, current HEAD {:?}, marker HEADER_HEAD {:?}, current HEADER_HEAD {:?}",
-			marker_body_head, body_head, marker_header_head, header_head
-		)));
-	}
-
-	let (target_header, canonical_target_tail) =
-		canonical_tip_header("compact marker target BODY_TAIL", target_body_tail, &batch)?;
-	if canonical_target_tail != *target_body_tail {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"compact recovery marker target BODY_TAIL {:?} is not canonical {:?}",
-			target_body_tail, canonical_target_tail
-		)));
-	}
-	if canonical_target_tail.height > body_head.height {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"compact recovery target BODY_TAIL height {} is above HEAD height {}",
-			canonical_target_tail.height, body_head.height
-		)));
-	}
-	let target_on_body_chain = body_chain_ancestor_at_height(
-		context_id,
-		&batch,
-		&body_head_header,
-		canonical_target_tail.height,
-		"compact recovery target BODY_TAIL ancestry",
-	)?;
-	if target_on_body_chain != target_header {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"compact recovery target BODY_TAIL {} at height {} is not on durable body chain",
-			canonical_target_tail.last_block_h, canonical_target_tail.height
-		)));
-	}
-	crate::checked_block_for_header(
-		context_id,
-		&target_header,
-		"compact recovery target BODY_TAIL preflight",
-		|hash| batch.get_block(hash),
-	)?;
-	txhashset.validate_recovery_rewind_targets_for(
-		"compact target BODY_TAIL",
-		&canonical_target_tail,
-		&target_header,
-	)?;
-	drop(batch);
-
-	// Compaction does not intentionally change either head, but its marker also
-	// protects against unrelated speculative PMMR writes. Repair those first.
-	reconcile_pmmrs_to_db_heads(
-		genesis,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		pow_verifier,
-		stop_state,
-	)?;
-
-	let batch = store.batch_read()?;
-	let stored_body_head = batch.head()?;
-	let (body_head_header, body_head) =
-		canonical_tip_header("compact recovery repaired HEAD", &stored_body_head, &batch)?;
-	if body_head != marker_body_head {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"compact recovery HEAD changed while repairing PMMRs: marker {:?}, current {:?}",
-			marker_body_head, body_head
-		)));
-	}
-
-	let repaired_tail = match batch.tail() {
-		Ok(stored_tail) => {
-			let (tail_header, tail) =
-				canonical_tip_header("compact recovery current BODY_TAIL", &stored_tail, &batch)?;
-			if tail.height > body_head.height {
-				return Err(Error::InvalidPersistedChainState(format!(
-					"compact recovery current BODY_TAIL height {} is above HEAD height {}",
-					tail.height, body_head.height
-				)));
-			}
-			if tail.height >= canonical_target_tail.height {
-				let tail_on_body_chain = body_chain_ancestor_at_height(
-					context_id,
-					&batch,
-					&body_head_header,
-					tail.height,
-					"compact recovery current BODY_TAIL ancestry",
-				)?;
-				if tail_on_body_chain != tail_header {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"compact recovery current BODY_TAIL {} at height {} is not on durable body chain",
-						tail.last_block_h, tail.height
-					)));
-				}
-				crate::checked_block_for_header(
-					context_id,
-					&tail_header,
-					"compact recovery current BODY_TAIL preflight",
-					|hash| batch.get_block(hash),
-				)?;
-				txhashset.validate_recovery_rewind_targets_for(
-					"current BODY_TAIL",
-					&tail,
-					&tail_header,
-				)?;
-				tail
-			} else {
-				canonical_target_tail
-			}
-		}
-		Err(NotFoundErr(_)) => canonical_target_tail,
-		Err(e) => {
-			return Err(Error::StoreErr(e, "compact recovery load BODY_TAIL".into()));
-		}
-	};
-	drop(batch);
-
-	let batch = store.batch_write()?;
-	batch.save_body_tail(&repaired_tail)?;
-	batch.commit()?;
-	Ok(())
 }
 
 fn body_chain_ancestor_at_height(
@@ -5735,209 +3938,13 @@ fn body_chain_ancestor_at_height(
 	Ok(current)
 }
 
-/// Authenticate the complete persisted header before recovery trusts the
-/// proof-derived identity stored in the header PMMR.
-///
-/// The fixed production genesis proofs predate the current runtime verifier,
-/// so height zero is authenticated by exact equality with the configured
-/// genesis header. Every later header must pass the verifier configured for
-/// this Chain instance.
-fn authenticate_persisted_header_for_recovery(
-	context_id: u32,
-	genesis: &BlockHeader,
-	header: &BlockHeader,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-) -> Result<(), Error> {
-	pipe::validate_header_context_id(context_id, header).map_err(|e| {
-		Error::InvalidPersistedChainState(format!(
-			"persisted header at height {} failed context authentication: {}",
-			header.height, e
-		))
-	})?;
-
-	if header.height == 0 {
-		if header != genesis {
-			return Err(Error::InvalidPersistedChainState(
-				"persisted height-zero header does not exactly match configured genesis".into(),
-			));
-		}
-		return Ok(());
-	}
-
-	if !header.pow.is_primary(context_id) && !header.pow.is_secondary() {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"persisted header at height {} has invalid proof edge bits",
-			header.height
-		)));
-	}
-
-	pow_verifier(context_id, header).map_err(|e| {
-		Error::InvalidPersistedChainState(format!(
-			"persisted header at height {} failed PoW authentication: {}",
-			header.height, e
-		))
-	})
-}
-
-fn reconcile_pmmrs_to_db_heads(
-	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-) -> Result<(), Error> {
-	// Reconciliation repairs PMMRs to the durable DB-selected heads. It
-	// intentionally does not apply INVALID_BLOCK_HASHES to ancestry already
-	// represented by those heads: denylist checks belong to normal header/block
-	// admission and explicit rewind_bad_block handling, not this durability-repair
-	// path.
-	let batch = store.batch_read()?;
-	let body_head = batch.head()?;
-	let header_head = batch.header_head()?;
-	// Canonicalize both tips: each selected header must hash back to its
-	// persisted selector before any PMMR is mutated toward it.
-	let (body_header, canonical_body_head) = canonical_tip_header("HEAD", &body_head, &batch)?;
-	let (header_header, canonical_header_head) =
-		canonical_tip_header("HEADER_HEAD", &header_head, &batch)?;
-	// Retained headers can rebuild a suffix removed by an interrupted rewind or
-	// reorg. Body recovery still requires its PMMR files to cover the durable HEAD.
-	txhashset.validate_recovery_rewind_targets(&canonical_body_head, &body_header)?;
-	crate::checked_block_for_header(
-		store.get_context_id(),
-		&body_header,
-		"reconcile_pmmrs_to_db_heads HEAD preflight",
-		|hash| batch.get_block(hash),
-	)?;
-	drop(batch);
-
-	// Repair the header PMMR first. Body reconciliation uses it as a temporary
-	// fork index, so it must no longer expose speculative entries whose DB records
-	// were rolled back with an interrupted outer batch.
-	reconcile_header_pmmr_to_header(
-		&genesis.header,
-		store,
-		header_pmmr,
-		&header_header,
-		pow_verifier,
-		stop_state.clone(),
-	)?;
-	reconcile_body_pmmr_to_header(
-		&genesis.header,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		&body_header,
-		pow_verifier,
-		stop_state,
-	)?;
-
-	// Publish both repaired caches only after both PMMRs authenticate. Keeping
-	// these writes in one final batch prevents recovery from exposing one
-	// canonical Tip while leaving the other stale.
-	let batch = store.batch_write()?;
-	batch.save_body_head(&canonical_body_head)?;
-	batch.save_header_head(&canonical_header_head)?;
-	batch.commit()?;
-	Ok(())
-}
-
-fn reconcile_body_pmmr_to_header(
-	genesis: &BlockHeader,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
-	secp: &Secp256k1,
-	header: &BlockHeader,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-) -> Result<(), Error> {
-	let context_id = store.get_context_id();
-	let authenticate_header = |candidate: &BlockHeader| {
-		if stop_state
-			.as_ref()
-			.map(|state| state.is_stopped())
-			.unwrap_or(false)
-		{
-			return Err(Error::Stopped);
-		}
-		authenticate_persisted_header_for_recovery(context_id, genesis, candidate, pow_verifier)
-	};
-	let mut batch = store.batch_write()?;
-	txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
-		pipe::rewind_and_apply_fork_for_recovery(
-			context_id,
-			header,
-			ext,
-			batch,
-			secp,
-			&authenticate_header,
-		)?;
-		// A same-head rewind truncates appended PMMR data but has no block-derived
-		// spend bitmap with which to restore leaves removed by an interrupted,
-		// uncommitted extension. Roots and kernel sums do not authenticate exact
-		// leaf membership, so require a bidirectional match with the committed
-		// output-position index before recovery can clear its marker.
-		ext.extension
-			.validate_output_pos_index_once(batch, header)?;
-		ext.extension
-			.validate(genesis, true, None, header, stop_state.clone(), secp)?;
-		Ok(())
-	})?;
-	batch.commit()?;
-	Ok(())
-}
-
-fn reconcile_header_pmmr_to_header(
-	genesis: &BlockHeader,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	header: &BlockHeader,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-) -> Result<(), Error> {
-	let context_id = store.get_context_id();
-	let authenticate_header = |candidate: &BlockHeader| {
-		if stop_state
-			.as_ref()
-			.map(|state| state.is_stopped())
-			.unwrap_or(false)
-		{
-			return Err(Error::Stopped);
-		}
-		authenticate_persisted_header_for_recovery(context_id, genesis, candidate, pow_verifier)
-	};
-	let mut batch = store.batch_write()?;
-	let durable_head = Tip::try_from_header(header)?;
-	txhashset::header_extending_with_explicit_head(
-		header_pmmr,
-		&mut batch,
-		durable_head,
-		|ext, batch| {
-			pipe::rewind_and_apply_header_fork_for_recovery(
-				context_id,
-				header,
-				ext,
-				batch,
-				&authenticate_header,
-			)?;
-			ext.validate_persisted_ancestry(header, batch, pow_verifier, stop_state.as_deref())
-		},
-	)?;
-	batch.commit()?;
-	Ok(())
-}
-
 fn reset_chain_head_state(
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
+	store: &store::ChainStateStore,
+	header_pmmr: &mut HeaderPMMR<'static>,
 	txhashset: &mut TxHashSet,
 	secp: &Secp256k1,
 	target: &BlockHeader,
 	reset: ChainHeadReset,
-	state_may_have_changed: &mut bool,
 ) -> Result<bool, Error> {
 	let context_id = store.get_context_id();
 	pipe::validate_header_context_id(context_id, target)?;
@@ -5946,6 +3953,8 @@ fn reset_chain_head_state(
 		if batch.header_head()?.last_block_h != expected_head {
 			return Ok(false);
 		}
+	} else {
+		batch.check_body_ready()?;
 	}
 	let (header, head) =
 		canonical_tip_header("reset target", &Tip::try_from_header(target)?, &batch)?;
@@ -5967,7 +3976,8 @@ fn reset_chain_head_state(
 		}
 		if head.last_block_h != body.last_block_h
 			&& (head.height > current.height
-				|| header_pmmr.get_header_hash_by_height(head.height)? != head.last_block_h)
+				|| HeaderPMMR::from_batch(&batch)?.get_header_hash_by_height(head.height)?
+					!= head.last_block_h)
 		{
 			return Err(Error::InvalidPersistedChainState(
 				"Header reset target is outside the selected header chain".into(),
@@ -5985,7 +3995,7 @@ fn reset_chain_head_state(
 
 		let (tail_header, tail) = match batch.tail() {
 			Ok(stored_tail) => canonical_tip_header("BODY_TAIL", &stored_tail, &batch)?,
-			Err(NotFoundErr(_)) => {
+			Err(mwc_store::Error::NotFoundErr(_)) => {
 				let stored_head = batch.head()?;
 				let (head_header, canonical_head) =
 					canonical_tip_header("HEAD", &stored_head, &batch)?;
@@ -6026,13 +4036,12 @@ fn reset_chain_head_state(
 		// Rewind and reapply blocks to reset the output/rangeproof/kernel MMR.
 		txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
 			pipe::rewind_and_apply_fork(context_id, &header, ext, batch, secp)?;
-			ext.extension.validate_roots(&header)?;
-			ext.extension.validate_sizes(&header)?;
+			ext.extension.validate_roots_in_batch(&header)?;
+			ext.extension.validate_sizes_in_batch(&header)?;
 			batch.save_body_tail(&tail)?;
 			batch.save_body_head(&head)?;
 			Ok(())
 		})?;
-		*state_may_have_changed = true;
 	}
 
 	if !matches!(reset, ChainHeadReset::Body) {
@@ -6041,7 +4050,6 @@ fn reset_chain_head_state(
 			batch.save_header_head(&head)?;
 			Ok(())
 		})?;
-		*state_may_have_changed = true;
 	}
 
 	batch.commit()?;
@@ -6079,55 +4087,33 @@ fn combine_positioned_outputs_and_rangeproofs(
 	Ok((index, output_vec))
 }
 
-fn reset_chain_head_to_genesis_state(
+/// Clear the body and install genesis. The caller commits all heads,
+/// PMMRs, indexes and membership together.
+fn initialize_body(
 	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut PMMRHandle<BlockHeader>,
-	txhashset: &mut TxHashSet,
+	headers: &mut HeaderPMMR<'static>,
+	trees: &mut TxHashSet,
+	batch: &mut Batch<'_>,
 	secp: &Secp256k1,
-	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
-	stop_state: Option<Arc<StopState>>,
-	validate_retained_headers: bool,
 ) -> Result<(), Error> {
-	crate::validation::reset(store.get_context_id());
-	validate_genesis_context_id(genesis, store.get_context_id())?;
-	let head = Tip::try_from_header(&genesis.header)?;
-	if validate_retained_headers {
-		// An interrupted header update may leave the PMMR shorter than, or on a
-		// different branch from, the durable tip. Reconcile it before setup_head
-		// requires that tip to be present, including when restarting a PIBD import.
-		let batch = store.batch_read()?;
-		let (header, _) = canonical_tip_header("HEADER_HEAD", &batch.header_head()?, &batch)?;
-		drop(batch);
-		reconcile_header_pmmr_to_header(
-			&genesis.header,
-			store,
-			header_pmmr,
-			&header,
-			pow_verifier,
-			stop_state.clone(),
-		)?;
-	}
-	// Header sync authenticates every header before storing it. A PIBD body reset
-	// intentionally preserves that chain, so it must not turn into another full
-	// persisted-ancestry validation while holding both PMMR write locks.
-	setup_head(
-		genesis,
-		store,
-		header_pmmr,
-		txhashset,
-		secp,
-		pow_verifier,
-		stop_state.clone(),
-		!validate_retained_headers,
-		Some(head),
-	)?;
-
-	// Live resets must leave replay checks usable before their marker is cleared;
-	// they cannot depend on startup to finish rebuilding the spent index.
-	Chain::init_spent_commitment_index(store, stop_state)
+	let context_id = batch.get_context_id();
+	let tip = Tip::try_from_header(&genesis.header)?;
+	crate::validation::reset_body(context_id);
+	batch.db.clear_body()?;
+	batch.set_spent_commitment_record_index_complete(true)?;
+	save_genesis_block_metadata(genesis, &genesis.hash(context_id)?, batch, secp, context_id)?;
+	batch.save_body_head(&tip)?;
+	txhashset::extending(headers, trees, batch, |ext, child| {
+		ext.extension
+			.apply_block(genesis, ext.header_extension, child)?;
+		ext.extension.validate_roots_in_batch(&genesis.header)?;
+		ext.extension.validate_sizes_in_batch(&genesis.header)?;
+		child.set_output_pos_index_complete(true)?;
+		child.set_kernel_pos_index_complete(true)?;
+		ext.extension
+			.validate_output_pos_index_once(child, &genesis.header)
+	})
 }
-
 fn validate_genesis_context_id(genesis: &Block, context_id: u32) -> Result<(), Error> {
 	let genesis_context_id = genesis.header.pow.proof.context_id;
 	if genesis_context_id != context_id {
@@ -6234,19 +4220,19 @@ fn is_exact_genesis_match(
 	expected_genesis: &Block,
 ) -> Result<bool, Error> {
 	let mut genesis_bytes = Vec::new();
-	ser::serialize_default(context_id, &mut genesis_bytes, genesis, true)?;
+	ser::serialize_network_default(context_id, &mut genesis_bytes, genesis, true)?;
 
 	let mut expected_bytes = Vec::new();
-	ser::serialize_default(context_id, &mut expected_bytes, expected_genesis, true)?;
+	ser::serialize_network_default(context_id, &mut expected_bytes, expected_genesis, true)?;
 
 	Ok(genesis_bytes == expected_bytes)
 }
 
-fn validate_genesis_matches_header_pmmr(
+fn validate_genesis_matches_header_pmmr_in_batch(
 	genesis_hash: &Hash,
-	header_pmmr: &txhashset::PMMRHandle<BlockHeader>,
+	header_pmmr: &HeaderPMMR<'_>,
 ) -> Result<(), Error> {
-	if header_pmmr.size == 0 {
+	if header_pmmr.size()? == 0 {
 		return Ok(());
 	}
 
@@ -6332,30 +4318,15 @@ fn canonical_tip_header(
 
 /// Permit implicit genesis initialization only for an empty chain store.
 ///
-/// A missing HEAD is normal on the first startup, but it is also possible after
-/// local database damage. Treating every missing selector as a fresh node would
-/// silently replace an existing body chain with genesis. Normal startup must
-/// therefore fail closed if any authoritative DB selector, PMMR content, header,
-/// or full block proves that this store was already used. The operator can then
-/// investigate and explicitly clean or reset the node data. Explicit reset/PIBD
-/// paths pass a body-head override and intentionally do not use this preflight.
-///
-/// This also covers an intentionally fail-closed first-run failure mode. The
-/// PMMR extension helpers sync their files before setup_head() commits its outer
-/// LMDB batch. A process exit or propagated error in that interval can therefore
-/// leave genesis PMMR data on disk without a durable HEAD. There is deliberately
-/// no automatic recovery for that unmarked state: on the next startup it is
-/// indistinguishable from loss of HEAD in a previously used store. The node must
-/// report the inconsistency and require the operator to inspect and explicitly
-/// clean or reset the chain data instead of implicitly deleting or rebuilding it.
+/// A missing selector alongside any persisted chain state indicates corruption.
 fn ensure_missing_head_is_fresh(
 	batch: &store::Batch<'_>,
-	header_pmmr: &PMMRHandle<BlockHeader>,
+	header_pmmr: &HeaderPMMR<'_>,
 	txhashset: &TxHashSet,
 ) -> Result<(), Error> {
 	match batch.head() {
 		Ok(_) => return Ok(()),
-		Err(NotFoundErr(_)) => {}
+		Err(mwc_store::Error::NotFoundErr(_)) => {}
 		Err(e) => return Err(Error::StoreErr(e, "fresh-chain preflight HEAD".into())),
 	}
 
@@ -6365,7 +4336,7 @@ fn ensure_missing_head_is_fresh(
 			"HEADER_HEAD {} at height {}",
 			head.last_block_h, head.height
 		)),
-		Err(NotFoundErr(_)) => {}
+		Err(mwc_store::Error::NotFoundErr(_)) => {}
 		Err(e) => {
 			return Err(Error::StoreErr(
 				e,
@@ -6378,17 +4349,18 @@ fn ensure_missing_head_is_fresh(
 			"BODY_TAIL {} at height {}",
 			tail.last_block_h, tail.height
 		)),
-		Err(NotFoundErr(_)) => {}
+		Err(mwc_store::Error::NotFoundErr(_)) => {}
 		Err(e) => return Err(Error::StoreErr(e, "fresh-chain preflight BODY_TAIL".into())),
 	}
 
-	if header_pmmr.size != 0 {
-		existing_state.push(format!("header PMMR size {}", header_pmmr.size));
+	if header_pmmr.size()? != 0 {
+		existing_state.push(format!("header PMMR size {}", header_pmmr.size()?));
 	}
+	let txhashset = txhashset.snapshot(batch)?;
 	let body_sizes = (
-		txhashset.output_mmr_size(),
-		txhashset.rangeproof_mmr_size(),
-		txhashset.kernel_mmr_size(),
+		txhashset.output_mmr_size()?,
+		txhashset.rangeproof_mmr_size()?,
+		txhashset.kernel_mmr_size()?,
 	);
 	if body_sizes != (0, 0, 0) {
 		existing_state.push(format!(
@@ -6438,8 +4410,8 @@ fn validate_retained_block_bodies(
 	let tail = match batch.tail() {
 		Ok(tail) => canonical_tip_header("retained BODY_TAIL", &tail, batch)?.0,
 		// A fresh genesis-only chain has no BODY_TAIL until its first full block.
-		Err(NotFoundErr(_)) if head.height == 0 => head.clone(),
-		Err(NotFoundErr(_)) => {
+		Err(mwc_store::Error::NotFoundErr(_)) if head.height == 0 => head.clone(),
+		Err(mwc_store::Error::NotFoundErr(_)) => {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"Missing BODY_TAIL for retained body head {} at height {}",
 				head.hash(context_id)?,
@@ -6476,7 +4448,10 @@ fn validate_retained_block_bodies(
 		})? {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"Missing retained block body {} at height {} (BODY_TAIL {}, HEAD {}). Restore the missing block or resync the node",
-				hash.to_hex(), current.height, tail.height, head.height
+				hash.to_hex(),
+				current.height,
+				tail.height,
+				head.height
 			)));
 		}
 		if current.height == tail.height {
@@ -6513,32 +4488,25 @@ fn validate_retained_block_bodies(
 
 fn setup_head(
 	genesis: &Block,
-	store: &store::ChainStore,
-	header_pmmr: &mut txhashset::PMMRHandle<BlockHeader>,
+	store: &store::ChainStateStore,
+	header_pmmr: &mut HeaderPMMR<'static>,
 	txhashset: &mut txhashset::TxHashSet,
 	secp: &Secp256k1,
 	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
 	stop_state: Option<Arc<StopState>>,
 	skip_start_blockchain_validation: bool,
-	body_head_override: Option<Tip>,
+	reset: Option<PibdResetMode>,
 ) -> Result<(), Error> {
 	let context_id = store.get_context_id();
 	validate_genesis_context_id(genesis, context_id)?;
 
 	let mut batch = store.batch_write()?;
-	if body_head_override.is_none() {
-		ensure_missing_head_is_fresh(&batch, header_pmmr, txhashset)?;
+	let headers = HeaderPMMR::from_batch(&batch)?;
+	if reset.is_none() {
+		ensure_missing_head_is_fresh(&batch, &headers, txhashset)?;
 	}
 	let genesis_hash = genesis.hash(context_id)?;
-	validate_genesis_matches_header_pmmr(&genesis_hash, header_pmmr)?;
-	// Durability policy: header_extending() and extending() sync PMMR files
-	// before the enclosing LMDB batch below is committed. If initialization
-	// terminates after either sync, the PMMR data may survive while all staged
-	// genesis records, including HEAD, are rolled back. We intentionally leave
-	// that state for explicit operator investigation/cleanup rather than infer
-	// that a missing HEAD authorizes automatic PMMR deletion or genesis rebuild.
-	// ensure_missing_head_is_fresh() enforces this fail-closed policy on restart.
-	// Apply the genesis header to header and sync MMRs.
+	validate_genesis_matches_header_pmmr_in_batch(&genesis_hash, &headers)?;
 	{
 		match batch.get_block_header(&genesis_hash) {
 			Ok(stored) => {
@@ -6549,309 +4517,114 @@ fn setup_head(
 					)));
 				}
 			}
-			Err(NotFoundErr(_)) => {
+			Err(mwc_store::Error::NotFoundErr(_)) => {
 				batch.save_block_header(&genesis.header)?;
 			}
 			Err(e) => return Err(Error::StoreErr(e, "chain init load genesis header".into())),
 		}
-
-		if header_pmmr.size == 0 {
-			txhashset::header_extending(header_pmmr, &mut batch, |ext, _| {
-				ext.apply_header(&genesis.header)
-			})?;
-		}
 	}
-
-	// Make sure our header PMMR is consistent with header_head from db if it exists.
-	// If header_head is missing in db then use head of header PMMR.
-	match batch.header_head() {
-		Ok(stored_head) => {
-			let (header, head) = canonical_tip_header("HEADER_HEAD", &stored_head, &batch)?;
-			header_pmmr.init_head(&head)?;
-			txhashset::header_extending(header_pmmr, &mut batch, |ext, batch| {
-				ext.rewind(&header)?;
-				if skip_start_blockchain_validation {
-					Ok(())
-				} else {
-					ext.validate_persisted_ancestry(
-						&header,
-						batch,
-						pow_verifier,
-						stop_state.as_deref(),
-					)
-				}
-			})?;
-			if stored_head != head {
-				warn!(
-					"Repairing inconsistent HEADER_HEAD cache: stored {:?}, canonical {:?}",
-					stored_head, head
-				);
-				batch.save_header_head(&head)?;
-			}
-		}
-		Err(NotFoundErr(_)) => {
-			let hash = header_pmmr.head_hash()?;
-			let header = batch.get_block_header(&hash)?;
-			let head = Tip::try_from_header(&header)?;
+	if matches!(reset, Some(PibdResetMode::Both)) {
+		crate::validation::reset(context_id);
+		txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
+			ext.rewind_in_batch(&genesis.header)?;
+			b.clear_header_data_except_genesis(&genesis_hash)?;
+			b.save_header_head(&Tip::try_from_header(&genesis.header)?)?;
+			Ok(())
+		})?;
+	} else if headers.size()? == 0 {
+		txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
+			ext.apply_header_in_batch(&genesis.header)?;
 			if !skip_start_blockchain_validation {
-				txhashset::header_extending(header_pmmr, &mut batch, |ext, batch| {
-					ext.validate_persisted_ancestry(
-						&header,
-						batch,
-						pow_verifier,
-						stop_state.as_deref(),
-					)
-				})?;
+				ext.validate_persisted_ancestry(
+					&genesis.header,
+					b,
+					pow_verifier,
+					stop_state.as_deref(),
+				)?;
 			}
-			batch.save_header_head(&head)?;
+			b.save_header_head(&Tip::try_from_header(&genesis.header)?)?;
+			Ok(())
+		})?;
+	} else {
+		let stored = batch.header_head()?;
+		let (header, tip) = canonical_tip_header("HEADER_HEAD", &stored, &batch)?;
+		headers.init_head_in_batch(&tip)?;
+		if stored != tip {
+			batch.save_header_head(&tip)?;
 		}
-		Err(e) => return Err(Error::StoreErr(e, "chain init load header head".to_owned())),
-	}
-
-	if let Some(stored_head) = body_head_override {
-		let (_, head) = canonical_tip_header("HEAD override", &stored_head, &batch)?;
-		if stored_head != head {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"HEAD override {:?} does not match canonical {:?}",
-				stored_head, head
-			)));
-		}
-		// Stage intentional HEAD resets in the same batch as the rewind and
-		// validation below. Committing HEAD first can leave durable chain
-		// metadata reset even if setup_head later fails while syncing or
-		// rewinding PMMR state.
-		if head.height == 0 && head.last_block_h == genesis_hash {
-			// Every full reset clears old bodies and recreates genesis metadata in
-			// the same batch. Raw deletion also handles obsolete block encodings.
-			batch.clear_block_data()?;
-			save_genesis_block_metadata(genesis, &genesis_hash, &batch, secp, context_id)?;
-
-			// The old body HEAD may be missing. Use the explicit reset target while
-			// rebuilding the PMMRs, and publish it only with the successful batch.
-			txhashset::extending_with_head(
-				header_pmmr,
-				txhashset,
-				&mut batch,
-				head,
-				|ext, batch| {
-					ext.extension.reset_prune_lists()?;
-					ext.extension
-						.rebuild_genesis(genesis, ext.header_extension, batch)?;
-					ext.extension.validate_roots(&genesis.header)?;
-					ext.extension.validate_sizes(&genesis.header)?;
-					batch.save_body_tail(&head)?;
-					batch.save_body_head(&head)?;
-					Ok(())
-				},
-			)?;
-
-			txhashset.init_output_pos_index(&batch, None, stop_state.clone())?;
-			txhashset.init_recent_kernel_pos_index(&batch, None, stop_state.clone())?;
-			batch.commit()?;
-
-			// Clear any full kernel_pos entries left above genesis and rebuild the
-			// complete index before the reset operation reports success.
-			txhashset.init_kernel_pos_index_chunked(store, None, stop_state.clone())?;
-			return Ok(());
-		}
-		batch.save_body_head(&head)?;
-	}
-
-	// check if we have a head in store, otherwise the genesis block is it
-	let head_res = batch.head();
-	let head: Tip;
-	match head_res {
-		Ok(stored_head) => {
-			let (_, canonical_head) = canonical_tip_header("HEAD", &stored_head, &batch)?;
-			head = canonical_head;
-			if stored_head != head {
-				warn!(
-					"Repairing inconsistent HEAD cache: stored {:?}, canonical {:?}",
-					stored_head, head
-				);
-				batch.save_body_head(&head)?;
-			}
-			// Reconcile the PMMRs to the durable HEAD. Unless explicitly disabled,
-			// validate the selected block and all authenticated chain state exactly
-			// once; startup does not select an older block and retry after failure.
-			{
-				// Use current chain tip if we have one.
-				// Note: We are rewinding and validating against a writeable extension.
-				// If validation is successful we will truncate the backend files
-				// to match the provided block header.
-				let header = batch.get_block_header(&head.last_block_h)?;
-				if !skip_start_blockchain_validation {
-					crate::checked_block_for_header(
-						context_id,
-						&header,
-						"setup_head durable HEAD preflight",
-						|hash| batch.get_block(hash),
-					)?;
-					// Missing retained bodies cannot be repaired by rewinding: undoing
-					// a block requires its body. Report the error and stop startup.
-					if let Err(e) =
-						validate_retained_block_bodies(&header, &batch, stop_state.as_deref())
-					{
-						if !matches!(e, Error::Stopped) {
-							error!("Startup retained block check failed: {}", e);
-						}
-						return Err(e);
-					}
-				}
-				let output_mmr_size_before = txhashset.output_mmr_size();
-				let kernel_mmr_size_before = txhashset.kernel_mmr_size();
-				let body_pmmr_rewind_expected = output_mmr_size_before > header.output_mmr_size
-					|| kernel_mmr_size_before > header.kernel_mmr_size;
-
-				// Rebuild legacy output indexes before the existing startup check
-				// requires their completeness marker.
-				if !body_pmmr_rewind_expected && batch.output_pos_index_complete()?.is_none() {
-					txhashset.init_output_pos_index(&batch, None, stop_state.clone())?;
-				}
-
-				let res = txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
-					pipe::rewind_and_apply_fork(store.get_context_id(), &header, ext, batch, secp)?;
-
-					if skip_start_blockchain_validation {
-						debug!(
-							"init: rewound without startup blockchain validation... {} at {}",
-							header.hash(context_id)?,
-							header.height,
-						);
-						return Ok(());
-					}
-
-					let extension = &mut ext.extension;
-					// Authenticate persisted PMMR data against its hash trees and the
-					// selected header.
-					// Fast validation still verifies the MMRs, roots, sizes, leaf-set
-					// pairing, and kernel sums; it skips only rangeproof and kernel
-					// signature verification.
-					let sums = extension.validate(
-						&genesis.header,
-						true,
-						None,
-						&header,
-						stop_state.clone(),
-						secp,
-					)?;
-					// PMMR roots authenticate append history, but not the exact
-					// membership of the prunable output/rangeproof leaf sets. For a
-					// zero-step startup rewind, bind those leaf sets to output_pos.
-					// Legacy indexes were rebuilt above; modern indexes retain their
-					// independently committed contents.
-					//
-					// If the backend is actually being rewound, output_pos still describes
-					// the pre-rewind state and is not a valid authentication anchor. The
-					// success path below marks it incomplete so Chain::init rebuilds it.
-					if !body_pmmr_rewind_expected {
-						extension.validate_output_pos_index_once(batch, &header)?;
-					}
-
-					if let Some((utxo_sum, kernel_sum)) = sums {
-						let header_hash = header.hash(context_id)?;
-						let block_sums = if header.height == 0 {
-							genesis_block_sums(genesis, context_id, secp)?
-						} else {
-							BlockSums::new(utxo_sum, kernel_sum)
-						};
-						// Refresh the derived cache only when validation calculated sums.
-						batch.save_block_sums(&header_hash, block_sums)?;
-					}
-					info!(
-						"setup_head: startup txhashset validation finished at height {}; synchronizing PMMR backends",
-						header.height
-					);
-
-					debug!(
-						"init: rewinding and validating before we start... {} at {}",
-						header.hash(context_id)?,
-						header.height,
-					);
-					Ok(())
-				});
-
-				match res {
-					Ok(()) => {
-						info!(
-							"setup_head: PMMR backend synchronization finished at height {}",
-							header.height
-						);
-						let output_mmr_size_after = txhashset.output_mmr_size();
-						let kernel_mmr_size_after = txhashset.kernel_mmr_size();
-						let output_mmr_rewound = output_mmr_size_before > output_mmr_size_after;
-						let kernel_mmr_rewound = kernel_mmr_size_before > kernel_mmr_size_after;
-						if output_mmr_rewound {
-							debug!(
-								"init: output PMMR rewound from {} to {}; marking output_pos index incomplete",
-								output_mmr_size_before, output_mmr_size_after
-							);
-							batch.set_output_pos_index_complete(false)?;
-						}
-						if kernel_mmr_rewound {
-							debug!(
-								"init: kernel PMMR rewound from {} to {}; marking kernel_pos index incomplete",
-								kernel_mmr_size_before, kernel_mmr_size_after
-							);
-							batch.set_kernel_pos_index_complete(false)?;
-						}
-					}
-					Err(e) => {
-						if matches!(
-							&e,
-							Error::PMMRErr(mwc_core::core::pmmr::Error::DataCorruption(_))
-						) {
-							// The durable HEAD is operator-visible chain state. Do not
-							// silently select its parent and delete the corresponding block
-							// merely because local PMMR validation failed. The extension has
-							// already discarded its tentative changes; return the original
-							// corruption error and leave HEAD untouched so the operator can
-							// investigate and explicitly clean or reset the node data.
-							error!(
-								"PMMR corruption while validating durable HEAD {} at height {}: {}. Automatic block rollback is disabled; inspect the chain data and explicitly clean or reset it before restarting",
-								head.last_block_h, head.height, e
-							);
-						}
-						return Err(e);
-					}
-				}
-			}
-		}
-		Err(NotFoundErr(_)) => {
-			// Normal startup reaches this branch only after
-			// ensure_missing_head_is_fresh() proved that no prior chain state exists.
-			// A missing HEAD in a used store is reported above instead of being
-			// converted into an implicit reset. Explicit PIBD/reset callers supply an
-			// override and intentionally retain their existing behavior.
-			// Save the genesis header with a "zero" header_root.
-			// We will update this later once we have the correct header_root.
-			// Derived indexes start non-authoritative. Complete the output index
-			// with genesis below; the remaining indexes are rebuilt after setup.
-			batch.set_output_pos_index_complete(false)?;
-			batch.set_kernel_pos_index_complete(false)?;
-			batch.set_spent_commitment_record_index_complete(false)?;
-			save_genesis_block_metadata(genesis, &genesis_hash, &batch, secp, context_id)?;
-			batch.save_body_head(&Tip::try_from_header(&genesis.header)?)?;
-
-			txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
-				ext.extension.reset_prune_lists()?;
-				ext.extension
-					.rebuild_genesis(genesis, ext.header_extension, batch)?;
-				ext.extension.validate_roots(&genesis.header)?;
-				ext.extension.validate_sizes(&genesis.header)?;
-				// The fresh-store preflight and genesis application establish the
-				// entire output index. Verify and commit it with HEAD so a stop
-				// during later index initialization leaves a restartable state.
-				batch.set_output_pos_index_complete(true)?;
-				ext.extension
-					.validate_output_pos_index_once(batch, &genesis.header)?;
-				Ok(())
+		if !skip_start_blockchain_validation {
+			txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
+				ext.validate_persisted_ancestry(&header, b, pow_verifier, stop_state.as_deref())
 			})?;
-
-			info!("init: saved genesis: {}", genesis_hash);
 		}
-		Err(e) => return Err(Error::StoreErr(e, "chain init load head".to_owned())),
+	}
+	let existing_head = if reset.is_some() {
+		None
+	} else {
+		match batch.head() {
+			Ok(head) => Some(head),
+			Err(mwc_store::Error::NotFoundErr(_)) => None,
+			Err(e) => return Err(e.into()),
+		}
 	};
+	if let Some(stored_head) = existing_head {
+		let (header, head) = canonical_tip_header("HEAD", &stored_head, &batch)?;
+		if stored_head != head {
+			warn!(
+				"Repairing inconsistent HEAD cache: stored {:?}, canonical {:?}",
+				stored_head, head
+			);
+			batch.save_body_head(&head)?;
+		}
+		if !skip_start_blockchain_validation {
+			crate::checked_block_for_header(
+				context_id,
+				&header,
+				"setup_head durable HEAD preflight",
+				|hash| batch.get_block(hash),
+			)?;
+			// Missing retained bodies cannot be repaired by rewinding: undoing
+			// a block requires its body. Report the error and stop startup.
+			if let Err(e) = validate_retained_block_bodies(&header, &batch, stop_state.as_deref()) {
+				if !matches!(e, Error::Stopped) {
+					error!("Startup retained block check failed: {}", e);
+				}
+				return Err(e);
+			}
+		}
+		txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
+			let extension = &mut ext.extension;
+			extension.validate_sizes_in_batch(&header)?;
+			if skip_start_blockchain_validation {
+				return Ok(());
+			}
+			let sums = extension.validate_in_batch(
+				&genesis.header,
+				true,
+				None,
+				&header,
+				stop_state.clone(),
+				secp,
+			)?;
+			extension.validate_output_pos_index_once(batch, &header)?;
+			if let Some((utxo_sum, kernel_sum)) = sums {
+				let header_hash = header.hash(context_id)?;
+				let block_sums = if header.height == 0 {
+					genesis_block_sums(genesis, context_id, secp)?
+				} else {
+					BlockSums::new(utxo_sum, kernel_sum)
+				};
+				// Refresh the derived cache only when validation calculated sums.
+				batch.save_block_sums(&header_hash, block_sums)?;
+			}
+			Ok(())
+		})?;
+	} else {
+		initialize_body(genesis, header_pmmr, txhashset, &mut batch, secp)?;
+		if reset.is_some() {
+			batch.save_body_tail(&Tip::try_from_header(&genesis.header)?)?;
+		}
+	}
 	batch.commit()?;
 	Ok(())
 }
@@ -6862,23 +4635,17 @@ mod tests {
 	use crate::tests::chain_test_helper::{
 		clean_output_dir, genesis_block, init_chain, mine_chain,
 	};
+	use crate::tests::reject_pow;
 	use crate::types::SpentOutput;
 	use mwc_core::core::pmmr;
 	use mwc_core::core::pmmr::Backend;
 	use mwc_core::core::{CommitWrapper, Input, OutputFeatures};
 	use mwc_core::libtx::{aggsig, proof::ProofBuilder, reward as reward_builder};
 	use mwc_core::ser::PMMRIndexHashable;
+	use mwc_crates::croaring::Bitmap;
 	use mwc_crates::rand::rngs::SysRng;
 	use mwc_crates::secp::SecretKey;
 	use mwc_keychain::{ExtKeychain, Keychain};
-	use std::fs::OpenOptions;
-	use std::io::{Seek, SeekFrom, Write};
-
-	fn reject_pow(_: u32, _: &BlockHeader) -> Result<(), pow::Error> {
-		Err(pow::Error::Verification(
-			"forced genesis PoW failure".into(),
-		))
-	}
 
 	fn reject_non_genesis_pow(_: u32, header: &BlockHeader) -> Result<(), pow::Error> {
 		if header.height == 0 {
@@ -6929,8 +4696,7 @@ mod tests {
 		}
 
 		fn block_rejected(&self, block: &Block, source_peers: &HashSet<String>, err: &Error) {
-			let bad_peer_data =
-				err.is_bad_data() && !err.is_known_block() && !err.requires_chain_recovery();
+			let bad_peer_data = err.is_bad_data() && !err.is_known_block();
 			self.reported
 				.write()
 				.push((block.clone(), source_peers.clone(), bad_peer_data));
@@ -6965,11 +4731,8 @@ mod tests {
 		.unwrap()
 	}
 
-	fn make_imported_archive(chain: &Chain, interrupted_successor: bool) -> Hash {
+	fn make_imported_archive(chain: &Chain) -> Hash {
 		let archive = chain.head().unwrap();
-		let operation =
-			prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessBlock)
-				.unwrap();
 		let batch = chain.store.batch_write().unwrap();
 		let sums = batch.get_block_sums(&archive.last_block_h).unwrap();
 		// PIBD imports historical PMMR data without retaining archive bodies.
@@ -6984,16 +4747,14 @@ mod tests {
 		batch.delete_body_tail().unwrap();
 		batch.save_block_sums(&archive.last_block_h, sums).unwrap();
 
-		if interrupted_successor {
-			batch
-				.set_chain_marker(store::ChainMarker::LastChainOperation, &operation)
-				.unwrap();
-		}
 		batch.commit().unwrap();
 		Chain::init_empty_spent_commitment_record_index(&chain.store).unwrap();
 		archive.last_block_h
 	}
 
+	// Restart after importing an archive but before receiving its first full
+	// successor block. Startup must reset the body to genesis and validate the
+	// retained headers once, even when normal startup validation is disabled.
 	#[test]
 	fn pibd_restart_resets_import_without_archive_body() {
 		static ANCESTOR_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -7003,108 +4764,248 @@ mod tests {
 			}
 			pow::verify_size(context_id, header)
 		}
-		for interrupted in [false, true] {
-			for skip_validation in [false, true] {
-				let dir = mwc_crates::tempfile::tempdir().unwrap();
-				let path = dir.path().to_str().unwrap();
-				let chain = mine_chain(path, 3);
-				let genesis = chain.genesis.clone();
-				let headers = chain.header_head().unwrap();
-				let archive = make_imported_archive(&chain, interrupted);
-				assert!(!chain.store.block_exists(&archive).unwrap());
-				// Detection must precede rebuilding indexes from absent bodies.
-				let batch = chain.store.batch_write().unwrap();
-				batch
-					.set_spent_commitment_record_index_complete(false)
-					.unwrap();
-				batch.commit().unwrap();
-				drop(chain);
-				let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-				ANCESTOR_CHECKS.store(0, Ordering::SeqCst);
-				let restarted = Chain::init(
-					&secp,
-					0,
-					path.to_owned(),
-					Arc::new(crate::types::NoopAdapter {}),
-					genesis,
-					count_ancestor_checks,
-					false,
-					HashSet::new(),
-					None,
-					None,
-					skip_validation,
-				)
+		for skip_validation in [false, true] {
+			let dir = mwc_crates::tempfile::tempdir().unwrap();
+			let path = dir.path().to_str().unwrap();
+			let chain = mine_chain(path, 3);
+			let genesis = chain.genesis.clone();
+			let headers = chain.header_head().unwrap();
+			let archive = make_imported_archive(&chain);
+			assert!(!chain.store.block_exists(&archive).unwrap());
+			// Detection must precede rebuilding indexes from absent bodies.
+			let batch = chain.store.batch_write().unwrap();
+			batch
+				.set_spent_commitment_record_index_complete(false)
 				.unwrap();
-				assert_eq!(
-					restarted.head().unwrap(),
-					Tip::try_from_header(&restarted.genesis.header).unwrap()
-				);
-				assert_eq!(restarted.store.tail().unwrap(), restarted.head().unwrap());
-				assert_eq!(
-					restarted.txhashset.read().output_mmr_size(),
-					restarted.genesis.header.output_mmr_size
-				);
-				assert_eq!(restarted.header_head().unwrap(), headers);
-				assert_eq!(
-					ANCESTOR_CHECKS.load(Ordering::SeqCst),
-					1,
-					"recovery and startup must share one ancestry scan"
-				);
-				assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-				assert!(restarted
-					.store
-					.batch_read()
-					.unwrap()
-					.is_spent_commitment_record_index_complete()
-					.unwrap());
-			}
+			batch.commit().unwrap();
+			drop(chain);
+			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+			ANCESTOR_CHECKS.store(0, Ordering::SeqCst);
+			let restarted = Chain::init(
+				&secp,
+				0,
+				path.to_owned(),
+				Arc::new(crate::types::NoopAdapter {}),
+				genesis,
+				count_ancestor_checks,
+				false,
+				HashSet::new(),
+				None,
+				None,
+				skip_validation,
+			)
+			.unwrap();
+			assert_eq!(
+				restarted.head().unwrap(),
+				Tip::try_from_header(&restarted.genesis.header).unwrap()
+			);
+			assert_eq!(restarted.store.tail().unwrap(), restarted.head().unwrap());
+			assert_eq!(
+				restarted.txhashset.read().output_mmr_size().unwrap(),
+				restarted.genesis.header.output_mmr_size
+			);
+			assert_eq!(restarted.header_head().unwrap(), headers);
+			assert_eq!(
+				ANCESTOR_CHECKS.load(Ordering::SeqCst),
+				1,
+				"validate the retained header ancestry exactly once"
+			);
+
+			assert!(restarted
+				.store
+				.batch_read()
+				.unwrap()
+				.is_spent_commitment_record_index_complete()
+				.unwrap());
 		}
 	}
 
+	// Start PIBD on a populated chain and stop with a partial kernel PMMR.
+	// Normal body access must stay blocked until restart discards the import.
+	// The selected headers and global upgrade flag must survive both resets.
 	#[test]
-	fn pibd_validation_reuses_completed_checks() {
-		// Kernel-history workers need the same context as the test thread.
+	fn interrupted_pibd_resets_body_and_preserves_headers() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let path = dir.path().to_str().unwrap();
+		let chain = mine_chain(path, 3);
+		let genesis = chain.genesis.clone();
+		let head = chain.head().unwrap();
+		let headers = chain.header_head().unwrap();
+		let block = chain
+			.get_block_for_header(&chain.get_header_by_height(1).unwrap())
+			.unwrap();
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let batch = chain.store.batch_write().unwrap();
+		batch.set_bool_flag("upgrade", true).unwrap();
+		batch.commit().unwrap();
+		let session = chain
+			.init_desegmenter(head.height, Hash::default())
+			.unwrap();
+		assert_eq!(chain.head().unwrap().height, 0);
+		assert_eq!(chain.header_head().unwrap(), headers);
+		assert!(!chain.store.block_exists(&head.last_block_h).unwrap());
+		assert!(matches!(
+			chain.get_last_n_output(1),
+			Err(Error::ChainInSyncing(_))
+		));
+		assert!(matches!(
+			chain.process_block(&mut secp, block, Options::NONE, HashSet::new()),
+			Err(Error::ChainInSyncing(_))
+		));
+		// A committed partial import is not a valid genesis txhashset.
+		let batch = chain.store.batch_write().unwrap();
+		assert!(batch.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		batch
+			.db
+			.set(mwc_store::Table::STATE, b"kernel_size", &99u64)
+			.unwrap();
+		batch.commit().unwrap();
+		drop(session);
+		drop(chain);
+
+		let restarted = init_chain(&secp, path, genesis.clone());
+		let batch = restarted.store.batch_read().unwrap();
+		assert!(!batch.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		assert!(batch.get_bool_flag("upgrade").unwrap());
+		assert_eq!(batch.header_head().unwrap(), headers);
+		assert_eq!(
+			batch.head().unwrap(),
+			Tip::try_from_header(&genesis.header).unwrap()
+		);
+		assert_eq!(batch.tail().unwrap(), batch.head().unwrap());
+		assert_eq!(
+			restarted
+				.get_header_by_height(head.height)
+				.unwrap()
+				.hash(0)
+				.unwrap(),
+			head.last_block_h
+		);
+		restarted
+			.txhashset
+			.read()
+			.roots()
+			.unwrap()
+			.validate(&genesis.header)
+			.unwrap();
+	}
+
+	// Import all four segment types from a second chain and hold a read batch
+	// across final validation. Only a new reader should see the archive head,
+	// completed indexes and cleared import flag together.
+	#[test]
+	fn pibd_publishes_validated_state_and_indexes_together() {
+		use crate::txhashset::StateSegment;
+		use mwc_core::core::pmmr::segment::SegmentType;
 		global::release_context_data(0);
 		global::init_global_chain_type(0, global::ChainTypes::AutomatedTesting).unwrap();
 		global::init_global_nrd_enabled(0, false).unwrap();
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
 		let chain = mine_chain(dir.path().to_str().unwrap(), 3);
-		let desegmenter = chain.init_desegmenter(2, Hash::default()).unwrap();
-		let archive_hash = chain.head().unwrap().last_block_h;
-		crate::validation::reset_body(0);
-		let batch = chain.store.batch_write().unwrap();
-		batch
-			.save_block_sums(&archive_hash, BlockSums::Empty)
+		let header = chain.head_header().unwrap();
+		let hash = header.hash(0).unwrap();
+		let bitmap = txhashset::extending_readonly(
+			0,
+			&mut chain.header_pmmr.write(),
+			&mut chain.txhashset.write(),
+			|pair, _| pair.extension.build_bitmap_accumulator_in_batch(),
+		)
+		.unwrap();
+		let source = Segmenter::new(
+			Arc::new(RecursiveRwLock::new(VecBackend::new(0))),
+			chain.txhashset.clone(),
+			bitmap,
+			header.clone(),
+		)
+		.unwrap();
+		let root = source.bitmap_root().unwrap();
+		// The receiving chain clears its own body before downloading from the source.
+		let dest = mwc_crates::tempfile::tempdir().unwrap();
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let receiver = init_chain(&secp, dest.path().to_str().unwrap(), chain.genesis.clone());
+		for height in 1..=header.height {
+			let block = chain
+				.get_block_for_header(&chain.get_header_by_height(height).unwrap())
+				.unwrap();
+			receiver
+				.process_block(&mut secp, block, Options::NONE, HashSet::new())
+				.unwrap();
+		}
+		let chain = receiver;
+		let abandoned = chain.init_desegmenter(header.height, root).unwrap();
+		let session = chain.init_desegmenter(header.height, root).unwrap();
+		assert!(!abandoned.is_current());
+		assert!(session
+			.validate_complete_state(
+				Arc::new(NodeSyncStatus::new(false)),
+				Arc::new(StopState::new())
+			)
+			.is_err());
+		assert!(!chain.store.block_exists(&hash).unwrap());
+		assert_eq!(chain.head().unwrap().height, 0);
+		for kind in [
+			SegmentType::Bitmap,
+			SegmentType::RangeProof,
+			SegmentType::Kernel,
+			SegmentType::Output,
+		] {
+			for id in session.next_segments(&kind, 0, 100).unwrap() {
+				let segment = match kind {
+					SegmentType::Bitmap => {
+						StateSegment::Bitmap(source.bitmap_segment(id.identifier).unwrap())
+					}
+					SegmentType::RangeProof => {
+						StateSegment::RangeProof(source.rangeproof_segment(id.identifier).unwrap())
+					}
+					SegmentType::Kernel => {
+						StateSegment::Kernel(source.kernel_segment(id.identifier).unwrap())
+					}
+					SegmentType::Output => {
+						StateSegment::Output(source.output_segment(id.identifier).unwrap())
+					}
+				};
+				session
+					.apply_segment(&session.validate_segment(segment).unwrap())
+					.unwrap();
+			}
+		}
+		assert!(session.is_complete());
+		session.check_update_leaf_set_state().unwrap();
+		let old = chain.store.batch_read().unwrap();
+		session
+			.validate_complete_state(
+				Arc::new(NodeSyncStatus::new(false)),
+				Arc::new(StopState::new()),
+			)
 			.unwrap();
-		batch.commit().unwrap();
-		let status = Arc::new(NodeSyncStatus::new(false));
-		let stop_state = Arc::new(StopState::new());
-		desegmenter
-			.validate_complete_state(status.clone(), stop_state.clone())
-			.unwrap();
-		let flags = crate::validation::get(0);
-		assert!(flags.kernel_history && flags.kernel_pos_index);
-		assert!(flags.output_mmr && flags.rangeproof_mmr && flags.kernel_mmr);
-		assert!(flags.roots && flags.sizes && flags.output_rangeproof_leaf_sets);
-		assert!(flags.kernel_sums && flags.rangeproofs && flags.kernel_signatures);
+		assert!(!session.is_current());
+		assert_eq!(old.head().unwrap().height, 0);
+		assert!(old.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		let active = chain.store.batch_read().unwrap();
+		assert!(!active.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		assert!(!active.block_exists(&hash).unwrap());
+		assert_eq!(active.head().unwrap().last_block_h, hash);
+		assert!(active.is_kernel_pos_index_complete().unwrap());
+		assert!(active.is_output_pos_index_complete().unwrap());
+		assert!(active.is_spent_commitment_record_index_complete().unwrap());
 		assert!(matches!(
-			chain.store.get_block_sums(&archive_hash).unwrap(),
+			active.get_block_sums(&hash).unwrap(),
 			BlockSums::NonEmpty { .. }
 		));
-		// A skipped check must leave the record untouched, even if it is empty.
-		let batch = chain.store.batch_write().unwrap();
-		batch
-			.save_block_sums(&archive_hash, BlockSums::Empty)
+		chain
+			.txhashset
+			.read()
+			.roots()
+			.unwrap()
+			.validate(&header)
 			.unwrap();
-		batch.commit().unwrap();
-		desegmenter
-			.validate_complete_state(status, stop_state)
-			.unwrap();
-		assert_eq!(crate::validation::get(0), flags);
-		assert!(matches!(
-			chain.store.get_block_sums(&archive_hash).unwrap(),
-			BlockSums::Empty
-		));
+		let flags = crate::validation::get(0);
+		assert!(
+			flags.kernel_history
+				&& flags.kernel_pos_index
+				&& flags.rangeproofs
+				&& flags.kernel_signatures
+		);
 		global::release_context_data(0);
 	}
 
@@ -7151,7 +5052,10 @@ mod tests {
 		chain.reset_pibd_chain(crate::PibdResetMode::Body).unwrap();
 		assert_eq!(
 			crate::validation::get(0),
-			crate::validation::ValidationFlags::default()
+			crate::validation::ValidationFlags {
+				output_pos_index: true,
+				..Default::default()
+			}
 		);
 	}
 
@@ -7172,7 +5076,7 @@ mod tests {
 			.unwrap();
 		let body = chain.head().unwrap();
 		let tail = chain.tail().unwrap();
-		let body_size = chain.txhashset.read().output_mmr_size();
+		let body_size = chain.txhashset.read().output_mmr_size().unwrap();
 		assert!(!chain
 			.reset_chain_head(
 				&secp,
@@ -7202,7 +5106,7 @@ mod tests {
 			.unwrap());
 		assert_eq!(chain.head().unwrap(), body);
 		assert_eq!(chain.tail().unwrap(), tail);
-		assert_eq!(chain.txhashset.read().output_mmr_size(), body_size);
+		assert_eq!(chain.txhashset.read().output_mmr_size().unwrap(), body_size);
 		assert_eq!(
 			chain.header_head().unwrap(),
 			Tip::try_from_header(&target).unwrap()
@@ -7217,8 +5121,6 @@ mod tests {
 			original_header
 		);
 		assert!(chain.get_header_by_height(4).is_err());
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		// A returning supplier can reselect retained headers. If the body moves
 		// while a reset is being selected, its newer work remains the lower bound.
@@ -7251,227 +5153,10 @@ mod tests {
 				}
 			)
 			.is_err());
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 	}
 
-	// Interrupt at each durability boundary: before PMMR sync, after its rewind,
-	// and after the DB selector commit. Restart must follow the committed DB tip:
-	// restore the old suffix before commit, or keep the truncated tip after commit.
-	#[test]
-	fn reset_chain_head_headers_recover_each_commit_boundary() {
-		for stage in 0..3 {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 4);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			let genesis = chain.genesis.clone();
-			let first = chain.get_header_by_height(1).unwrap();
-			let target = chain.get_header_by_height(2).unwrap();
-			let target_tip = Tip::try_from_header(&target).unwrap();
-			chain
-				.reset_chain_head(&secp, &first, ChainHeadReset::Body)
-				.unwrap();
-			let body = chain.head().unwrap();
-			let original = chain.header_head().unwrap();
-			let operation =
-				prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessHeader)
-					.unwrap();
-			chain.store.set_pending_chain_operation(&operation).unwrap();
-			assert_eq!(
-				chain.store.pending_chain_operation().unwrap(),
-				Some(operation)
-			);
-			if stage >= 1 {
-				let mut pmmr = chain.header_pmmr.write();
-				let mut batch = chain.store.batch_write().unwrap();
-				txhashset::header_extending(&mut pmmr, &mut batch, |ext, _| ext.rewind(&target))
-					.unwrap();
-				if stage == 2 {
-					batch.save_header_head(&target_tip).unwrap();
-					batch.commit().unwrap();
-				}
-			}
-			drop(chain);
-			let restarted = init_chain(&secp, path, genesis);
-			let expected = if stage == 2 { target_tip } else { original };
-			assert_eq!(restarted.head().unwrap(), body);
-			assert_eq!(restarted.header_head().unwrap(), expected);
-			assert_eq!(
-				restarted.header_pmmr.read().head_hash().unwrap(),
-				expected.last_block_h
-			);
-			assert!(restarted.get_block_header(&original.last_block_h).is_ok());
-			assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-		}
-	}
-
-	// Restart an unconfirmed PIBD import after an interrupted header update. The
-	// shared reset must preserve the committed header tip even if its PMMR differs.
-	#[test]
-	fn reset_chain_head_headers_preserve_pibd_restart_policy() {
-		for committed in [false, true] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 5);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			let genesis = chain.genesis.clone();
-			let archive = chain.get_header_by_height(3).unwrap();
-			chain
-				.reset_chain_head(&secp, &archive, ChainHeadReset::Body)
-				.unwrap();
-			make_imported_archive(&chain, false);
-			let original = chain.header_head().unwrap();
-			let target = chain.head().unwrap();
-			let operation =
-				prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessHeader)
-					.unwrap();
-			chain.store.set_pending_chain_operation(&operation).unwrap();
-			{
-				let mut pmmr = chain.header_pmmr.write();
-				let mut batch = chain.store.batch_write().unwrap();
-				txhashset::header_extending(&mut pmmr, &mut batch, |ext, _| ext.rewind(&archive))
-					.unwrap();
-				if committed {
-					batch.save_header_head(&target).unwrap();
-					batch.commit().unwrap();
-				}
-			}
-			drop(chain);
-			let restarted = init_chain(&secp, path, genesis);
-			assert_eq!(restarted.head().unwrap().height, 0);
-			assert_eq!(
-				restarted.header_head().unwrap(),
-				if committed { target } else { original }
-			);
-			assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-		}
-	}
-
-	#[test]
-	fn pibd_generic_recovery_resets_import_without_archive_body() {
-		for kind in [
-			ChainOperationKind::ProcessBlock,
-			ChainOperationKind::ProcessHeader,
-			ChainOperationKind::SyncHeaders,
-			ChainOperationKind::ReadonlyPmmrDiscard,
-		] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let chain = mine_chain(dir.path().to_str().unwrap(), 3);
-			let headers = chain.header_head().unwrap();
-			make_imported_archive(&chain, false);
-			let operation = prepare_reconcile_heads_operation(&chain.store, kind).unwrap();
-			chain.store.set_pending_chain_operation(&operation).unwrap();
-			chain.requires_init_recovery.store(true, Ordering::SeqCst);
-			chain.ensure_chain_robust().unwrap();
-			assert_eq!(chain.head().unwrap().height, 0);
-			assert_eq!(chain.header_head().unwrap(), headers);
-			assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		}
-	}
-
-	#[test]
-	fn pibd_reset_recovery_keeps_retained_header_validation() {
-		for skip_validation in [false, true] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 3);
-			let genesis = chain.genesis.clone();
-			let archive = make_imported_archive(&chain, true);
-			let headers = chain.header_head().unwrap();
-			let mut header = chain.store.get_block_header(&headers.last_block_h).unwrap();
-			header.prev_root = Hash::from_vec(&[42; Hash::LEN]);
-			assert_eq!(header.hash(0).unwrap(), headers.last_block_h);
-			assert!(pow::verify_size(0, &header).is_err());
-			let batch = chain.store.batch_write().unwrap();
-			// Model an interrupted header operation with inconsistent persisted data.
-			batch
-				.db
-				.put_ser(&mwc_store::to_key(b'h', headers.last_block_h), &header)
-				.unwrap();
-			batch.commit().unwrap();
-			chain.requires_init_recovery.store(true, Ordering::SeqCst);
-			assert!(chain.ensure_chain_robust().is_err());
-			assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-			drop(chain);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			let error = match Chain::init(
-				&secp,
-				0,
-				path.to_owned(),
-				Arc::new(crate::types::NoopAdapter {}),
-				genesis,
-				pow::verify_size,
-				false,
-				HashSet::new(),
-				None,
-				None,
-				skip_validation,
-			) {
-				Ok(_) => panic!("PIBD reset skipped recovery validation of retained headers"),
-				Err(error) => error,
-			};
-			assert!(
-				matches!(error, Error::InvalidPersistedChainState(ref context)
-				if context.contains("failed PoW")),
-				"{:?}",
-				error
-			);
-			let store = ChainStore::new(0, path).unwrap();
-			assert_eq!(store.head().unwrap().last_block_h, archive);
-			assert_eq!(store.header_head().unwrap(), headers);
-			assert_eq!(
-				store.pending_chain_operation().unwrap(),
-				Some(PendingChainOperation::ResetToGenesis)
-			);
-		}
-	}
-
-	#[test]
-	fn pibd_interrupted_import_resets_before_missing_body_index_rebuild() {
-		let dir = mwc_crates::tempfile::tempdir().unwrap();
-		let path = dir.path().to_str().unwrap();
-		let chain = mine_chain(path, 3);
-		let genesis = chain.genesis.clone();
-		let headers = chain.header_head().unwrap();
-		make_imported_archive(&chain, false);
-		let batch = chain.store.batch_write().unwrap();
-		batch
-			.set_spent_commitment_record_index_complete(false)
-			.unwrap();
-		batch
-			.set_chain_marker(
-				store::ChainMarker::LastChainOperation,
-				&PendingChainOperation::PibdReset,
-			)
-			.unwrap();
-		batch.commit().unwrap();
-		drop(chain);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let restarted = Chain::init(
-			&secp,
-			0,
-			path.to_owned(),
-			Arc::new(crate::types::NoopAdapter {}),
-			genesis,
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		)
-		.unwrap();
-		assert_eq!(restarted.head().unwrap().height, 0);
-		assert_eq!(restarted.header_head().unwrap(), headers);
-		assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-		assert!(restarted
-			.store
-			.batch_read()
-			.unwrap()
-			.is_spent_commitment_record_index_complete()
-			.unwrap());
-	}
-
+	// Restart with a missing retained block or a body whose header was
+	// altered. Startup must report the error and leave both heads unchanged.
 	#[test]
 	fn pibd_restart_keeps_missing_retained_and_corrupt_body_errors() {
 		for corrupt_body in [false, true] {
@@ -7488,10 +5173,10 @@ mod tests {
 				// Bypass the writer's identity guard to model corrupt persisted data.
 				batch
 					.db
-					.put_ser_with_version(
-						&mwc_store::to_key(b'b', head.last_block_h),
+					.set(
+						mwc_store::Table::BLOCKS,
+						head.last_block_h.as_bytes(),
 						&block,
-						ProtocolVersion(3),
 					)
 					.unwrap();
 				batch.delete_body_tail().unwrap();
@@ -7526,10 +5211,9 @@ mod tests {
 				"{:?}",
 				error
 			);
-			let store = ChainStore::new(0, path).unwrap();
+			let store = ChainStateStore::new(0, path).unwrap();
 			assert_eq!(store.head().unwrap(), head);
 			assert_eq!(store.header_head().unwrap(), headers);
-			assert!(store.pending_chain_operation().unwrap().is_none());
 		}
 	}
 
@@ -7682,122 +5366,6 @@ mod tests {
 				.coinbase_opening,
 			block.coinbase_opening
 		);
-
-		// Model upgrading an old node that saved this activated block using the
-		// legacy representation. Normal init must reset body state, retain headers,
-		// and leave no incomplete body that can suppress subsequent downloads.
-		let mut legacy = Vec::new();
-		block
-			.write_legacy(&mut ser::BinWriter::new(
-				&mut legacy,
-				ProtocolVersion(3),
-				context_id,
-				true,
-			))
-			.unwrap();
-		let batch = restarted.store.batch_write().unwrap();
-		batch
-			.db
-			.put(&mwc_store::to_key(b'b', tip.last_block_h), &legacy)
-			.unwrap();
-		batch
-			.delete(&mwc_store::to_key(b'F', "coinbase_s2c_blocks_checked"))
-			.unwrap();
-		batch.commit().unwrap();
-		let genesis = restarted.genesis.clone();
-		drop(restarted);
-		let reset = Chain::init(
-			&secp,
-			context_id,
-			dir.path().to_str().unwrap().to_owned(),
-			Arc::new(RecordingAdapter::default()),
-			genesis,
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		)
-		.unwrap();
-		assert_eq!(reset.head().unwrap().height, 0);
-		assert_eq!(reset.header_head().unwrap(), headers);
-		assert!(!reset.store.block_exists(&tip.last_block_h).unwrap());
-		assert!(reset.store.pending_chain_operation().unwrap().is_none());
-	}
-
-	#[test]
-	fn startup_resets_unmarked_block_database_and_resumes_sync() {
-		for has_head in [true, false] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 2);
-			let genesis = chain.genesis.clone();
-			let tip = chain.head().unwrap();
-			let headers = chain.header_head().unwrap();
-			let block = chain.store.get_block(&tip.last_block_h).unwrap();
-			let batch = chain.store.batch_write().unwrap();
-			// Missing migration bookkeeping conservatively resets even current
-			// preactivation bodies. Keep the S2C check flag set to exercise that case.
-			batch
-				.delete(&mwc_store::to_key(b'F', "blocks_v3_migrated"))
-				.unwrap();
-			batch.set_spent_index_migrated(false).unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(false)
-				.unwrap();
-			if !has_head {
-				batch.delete(&[b'H']).unwrap();
-				batch
-					.db
-					.put(&mwc_store::to_key(b'b', tip.last_block_h), b"obsolete body")
-					.unwrap();
-			}
-			batch.commit().unwrap();
-			// Model stopping after the format check commits, before shared recovery.
-			chain.store.reset_legacy_blocks().unwrap();
-			assert!(chain.store.block_exists(&tip.last_block_h).unwrap());
-			assert_eq!(
-				chain.store.pending_chain_operation().unwrap(),
-				Some(PendingChainOperation::ResetToGenesis)
-			);
-			drop(chain);
-
-			let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			let reset = init_chain(&secp, path, genesis.clone());
-			assert_eq!(reset.head().unwrap().height, 0);
-			assert_eq!(reset.store.tail().unwrap(), reset.head().unwrap());
-			assert_eq!(reset.header_head().unwrap(), headers);
-			assert_eq!(
-				reset.txhashset.read().output_mmr_size(),
-				genesis.header.output_mmr_size
-			);
-			assert_eq!(
-				reset.txhashset.read().kernel_mmr_size(),
-				genesis.header.kernel_mmr_size
-			);
-			assert!(!reset.store.block_exists(&tip.last_block_h).unwrap());
-			assert!(reset.store.pending_chain_operation().unwrap().is_none());
-			assert!(reset
-				.store
-				.batch_read()
-				.unwrap()
-				.is_blocks_v3_migrated()
-				.unwrap());
-
-			// Normal body sync can refill the retained header chain. The upgrade
-			// flags must prevent another reset at the following startup.
-			reset
-				.process_block(&mut secp, block, Options::NONE, HashSet::new())
-				.unwrap();
-			assert_eq!(reset.head().unwrap(), tip);
-			drop(reset);
-			let restarted = init_chain(&secp, path, genesis);
-			assert_eq!(restarted.head().unwrap(), tip);
-			assert_eq!(restarted.header_head().unwrap(), headers);
-			assert!(restarted.store.block_exists(&tip.last_block_h).unwrap());
-			restarted.validate(&secp, false).unwrap();
-		}
 	}
 
 	#[test]
@@ -7820,7 +5388,7 @@ mod tests {
 		assert_eq!(chain.head().unwrap(), genesis);
 		assert_eq!(chain.tail().unwrap(), genesis);
 		assert_eq!(chain.header_head().unwrap(), genesis);
-		assert_eq!(chain.header_pmmr.read().size, 1);
+		assert_eq!(chain.header_pmmr.read().size().unwrap(), 1);
 		assert_eq!(
 			chain.get_block_header(&genesis.last_block_h).unwrap(),
 			chain.genesis()
@@ -7833,7 +5401,7 @@ mod tests {
 				.unwrap_err()
 				.store_error_is_not_found());
 		}
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
+
 		chain.validate(&secp, false).unwrap();
 		chain
 			.process_block(&mut secp, first.clone(), Options::NONE, HashSet::new())
@@ -7843,89 +5411,6 @@ mod tests {
 			Tip::try_from_header(&first.header).unwrap()
 		);
 		assert_eq!(chain.header_head().unwrap(), chain.head().unwrap());
-	}
-
-	#[test]
-	fn pibd_reset_both_recovers_each_commit_boundary() {
-		// Stop after the marker, header PMMR sync, header-head commit, body
-		// rebuild, or header cleanup. Every restart must finish the full reset.
-		for stage in 0..5 {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 3);
-			let genesis = chain.genesis.clone();
-			let genesis_tip = Tip::try_from_header(&genesis.header).unwrap();
-			let old_tip = chain.header_head().unwrap();
-			let first_header = chain.get_header_by_height(1).unwrap();
-			let first = chain.get_block_for_header(&first_header).unwrap();
-			let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			chain
-				.store
-				.set_pending_chain_operation(&PendingChainOperation::PibdResetBoth)
-				.unwrap();
-			{
-				let mut header_pmmr = chain.header_pmmr.write();
-				let mut txhashset = chain.txhashset.write();
-				if stage >= 1 {
-					let mut batch = chain.store.batch_write().unwrap();
-					txhashset::header_extending_with_explicit_head(
-						&mut header_pmmr,
-						&mut batch,
-						genesis_tip,
-						|ext, batch| {
-							ext.rewind(&genesis.header)?;
-							batch.save_header_head(&genesis_tip)?;
-							Ok(())
-						},
-					)
-					.unwrap();
-					// At stage 1 the PMMR is durable, but drop the uncommitted DB selector.
-					if stage >= 2 {
-						batch.commit().unwrap();
-					}
-				}
-				if stage >= 3 {
-					reset_chain_head_to_genesis_state(
-						&genesis,
-						&chain.store,
-						&mut header_pmmr,
-						&mut txhashset,
-						&secp,
-						pow::verify_size,
-						None,
-						false,
-					)
-					.unwrap();
-				}
-				if stage == 4 {
-					let batch = chain.store.batch_write().unwrap();
-					batch
-						.clear_header_data_except_genesis(&genesis_tip.last_block_h)
-						.unwrap();
-					batch.commit().unwrap();
-				}
-			}
-			drop(chain);
-			let restarted = init_chain(&secp, path, genesis);
-			assert_eq!(restarted.head().unwrap(), genesis_tip, "stage {}", stage);
-			assert_eq!(restarted.tail().unwrap(), genesis_tip);
-			assert_eq!(restarted.header_head().unwrap(), genesis_tip);
-			assert_eq!(restarted.header_pmmr.read().size, 1);
-			assert!(restarted
-				.get_block_header(&old_tip.last_block_h)
-				.unwrap_err()
-				.is_not_found());
-			assert!(!restarted.block_exists(&old_tip.last_block_h).unwrap());
-			assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-			restarted.validate(&secp, false).unwrap();
-			restarted
-				.process_block(&mut secp, first.clone(), Options::NONE, HashSet::new())
-				.unwrap();
-			assert_eq!(
-				restarted.head().unwrap(),
-				Tip::try_from_header(&first.header).unwrap()
-			);
-		}
 	}
 
 	#[test]
@@ -7970,10 +5455,9 @@ mod tests {
 			assert!(!chain.store.block_exists(&first_hash).unwrap());
 			assert!(!chain.store.block_exists(&tip.last_block_h).unwrap());
 			assert!(chain.store.get_block_sums(&first_hash).is_err());
-			assert!(chain.store.pending_chain_operation().unwrap().is_none());
+
 			{
 				let batch = chain.store.batch_read().unwrap();
-				assert!(batch.is_spent_index_migrated().unwrap());
 				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
 				assert!(batch.is_output_pos_index_complete().unwrap());
 				assert!(batch.is_kernel_pos_index_complete().unwrap());
@@ -7989,34 +5473,16 @@ mod tests {
 				.unwrap();
 			assert_eq!(chain.head().unwrap().last_block_h, first_hash);
 
-			// Leave the existing marker after the reset's state/index work to model
-			// an interruption before marker removal. Startup must repeat it safely.
-			let operation = if pibd {
-				PendingChainOperation::PibdReset
+			if pibd {
+				chain.reset_pibd_chain(PibdResetMode::Body).unwrap();
 			} else {
-				PendingChainOperation::ResetToGenesis
-			};
-			chain.store.set_pending_chain_operation(&operation).unwrap();
-			{
-				let mut header_pmmr = chain.header_pmmr.write();
-				let mut txhashset = chain.txhashset.write();
-				reset_chain_head_to_genesis_state(
-					&genesis,
-					&chain.store,
-					&mut header_pmmr,
-					&mut txhashset,
-					&secp,
-					pow::verify_size,
-					None,
-					!pibd,
-				)
-				.unwrap();
+				chain.reset_chain_head_to_genesis().unwrap();
 			}
 			drop(chain);
 			let restarted = init_chain(&secp, path, genesis);
 			assert_eq!(restarted.head().unwrap().height, 0);
 			assert_eq!(restarted.header_head().unwrap(), headers);
-			assert!(restarted.store.pending_chain_operation().unwrap().is_none());
+
 			for block in [first, second] {
 				restarted
 					.process_block(&mut secp, block, Options::NONE, HashSet::new())
@@ -8079,16 +5545,6 @@ mod tests {
 		clean_output_dir(&chain_dir);
 	}
 
-	fn assert_committed_recovery_failure(err: &Error, expected_context: &str) {
-		assert!(!err.is_bad_data(), "{:?}", err);
-		assert!(err.requires_chain_recovery(), "{:?}", err);
-		assert!(matches!(
-			err,
-			Error::CommittedRecoveryFailed { context, source }
-				if context == expected_context && matches!(source.as_ref(), Error::InvalidRoot(_))
-		));
-	}
-
 	#[test]
 	fn output_read_snapshot_holds_chain_state_and_returns_matching_proof() {
 		let chain_dir = format!("target/output_read_snapshot_{}", std::process::id());
@@ -8099,18 +5555,18 @@ mod tests {
 			assert!(chain.header_pmmr.try_write().is_none());
 			assert!(chain.txhashset.try_write().is_none());
 
-			let header = snapshot.get_header_by_height(0)?;
+			let header = snapshot.get_header_by_height_in_batch(0)?;
 			let header_hash = header.hash(snapshot.get_context_id())?;
-			assert_eq!(snapshot.get_block_header(&header_hash)?, header);
-			let block = snapshot.get_block_for_header(&header)?;
+			assert_eq!(snapshot.get_block_header_in_batch(&header_hash)?, header);
+			let block = snapshot.get_block_for_header_in_batch(&header)?;
 			let output = block.outputs().first().expect("genesis output");
 			let (last_index, highest_index, outputs) =
-				snapshot.unspent_outputs_by_pmmr_index(1, 10_000, None)?;
+				snapshot.unspent_outputs_by_pmmr_index_in_batch(1, 10_000, None)?;
 			assert_eq!(last_index, header.output_mmr_size);
 			assert_eq!(highest_index, header.output_mmr_size);
 			assert!(outputs.contains(output));
 			let (stored_output, stored_pos) = snapshot
-				.get_unspent_output_position(output.commitment())?
+				.get_unspent_output_position_in_batch(output.commitment())?
 				.expect("unspent genesis output position");
 			assert!(ser::hashes_equal(
 				snapshot.get_context_id(),
@@ -8118,13 +5574,13 @@ mod tests {
 				&output.identifier()
 			)?);
 			let (legacy_pos0, legacy_proof) =
-				snapshot.get_output_pos_and_merkle_proof(output.commitment())?;
+				snapshot.get_output_pos_and_merkle_proof_in_batch(output.commitment())?;
 			assert_eq!(
 				legacy_pos0,
 				stored_pos.pos.checked_sub(1).expect("one-based position")
 			);
 			assert_eq!(legacy_proof.mmr_size, header.output_mmr_size);
-			let (pos, proof) = snapshot.get_output_status(&output.identifier(), true)?;
+			let (pos, proof) = snapshot.get_output_status_in_batch(&output.identifier(), true)?;
 			let pos0 = pos
 				.expect("unspent genesis output")
 				.pos
@@ -8165,7 +5621,7 @@ mod tests {
 
 		let writer_store = chain.store.clone();
 		let result: Result<(), Error> = chain.with_output_read_snapshot(|snapshot| {
-			// Model a cache-only repair committing after this snapshot's LMDB read
+			// Model a cache-only repair committing after this snapshot's MDBX read
 			// transaction began. PMMR read locks intentionally do not block it.
 			let writer_store = writer_store.clone();
 			std::thread::spawn(move || {
@@ -8185,9 +5641,22 @@ mod tests {
 			.unwrap();
 
 			let (_, observed_pos) = snapshot
-				.get_unspent_output_position(commit)?
+				.get_unspent_output_position_in_batch(commit)?
 				.expect("snapshot retains its original output position");
 			assert_eq!(observed_pos, expected_pos);
+			let (output, _, proof_pos, proof) = snapshot
+				.get_unspent_output_in_batch(commit, true)?
+				.expect("snapshot retains the original output");
+			assert_eq!(proof_pos, expected_pos);
+			proof
+				.expect("genesis coinbase proof")
+				.verify(
+					snapshot.get_context_id(),
+					chain.genesis.header.output_root,
+					&output.identifier(),
+					expected_pos.pos.checked_sub(1).expect("one-based position"),
+				)
+				.unwrap();
 			Ok(())
 		});
 
@@ -8202,15 +5671,17 @@ mod tests {
 		clean_output_dir(&chain_dir);
 	}
 
+	// Redirect the genesis leaf to a different stored header while keeping
+	// the original leaf hash. The snapshot must reject the mismatched header.
 	#[test]
 	fn output_read_snapshot_rejects_header_pmmr_hash_data_split() {
 		let chain_dir = format!(
 			"target/output_read_snapshot_header_split_{}",
 			std::process::id()
 		);
-		let corrupt_header_dir = format!("{}_corrupt_header", chain_dir);
+
 		clean_output_dir(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
+
 		let chain = mine_chain(&chain_dir, 1);
 
 		let canonical = chain.genesis.header.clone();
@@ -8223,16 +5694,25 @@ mod tests {
 			batch.commit().unwrap();
 		}
 
-		// The data file redirects height zero to `redirected`, while the hash
-		// file retains the indexed leaf hash for the canonical header.
-		let mut corrupt_header_pmmr = recovery_header_pmmr(&corrupt_header_dir);
-		let canonical_leaf_hash = canonical.hash_with_index(0, 0).unwrap();
-		corrupt_header_pmmr
-			.backend
-			.append(&redirected, &[canonical_leaf_hash])
-			.unwrap();
-		corrupt_header_pmmr.backend.sync().unwrap();
-		corrupt_header_pmmr.size = 1;
+		// The data table redirects height zero to `redirected`, while the hash
+		// table retains the indexed leaf hash for the canonical header.
+		let corrupt_header_pmmr = HeaderPMMR::new(&chain.store);
+		{
+			let tx = chain.store.batch_write().unwrap();
+			let mut corrupt_header_pmmr = HeaderPMMR::from_batch(&tx).unwrap();
+			corrupt_header_pmmr
+				.backend
+				.rewind(0, &Bitmap::new())
+				.unwrap();
+
+			let canonical_leaf_hash = canonical.hash_with_index(0, 0).unwrap();
+			corrupt_header_pmmr
+				.backend
+				.append(&redirected, &[canonical_leaf_hash])
+				.unwrap();
+
+			tx.commit().unwrap();
+		}
 		assert_eq!(
 			corrupt_header_pmmr.get_header_hash_by_height(0).unwrap(),
 			redirected_hash
@@ -8244,9 +5724,9 @@ mod tests {
 			chain: &chain,
 			header_pmmr: &corrupt_header_pmmr,
 			txhashset: &txhashset,
-			batch,
+			batch: &batch,
 		};
-		let err = snapshot.get_header_by_height(0).unwrap_err();
+		let err = snapshot.get_header_by_height_in_batch(0).unwrap_err();
 		assert!(matches!(
 			err,
 			Error::InvalidPersistedChainState(msg)
@@ -8254,11 +5734,11 @@ mod tests {
 		));
 
 		drop(snapshot);
+		drop(batch);
 		drop(txhashset);
 		drop(corrupt_header_pmmr);
 		drop(chain);
 		clean_output_dir(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
 	}
 
 	#[test]
@@ -8306,7 +5786,7 @@ mod tests {
 		let err = chain.get_block_for_header(&header).unwrap_err();
 		assert!(matches!(
 			err,
-			Error::StoreErr(NotFoundErr(_), context)
+			Error::StoreErr(mwc_store::Error::NotFoundErr(_), context)
 				if context.contains("chain get block for header load header")
 		));
 
@@ -8356,7 +5836,7 @@ mod tests {
 	}
 
 	#[test]
-	fn block_series_rolls_back_bad_child_and_recovers_commit_marker() {
+	fn block_series_rolls_back_bad_child_and_retries() {
 		let source_dir = mwc_crates::tempfile::tempdir().unwrap();
 		let target_dir = mwc_crates::tempfile::tempdir().unwrap();
 		let source = mine_chain(source_dir.path().to_str().unwrap(), 3);
@@ -8387,16 +5867,12 @@ mod tests {
 			assert!(!chain.block_exists(&block.hash(0).unwrap()).unwrap());
 		}
 
-		chain
-			.fail_next_process_block_marker_clear
-			.store(true, Ordering::SeqCst);
 		let tip = chain
 			.process_blocks(&mut secp, &blocks, Options::NONE, HashSet::new())
 			.unwrap()
 			.unwrap();
 		assert_eq!(tip.height, 2);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
+
 		let accepted = adapter.accepted.read();
 		assert_eq!(accepted.len(), 2);
 		for (entry, block) in accepted.iter().zip(&blocks) {
@@ -8404,60 +5880,6 @@ mod tests {
 			assert!(entry.1.is_next());
 		}
 		chain.validate(&secp, false).unwrap();
-	}
-
-	#[test]
-	fn single_block_marker_clear_failure_preserves_acceptance() {
-		let source_dir = format!(
-			"target/single_block_marker_clear_source_{}",
-			std::process::id()
-		);
-		let target_dir = format!(
-			"target/single_block_marker_clear_target_{}",
-			std::process::id()
-		);
-		clean_output_dir(&source_dir);
-		clean_output_dir(&target_dir);
-
-		let source = mine_chain(&source_dir, 2);
-		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let header = source.get_header_by_height(1).unwrap();
-		let block_hash = header.hash(0).unwrap();
-		let block = source.get_block_for_header(&header).unwrap();
-		let adapter = Arc::new(RecordingAdapter::default());
-		let chain = init_chain_with_recording_adapter(
-			&target_dir,
-			&secp,
-			source.genesis.clone(),
-			adapter.clone(),
-		);
-
-		chain
-			.fail_next_process_block_marker_clear
-			.store(true, Ordering::SeqCst);
-		let tip = chain
-			.process_block(&mut secp, block.clone(), Options::SKIP_POW, HashSet::new())
-			.unwrap()
-			.unwrap();
-
-		assert_eq!(tip.height, 1);
-		assert_eq!(tip.last_block_h, block_hash);
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		let accepted = adapter.accepted.read();
-		assert_eq!(accepted.len(), 1);
-		assert_eq!(accepted[0].0, block_hash);
-		assert!(accepted[0].1.is_next());
-		drop(accepted);
-
-		let retry = chain.process_block(&mut secp, block, Options::SKIP_POW, HashSet::new());
-		assert!(matches!(retry, Err(ref e) if e.is_known_block()));
-		assert_eq!(adapter.accepted.read().len(), 1);
-
-		drop(chain);
-		drop(source);
-		clean_output_dir(&target_dir);
-		clean_output_dir(&source_dir);
 	}
 
 	#[test]
@@ -8810,222 +6232,6 @@ mod tests {
 	}
 
 	#[test]
-	fn committed_single_block_recovery_failure_stays_non_bad_data() {
-		let source_dir = format!(
-			"target/committed_single_recovery_source_{}",
-			std::process::id()
-		);
-		let target_dir = format!(
-			"target/committed_single_recovery_target_{}",
-			std::process::id()
-		);
-		clean_output_dir(&source_dir);
-		clean_output_dir(&target_dir);
-
-		let source = mine_chain(&source_dir, 2);
-		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let header = source.get_header_by_height(1).unwrap();
-		let block_hash = header.hash(0).unwrap();
-		let block = source.get_block_for_header(&header).unwrap();
-		let adapter = Arc::new(RecordingAdapter::default());
-		let chain = init_chain_with_recording_adapter(
-			&target_dir,
-			&secp,
-			source.genesis.clone(),
-			adapter.clone(),
-		);
-
-		chain
-			.fail_next_process_block_marker_clear
-			.store(true, Ordering::SeqCst);
-		chain
-			.fail_next_committed_recovery_with_bad_data
-			.store(true, Ordering::SeqCst);
-		let err = chain
-			.process_block(
-				&mut secp,
-				block,
-				Options::SKIP_POW,
-				std::iter::once("single-source-peer".to_owned()).collect(),
-			)
-			.unwrap_err();
-
-		assert_committed_recovery_failure(&err, "process_block_single committed marker cleanup");
-		assert_eq!(chain.store.head().unwrap().last_block_h, block_hash);
-		assert!(chain.store.pending_chain_operation().unwrap().is_some());
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(adapter.accepted.read().is_empty());
-		assert!(adapter.rejected.read().is_empty());
-		let reported = adapter.reported.read();
-		assert_eq!(reported.len(), 1);
-		assert_eq!(reported[0].0.hash(0).unwrap(), block_hash);
-		assert!(
-			!reported[0].2,
-			"local recovery failure must only release the request"
-		);
-		drop(reported);
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-
-		drop(chain);
-		drop(source);
-		clean_output_dir(&target_dir);
-		clean_output_dir(&source_dir);
-	}
-
-	#[test]
-	fn committed_header_recovery_failure_does_not_reject_source_peer() {
-		let source_dir = format!(
-			"target/committed_header_recovery_source_{}",
-			std::process::id()
-		);
-		let target_dir = format!(
-			"target/committed_header_recovery_target_{}",
-			std::process::id()
-		);
-		clean_output_dir(&source_dir);
-		clean_output_dir(&target_dir);
-
-		let source = mine_chain(&source_dir, 2);
-		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let header = source.get_header_by_height(1).unwrap();
-		let block_hash = header.hash(0).unwrap();
-		let block = source.get_block_for_header(&header).unwrap();
-		let adapter = Arc::new(RecordingAdapter::default());
-		let chain = init_chain_with_recording_adapter(
-			&target_dir,
-			&secp,
-			source.genesis.clone(),
-			adapter.clone(),
-		);
-
-		chain
-			.fail_next_process_block_header_marker_clear
-			.store(true, Ordering::SeqCst);
-		chain
-			.fail_next_committed_recovery_with_bad_data
-			.store(true, Ordering::SeqCst);
-		let err = chain
-			.process_block(
-				&mut secp,
-				block,
-				Options::SKIP_POW,
-				std::iter::once("header-source-peer".to_owned()).collect(),
-			)
-			.unwrap_err();
-
-		assert_committed_recovery_failure(&err, "process_block_header committed marker cleanup");
-		assert_eq!(chain.store.header_head().unwrap().last_block_h, block_hash);
-		assert_eq!(chain.store.head().unwrap().height, 0);
-		assert!(chain.store.pending_chain_operation().unwrap().is_some());
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(adapter.accepted.read().is_empty());
-		assert!(adapter.rejected.read().is_empty());
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-
-		drop(chain);
-		drop(source);
-		clean_output_dir(&target_dir);
-		clean_output_dir(&source_dir);
-	}
-
-	#[test]
-	fn redelivered_child_header_recovery_failure_is_propagated() {
-		let source_dir = format!("target/child_header_recovery_source_{}", std::process::id());
-		let target_dir = format!("target/child_header_recovery_target_{}", std::process::id());
-		clean_output_dir(&source_dir);
-		clean_output_dir(&target_dir);
-
-		let source = mine_chain(&source_dir, 3);
-		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let header_one = source.get_header_by_height(1).unwrap();
-		let header_two = source.get_header_by_height(2).unwrap();
-		let block_one = source.get_block_for_header(&header_one).unwrap();
-		let block_two = source.get_block_for_header(&header_two).unwrap();
-		let block_two_hash = block_two.hash(0).unwrap();
-		let adapter = Arc::new(RecordingAdapter::default());
-		let chain = init_chain_with_recording_adapter(
-			&target_dir,
-			&secp,
-			source.genesis.clone(),
-			adapter.clone(),
-		);
-
-		// The child header is valid, but the body must be discarded while its
-		// full parent is unavailable.
-		chain
-			.process_block_header(&header_one, Options::SKIP_POW)
-			.unwrap();
-		chain
-			.process_block_header(&header_two, Options::SKIP_POW)
-			.unwrap();
-		let child_result = chain.process_block(
-			&mut secp,
-			block_two.clone(),
-			Options::SKIP_POW,
-			std::iter::once("child-source-peer".to_owned()).collect(),
-		);
-		assert!(matches!(child_result, Err(Error::Orphan(_))));
-		assert!(!chain.block_exists(&block_two_hash).unwrap());
-
-		// Rewind the headers and accept only the parent. Explicitly redelivering
-		// the child must reapply its header and propagate a local recovery failure.
-		chain
-			.reset_chain_head(&secp, &source.genesis.header, ChainHeadReset::Both)
-			.unwrap();
-		chain
-			.process_block_header(&header_one, Options::SKIP_POW)
-			.unwrap();
-
-		chain
-			.process_block(&mut secp, block_one, Options::SKIP_POW, HashSet::new())
-			.unwrap();
-
-		chain
-			.fail_next_process_block_header_marker_clear
-			.store(true, Ordering::SeqCst);
-		chain
-			.fail_next_committed_recovery_with_bad_data
-			.store(true, Ordering::SeqCst);
-		let err = chain
-			.process_block(
-				&mut secp,
-				block_two,
-				Options::SKIP_POW,
-				HashSet::from(["child-source-peer".to_owned()]),
-			)
-			.unwrap_err();
-
-		assert_committed_recovery_failure(&err, "process_block_header committed marker cleanup");
-		assert_eq!(chain.store.head().unwrap().height, 1);
-		assert_eq!(
-			chain.store.header_head().unwrap().last_block_h,
-			block_two_hash
-		);
-		assert!(chain.store.pending_chain_operation().unwrap().is_some());
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(!chain.store.block_exists(&block_two_hash).unwrap());
-		assert_eq!(adapter.accepted.read().len(), 1);
-		assert!(adapter.rejected.read().is_empty());
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-
-		drop(chain);
-		drop(source);
-		clean_output_dir(&target_dir);
-		clean_output_dir(&source_dir);
-	}
-
-	// Early children are discarded. Accepting the parent must apply only that
-	// block; explicitly redelivering each child then advances the chain in order.
-	#[test]
 	fn missing_parent_blocks_require_redelivery_in_order() {
 		let source_dir = mwc_crates::tempfile::tempdir().unwrap();
 		let target_dir = mwc_crates::tempfile::tempdir().unwrap();
@@ -9091,8 +6297,8 @@ mod tests {
 		// Protocol v3+ full-data serialization normalizes both inputs to the
 		// same commit-only representation, despite their different features.
 		assert_eq!(
-			ser::ser_vec(0, &plain, ProtocolVersion::local(), true).unwrap(),
-			ser::ser_vec(0, &coinbase, ProtocolVersion::local(), true).unwrap()
+			ser::serialize_network_vec(0, &plain, ProtocolVersion::local(), true).unwrap(),
+			ser::serialize_network_vec(0, &coinbase, ProtocolVersion::local(), true).unwrap()
 		);
 		assert!(blocks_equal_as_v3(0, &plain, &coinbase).unwrap());
 
@@ -9101,8 +6307,8 @@ mod tests {
 			test_input(OutputFeatures::Plain).commitment(),
 		)]);
 		assert_eq!(
-			ser::ser_vec(0, &plain, ProtocolVersion::local(), true).unwrap(),
-			ser::ser_vec(0, &commit_only, ProtocolVersion::local(), true).unwrap()
+			ser::serialize_network_vec(0, &plain, ProtocolVersion::local(), true).unwrap(),
+			ser::serialize_network_vec(0, &commit_only, ProtocolVersion::local(), true).unwrap()
 		);
 		assert!(blocks_equal_as_v3(0, &plain, &commit_only).unwrap());
 
@@ -9138,7 +6344,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 
 		let mut header = BlockHeader::default(0);
 		header.pow.total_difficulty = mwc_core::pow::Difficulty::from_num(10);
@@ -9230,172 +6436,14 @@ mod tests {
 			let mut ctx = chain
 				.new_ctx(Options::SKIP_POW, batch, &mut header_pmmr, &mut txhashset)
 				.unwrap();
-			let mut state_may_have_changed = false;
-			let err = pipe::process_block_header(
-				context_id,
-				&known_block.header,
-				&mut ctx,
-				&mut state_may_have_changed,
-			)
-			.unwrap_err();
-			assert!(!state_may_have_changed);
+			let err =
+				pipe::process_block_header_in_batch(context_id, &known_block.header, &mut ctx)
+					.unwrap_err();
 			err
 		};
 		assert!(matches!(pipe_err, Error::InvalidHash));
 
 		pipe::release_context_data(context_id);
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn pending_chain_operation_guard_marks_recovery_during_unwind() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/pending_chain_operation_unwind_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-			.unwrap();
-
-		let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			let _header_pmmr = chain.header_pmmr.write();
-			let _txhashset = chain.txhashset.write();
-			let _marker_guard = chain.set_pending_chain_operation_checked(&op).unwrap();
-			panic!("forced unwind after installing pending-operation marker");
-		}));
-
-		assert!(result.is_err());
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(chain.store.pending_chain_operation().unwrap(), Some(op));
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn unreadable_readonly_pmmr_marker_latches_recovery() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/unreadable_readonly_pmmr_marker_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-
-		// Corrupt the durable marker version so reading PendingChainOperation fails.
-		let batch = chain.store.batch_write().unwrap();
-		batch
-			.db
-			.put(&mwc_store::to_key(b'O', "last_chain_operation"), &[u8::MAX])
-			.unwrap();
-		batch.commit().unwrap();
-
-		let mut operation_ran = false;
-		{
-			let _header_pmmr = chain.header_pmmr.write();
-			let _txhashset = chain.txhashset.write();
-			let result =
-				chain.with_locked_readonly_pmmr_discard_marker("unreadable_marker_test", || {
-					operation_ran = true;
-					Ok(())
-				});
-			assert!(result.is_err());
-		}
-
-		assert!(!operation_ran);
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().is_err());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn existing_marker_aborts_readonly_pmmr_operation() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/existing_readonly_pmmr_marker_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let stale_op =
-			prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-				.unwrap();
-		chain.store.set_pending_chain_operation(&stale_op).unwrap();
-
-		let mut operation_ran = false;
-		{
-			let _header_pmmr = chain.header_pmmr.write();
-			let _txhashset = chain.txhashset.write();
-			let result =
-				chain.with_locked_readonly_pmmr_discard_marker("existing_marker_test", || {
-					operation_ran = true;
-					Ok(())
-				});
-			assert!(matches!(
-				result,
-				Err(Error::Other(ref msg))
-					if msg == "pending chain operation requires chain init recovery"
-			));
-		}
-
-		assert!(!operation_ran);
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(stale_op)
-		);
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_segmenter_defers_recovery_to_public_caller() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_segmenter_rechecks_recovery_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-
-		let result = chain.init_segmenter(&chain.genesis());
-		assert!(matches!(
-			result,
-			Err(Error::Other(ref message))
-				if message == "pending chain operation requires chain init recovery"
-		));
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		// Public segment preparation owns recovery and selects a fresh archive.
-		let segmenter = chain.segmenter().unwrap();
-		assert!(segmenter.is_current());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
@@ -9445,8 +6493,6 @@ mod tests {
 			Error::ChainInSyncing(ref msg)
 				if msg.contains(&format!("current archive height {}", canonical_archive_height))
 		));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		// The public selector must also use the canonicalized height so callers
 		// propose the candidate that init_segmenter will accept.
@@ -9457,166 +6503,6 @@ mod tests {
 		let segmenter = chain.segmenter().unwrap();
 		assert_eq!(segmenter.header(), &canonical_archive_header);
 		assert!(segmenter.is_current());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn coinbase_template_defers_recovery_to_mining_retry() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let directory = mwc_crates::tempfile::tempdir().unwrap();
-		let chain = init_automated_test_chain(directory.path().to_str().unwrap(), &secp);
-		let parent = chain.head_header().unwrap();
-		let body = TransactionBody::empty();
-		let expected = chain
-			.coinbase_binding_for_template(&secp, &parent, &body)
-			.unwrap();
-		let pending =
-			prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-				.unwrap();
-		chain.store.set_pending_chain_operation(&pending).unwrap();
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-
-		let error = chain
-			.coinbase_binding_for_template(&secp, &parent, &body)
-			.unwrap_err();
-		assert!(matches!(&error, Error::Other(message)
-			if message == "pending chain operation requires chain init recovery"));
-		assert!(!error.is_bad_data());
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(pending)
-		);
-
-		// Each mining attempt starts with head_header(), which performs recovery.
-		let parent = chain.head_header().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		let actual = chain
-			.coinbase_binding_for_template(&secp, &parent, &body)
-			.unwrap();
-		assert_eq!(actual, expected);
-		assert_eq!(chain.head_header().unwrap(), parent);
-	}
-
-	#[test]
-	fn readonly_pmmr_helper_rejects_latched_recovery() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/readonly_pmmr_helper_rejects_recovery_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-
-		let mut operation_ran = false;
-		{
-			let _header_pmmr = chain.header_pmmr.write();
-			let _txhashset = chain.txhashset.write();
-			let result =
-				chain.with_locked_readonly_pmmr_discard_marker("latched_recovery_test", || {
-					operation_ran = true;
-					Ok(())
-				});
-			assert!(matches!(
-				result,
-				Err(Error::Other(ref msg))
-					if msg == "pending chain operation requires chain init recovery"
-			));
-		}
-
-		assert!(!operation_ran);
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn readonly_pmmr_success_is_rejected_if_recovery_latches_during_operation() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/readonly_pmmr_success_recovery_gate_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-
-		let result = {
-			let _header_pmmr = chain.header_pmmr.write();
-			let _txhashset = chain.txhashset.write();
-			chain.with_locked_readonly_pmmr_discard_marker("success_recovery_gate_test", || {
-				chain.requires_init_recovery.store(true, Ordering::SeqCst);
-				Ok(42_u64)
-			})
-		};
-
-		assert!(matches!(
-			result,
-			Err(Error::Other(ref msg))
-				if msg == "pending chain operation requires chain init recovery"
-		));
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		let marker = chain.store.pending_chain_operation().unwrap().unwrap();
-		assert_eq!(marker.kind(), ChainOperationKind::ReadonlyPmmrDiscard);
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn recovery_invalidates_cached_and_cloned_segmenters() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/recovery_invalidates_segmenters_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-
-		let old_segmenter = chain.segmenter().unwrap();
-		assert!(old_segmenter.is_current());
-		assert!(old_segmenter.bitmap_root().is_ok());
-		let generation_before = chain.pibd_state_generation.load(Ordering::SeqCst);
-
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-
-		assert!(!old_segmenter.is_current());
-		assert!(old_segmenter.bitmap_root().is_err());
-		chain.ensure_chain_robust().unwrap();
-		assert_eq!(
-			chain.pibd_state_generation.load(Ordering::SeqCst),
-			generation_before + 1
-		);
-		assert!(!old_segmenter.is_current());
-		assert!(old_segmenter.bitmap_root().is_err());
-
-		let fresh_segmenter = chain.segmenter().unwrap();
-		assert!(fresh_segmenter.is_current());
-		assert!(fresh_segmenter.bitmap_root().is_ok());
-		assert!(chain.pibd_segmenter.read().as_ref().unwrap().is_current());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -9636,22 +6522,16 @@ mod tests {
 		let old_segmenter = chain.segmenter().unwrap();
 		assert!(old_segmenter.is_current());
 
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
 		chain
 			.pibd_state_generation
 			.store(u64::MAX, Ordering::SeqCst);
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
 
-		let err = chain.ensure_chain_robust().unwrap_err();
+		let err = chain.reset_chain_head_to_genesis().unwrap_err();
 		assert!(matches!(
 			err,
 			Error::DataOverflow(ref msg) if msg.contains("PIBD state generation exhausted")
 		));
 		assert_eq!(chain.pibd_state_generation.load(Ordering::SeqCst), u64::MAX);
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(chain.store.pending_chain_operation().unwrap(), Some(op));
 		assert!(!old_segmenter.is_current());
 		assert!(old_segmenter.bitmap_root().is_err());
 
@@ -9675,7 +6555,7 @@ mod tests {
 		let denied_parent_hash = denied_parent.hash(0).unwrap();
 		let rewind_target = chain.get_header_by_height(1).unwrap();
 		let rewind_target_tip = Tip::try_from_header(&rewind_target).unwrap();
-		let detached_child = recovery_test_header(3, denied_parent_hash, 901);
+		let detached_child = test_header(3, denied_parent_hash, 901);
 		let detached_child_hash = detached_child.hash(0).unwrap();
 		assert_ne!(
 			detached_child_hash,
@@ -9712,7 +6592,6 @@ mod tests {
 			.unwrap();
 		assert_eq!(chain.head().unwrap(), rewind_target_tip);
 		assert_eq!(chain.header_head().unwrap(), rewind_target_tip);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -9746,19 +6625,18 @@ mod tests {
 			.unwrap_err();
 		assert!(matches!(
 			err,
-			Error::StoreErr(NotFoundErr(_), ref context)
+			Error::StoreErr(mwc_store::Error::NotFoundErr(_), ref context)
 				if context.contains("rewind_bad_block ancestry")
 		));
 		assert_eq!(chain.head().unwrap(), body_head_before);
 		assert_eq!(chain.header_head().unwrap(), header_head_before);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
 	#[test]
-	fn rewind_bad_block_rejects_missing_retained_target_before_marker() {
+	fn rewind_bad_block_rejects_missing_retained_target_before_mutation() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
@@ -9783,7 +6661,10 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			batch.save_body_tail(&body_tail).unwrap();
-			batch.delete(&mwc_store::to_key(b'b', target_hash)).unwrap();
+			batch
+				.db
+				.delete(mwc_store::Table::BLOCKS, target_hash.as_bytes())
+				.unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -9792,7 +6673,7 @@ mod tests {
 			.unwrap_err();
 		assert!(matches!(
 			err,
-			Error::StoreErr(NotFoundErr(_), ref context)
+			Error::StoreErr(mwc_store::Error::NotFoundErr(_), ref context)
 				if context.contains("rewind_bad_block body target preflight load full block")
 		));
 		assert_eq!(chain.head().unwrap(), body_head_before);
@@ -9801,15 +6682,13 @@ mod tests {
 		assert_eq!(chain.get_block_header(&target_hash).unwrap(), target_header);
 		assert!(chain.get_block_for_header(&denied_header).is_ok());
 		assert!(chain.get_block_header(&denied_hash).is_ok());
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
 	#[test]
-	fn rewind_bad_block_rejects_mismatched_retained_target_before_marker() {
+	fn rewind_bad_block_rejects_mismatched_retained_target_before_mutation() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
@@ -9840,7 +6719,11 @@ mod tests {
 			batch.save_body_tail(&body_tail).unwrap();
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'b', target_hash), &corrupted_target)
+				.set(
+					mwc_store::Table::BLOCKS,
+					target_hash.as_bytes(),
+					&corrupted_target,
+				)
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -9864,187 +6747,36 @@ mod tests {
 		);
 		assert!(chain.get_block_for_header(&denied_header).is_ok());
 		assert!(chain.get_block_header(&denied_hash).is_ok());
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
+	// Deny the tip while a reader holds the original snapshot. That reader
+	// must retain the block and both old heads. A new reader must see both
+	// heads at the parent and the denied block gone.
 	#[test]
-	fn rewind_bad_block_holds_body_lock_until_finalization() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let chain_dir = format!("target/rewind_bad_block_body_lock_{}", std::process::id());
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = Arc::new(mine_chain(&chain_dir, 3));
-		let denied_header = chain.head_header().unwrap();
-		let denied_hash = denied_header.hash(0).unwrap();
-		let parent = chain
-			.get_header_by_height(denied_header.height - 1)
-			.unwrap();
-		let parent_tip = Tip::try_from_header(&parent).unwrap();
-
-		// Automated-testing compaction keeps BODY_TAIL at HEAD. Move the tail back
-		// to genesis so this test can exercise a real body rewind.
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_body_tail(&Tip::try_from_header(&chain.genesis()).unwrap())
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let (reached_tx, reached_rx) = mpsc::sync_channel(1);
-		let (resume_tx, resume_rx) = mpsc::sync_channel(1);
-		*chain.rewind_bad_block_after_body_sync_hook.write() =
-			Some(Arc::new(RewindBadBlockAfterBodySyncHook {
-				reached: reached_tx,
-				resume: Mutex::new(resume_rx),
-			}));
-
-		let worker_chain = chain.clone();
-		let worker = std::thread::spawn(move || {
-			global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-			global::set_local_nrd_enabled(false);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			worker_chain.apply_invalid_blocks(&secp, std::iter::once(denied_hash).collect())
-		});
-
-		let reached = reached_rx.recv_timeout(Duration::from_secs(30));
-		if let Err(e) = reached {
-			let _ = resume_tx.send(());
-			if worker.is_finished() {
-				match worker.join() {
-					Ok(Ok(())) => panic!(
-						"rewind completed without reaching the post-body-sync hook: {}",
-						e
-					),
-					Ok(Err(worker_err)) => panic!(
-						"rewind failed before the post-body-sync hook: {}; {}",
-						e, worker_err
-					),
-					Err(_) => panic!("rewind panicked before the post-body-sync hook: {}", e),
-				}
-			}
-			panic!("rewind timed out before the post-body-sync hook: {}", e);
-		}
-		let body_lock_was_held = chain.txhashset.try_read().is_none();
-		resume_tx.send(()).unwrap();
-		worker.join().unwrap().unwrap();
-		*chain.rewind_bad_block_after_body_sync_hook.write() = None;
-
-		assert!(
-			body_lock_was_held,
-			"txhashset became readable after PMMR sync but before database and marker finalization"
-		);
-		assert_eq!(chain.head().unwrap(), parent_tip);
-		assert_eq!(chain.header_head().unwrap(), parent_tip);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		pipe::release_context_data(chain.get_context_id());
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn rewind_bad_block_generation_exhaustion_retains_recovery_marker() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
+	fn rewind_bad_block_preserves_existing_read_snapshot() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 3);
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/rewind_bad_block_generation_exhaustion_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = mine_chain(&chain_dir, 3);
-		let denied_header = chain.head_header().unwrap();
-		let denied_hash = denied_header.hash(0).unwrap();
-		let parent = chain
-			.get_header_by_height(denied_header.height - 1)
-			.unwrap();
+		let before = chain.store.batch_read().unwrap();
+		let denied = before.head().unwrap();
+		let parent = before.get_block_header(&denied.prev_block_h).unwrap();
 		let parent_tip = Tip::try_from_header(&parent).unwrap();
 
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch
-				.save_body_tail(&Tip::try_from_header(&chain.genesis()).unwrap())
-				.unwrap();
-			batch.commit().unwrap();
-		}
 		chain
-			.pibd_state_generation
-			.store(u64::MAX, Ordering::SeqCst);
-
-		let err = chain
-			.apply_invalid_blocks(&secp, std::iter::once(denied_hash).collect())
-			.unwrap_err();
-		assert!(matches!(
-			err,
-			Error::DataOverflow(ref msg) if msg.contains("PIBD state generation exhausted")
-		));
-		assert_eq!(chain.store.head().unwrap(), parent_tip);
-		assert_eq!(chain.store.header_head().unwrap(), parent_tip);
-		assert_eq!(chain.pibd_state_generation.load(Ordering::SeqCst), u64::MAX);
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(
-			chain
-				.store
-				.pending_chain_operation()
-				.unwrap()
-				.unwrap()
-				.kind(),
-			ChainOperationKind::RewindBadBlock
-		);
-
-		pipe::release_context_data(chain.get_context_id());
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn recovery_invalidates_marked_and_markerless_desegmenters() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/recovery_invalidates_desegmenters_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-
-		let marked_desegmenter = chain.init_desegmenter(0, Hash::default()).unwrap();
-		assert!(marked_desegmenter.is_current());
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
+			.apply_invalid_blocks(&secp, HashSet::from([denied.last_block_h]))
 			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-		chain.ensure_chain_robust().unwrap();
-		assert!(!marked_desegmenter.is_current());
-		assert!(matches!(
-			marked_desegmenter.check_update_leaf_set_state(),
-			Err(Error::ChainRestartRequired)
-		));
 
-		let markerless_desegmenter = chain.init_desegmenter(0, Hash::default()).unwrap();
-		assert!(markerless_desegmenter.is_current());
-		// Bitmap-accumulator failures latch recovery without a durable marker. The
-		// no-marker recovery path must still invalidate the partially mutated object.
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-		chain.ensure_chain_robust().unwrap();
-		assert!(!markerless_desegmenter.is_current());
-		assert!(matches!(
-			markerless_desegmenter.check_update_leaf_set_state(),
-			Err(Error::ChainRestartRequired)
-		));
-
-		let fresh_desegmenter = chain.init_desegmenter(0, Hash::default()).unwrap();
-		assert!(fresh_desegmenter.is_current());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
+		assert_eq!(before.head().unwrap(), denied);
+		assert_eq!(before.header_head().unwrap(), denied);
+		assert!(before.block_exists(&denied.last_block_h).unwrap());
+		let after = chain.store.batch_read().unwrap();
+		assert_eq!(after.head().unwrap(), parent_tip);
+		assert_eq!(after.header_head().unwrap(), parent_tip);
+		assert!(!after.block_exists(&denied.last_block_h).unwrap());
+		pipe::release_context_data(chain.get_context_id());
 	}
 
 	fn assert_successful_reset_invalidates_segmenters<F>(chain: &Chain, reset: F)
@@ -10103,6 +6835,8 @@ mod tests {
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
+	// Install a header that the test PoW verifier rejects. A PIBD body reset
+	// must keep it, while an explicit reset must fail without moving the tip.
 	#[test]
 	fn pibd_reset_skips_but_explicit_reset_validates_retained_headers() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
@@ -10129,13 +6863,13 @@ mod tests {
 		)
 		.unwrap();
 
-		let header = recovery_test_header(1, genesis.hash(0).unwrap(), 1);
+		let header = test_header(1, genesis.hash(0).unwrap(), 1);
 		let header_tip = Tip::try_from_header(&header).unwrap();
 		{
 			let mut header_pmmr = chain.header_pmmr.write();
 			let mut batch = chain.store.batch_write().unwrap();
 			txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, batch| {
-				ext.apply_header(&header)?;
+				ext.apply_header_in_batch(&header)?;
 				batch.save_block_header(&header)?;
 				batch.save_header_head(&header_tip)?;
 				Ok(())
@@ -10144,20 +6878,9 @@ mod tests {
 			batch.commit().unwrap();
 		}
 
-		// The configured verifier rejects this non-genesis header. Both the live
-		// PIBD reset and recovery from its durable marker must still preserve it.
+		// PIBD resets keep the selected headers. Explicit resets recheck PoW.
 		chain.reset_pibd_chain(crate::PibdResetMode::Body).unwrap();
 		assert_eq!(chain.header_head().unwrap(), header_tip);
-
-		chain
-			.store
-			.set_pending_chain_operation(&PendingChainOperation::PibdReset)
-			.unwrap();
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-		chain.ensure_chain_robust().unwrap();
-		assert_eq!(chain.header_head().unwrap(), header_tip);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
 		let err = chain.reset_chain_head_to_genesis().unwrap_err();
 		assert!(
 			matches!(
@@ -10168,79 +6891,7 @@ mod tests {
 			"unexpected explicit reset error: {:?}",
 			err
 		);
-		assert_eq!(
-			chain
-				.store
-				.pending_chain_operation()
-				.unwrap()
-				.unwrap()
-				.kind(),
-			ChainOperationKind::ResetToGenesis
-		);
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn existing_pending_chain_operation_marks_recovery_required() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/existing_pending_chain_operation_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let stale_op =
-			prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-				.unwrap();
-		chain.store.set_pending_chain_operation(&stale_op).unwrap();
-
-		{
-			let _header_pmmr = chain.header_pmmr.write();
-			let result = chain.set_pending_chain_operation_checked(&stale_op);
-			assert!(matches!(
-				result,
-				Err(Error::Other(ref msg))
-					if msg == "pending chain operation requires chain init recovery"
-			));
-		}
-
-		assert!(chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(stale_op)
-		);
-
-		chain.ensure_chain_robust().unwrap();
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn legacy_compact_marker_derives_and_recovers_body_tail() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!("target/legacy_compact_marker_{}", std::process::id());
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let expected_tail = Tip::try_from_header(&chain.genesis()).unwrap();
-		let op =
-			prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::Compact).unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		chain.requires_init_recovery.store(true, Ordering::SeqCst);
-
-		chain.ensure_chain_robust().unwrap();
-
-		assert_eq!(chain.tail().unwrap(), expected_tail);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
+		assert_eq!(chain.header_head().unwrap(), header_tip);
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -10258,7 +6909,6 @@ mod tests {
 		let _ = fs::remove_dir_all(&chain_dir);
 		let chain = init_automated_test_chain(&chain_dir, &secp);
 		let header_head_before = chain.header_head().unwrap();
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		let mut header = chain.genesis();
 		header.pow.proof.context_id = u32::MAX;
@@ -10277,7 +6927,6 @@ mod tests {
 			other => panic!("unexpected context mismatch error: {:?}", other),
 		}
 		assert_eq!(chain.header_head().unwrap(), header_head_before);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -10323,7 +6972,6 @@ mod tests {
 			.process_block_header(&header, Options::NONE)
 			.unwrap_err();
 		assert!(matches!(err, Error::InvalidPow));
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -10342,7 +6990,6 @@ mod tests {
 		let chain = init_automated_test_chain(&chain_dir, &secp);
 		let body_head_before = chain.head().unwrap();
 		let header_head_before = chain.header_head().unwrap();
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		let mut header = chain.genesis();
 		header.pow.proof.context_id = u32::MAX;
@@ -10371,7 +7018,6 @@ mod tests {
 					&secp,
 					&header,
 					ChainHeadReset::Both,
-					&mut false,
 				)
 			}))
 		};
@@ -10386,7 +7032,6 @@ mod tests {
 
 		assert_eq!(chain.head().unwrap(), body_head_before);
 		assert_eq!(chain.header_head().unwrap(), header_head_before);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -10430,216 +7075,12 @@ mod tests {
 		.unwrap()
 	}
 
-	fn recovery_test_header(height: u64, prev_hash: Hash, proof_nonce: u64) -> BlockHeader {
+	fn test_header(height: u64, prev_hash: Hash, proof_nonce: u64) -> BlockHeader {
 		let mut header = BlockHeader::default(0);
 		header.height = height;
 		header.prev_hash = prev_hash;
 		header.pow.proof.nonces[0] = proof_nonce;
 		header
-	}
-
-	fn accept_recovery_test_pow(_context_id: u32, _header: &BlockHeader) -> Result<(), pow::Error> {
-		Ok(())
-	}
-
-	fn recovery_header_pmmr(chain_dir: &str) -> PMMRHandle<BlockHeader> {
-		PMMRHandle::<BlockHeader>::new(
-			Path::new(chain_dir).join("header").join("header_head"),
-			false,
-			ProtocolVersion(1),
-			0,
-			None,
-			VariableSizeMetadataValidation::Full,
-		)
-		.unwrap()
-	}
-
-	#[test]
-	fn startup_recovers_speculative_header_pmmr_suffix_missing_from_db() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/recovery_speculative_header_suffix_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		let genesis_tip = Tip::try_from_header(&genesis.header).unwrap();
-		let genesis_hash = genesis.hash(0).unwrap();
-		let genesis_root = {
-			let mut header_pmmr = chain.header_pmmr.write();
-			let size = header_pmmr.size;
-			PMMR::at(&mut header_pmmr.backend, size).root().unwrap()
-		};
-
-		let mut speculative = recovery_test_header(1, genesis_hash, 801);
-		speculative.prev_root = genesis_root;
-		let speculative_hash = speculative.hash(0).unwrap();
-		let speculative_tip = Tip::try_from_header(&speculative).unwrap();
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessHeader)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut batch = chain.store.batch_write().unwrap();
-			txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, _| {
-				ext.validate_root(&speculative)?;
-				ext.apply_header(&speculative)
-			})
-			.unwrap();
-
-			// Model process_block_header's writes after the PMMR sync, then abort
-			// the enclosing LMDB transaction as a crash or failed commit would.
-			batch.save_block_header(&speculative).unwrap();
-			batch.save_header_head(&speculative_tip).unwrap();
-			drop(batch);
-			assert_eq!(header_pmmr.head_hash().unwrap(), speculative_hash);
-		}
-
-		assert_eq!(chain.store.header_head().unwrap(), genesis_tip);
-		assert!(chain.store.get_block_header(&speculative_hash).is_err());
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(op.clone())
-		);
-
-		drop(chain);
-		let restarted = Chain::init(
-			&secp,
-			0,
-			chain_dir.clone(),
-			Arc::new(crate::types::NoopAdapter {}),
-			genesis,
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		)
-		.unwrap();
-
-		assert_eq!(restarted.header_head().unwrap(), genesis_tip);
-		assert_eq!(restarted.header_pmmr.read().size, 1);
-		assert_eq!(
-			restarted.header_pmmr.read().head_hash().unwrap(),
-			genesis_hash
-		);
-		assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-		assert!(restarted.store.get_block_header(&speculative_hash).is_err());
-
-		drop(restarted);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn startup_recovers_shorter_header_pmmr_fork_missing_from_db() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/recovery_speculative_header_fork_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		let genesis_hash = genesis.hash(0).unwrap();
-		let genesis_root = {
-			let mut header_pmmr = chain.header_pmmr.write();
-			let size = header_pmmr.size;
-			PMMR::at(&mut header_pmmr.backend, size).root().unwrap()
-		};
-
-		let mut durable = recovery_test_header(1, genesis_hash, 811);
-		durable.prev_root = genesis_root;
-		let durable_hash = durable.hash(0).unwrap();
-		let mut durable_next = recovery_test_header(2, durable_hash, 813);
-		let mut speculative = recovery_test_header(1, genesis_hash, 812);
-		speculative.prev_root = genesis_root;
-		let speculative_hash = speculative.hash(0).unwrap();
-		let speculative_tip = Tip::try_from_header(&speculative).unwrap();
-		assert_ne!(durable_hash, speculative_hash);
-
-		// Establish a two-header branch. The interrupted switch below replaces it
-		// with a shorter branch whose new records never reach the durable DB.
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut batch = chain.store.batch_write().unwrap();
-			txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, _| {
-				ext.validate_root(&durable)?;
-				ext.apply_header(&durable)?;
-				durable_next.prev_root = ext.root()?;
-				ext.apply_header(&durable_next)
-			})
-			.unwrap();
-			batch.save_block_header(&durable).unwrap();
-			batch.save_block_header(&durable_next).unwrap();
-			batch
-				.save_header_head(&Tip::try_from_header(&durable_next).unwrap())
-				.unwrap();
-			batch.commit().unwrap();
-		}
-		let durable_tip = Tip::try_from_header(&durable_next).unwrap();
-
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::SyncHeaders)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut batch = chain.store.batch_write().unwrap();
-			txhashset::header_extending(&mut header_pmmr, &mut batch, |ext, _| {
-				ext.rewind(&genesis.header)?;
-				ext.validate_root(&speculative)?;
-				ext.apply_header(&speculative)
-			})
-			.unwrap();
-
-			// The PMMR fork is durable, but these enclosing DB writes are not.
-			batch.save_block_header(&speculative).unwrap();
-			batch.save_header_head(&speculative_tip).unwrap();
-			drop(batch);
-			assert_eq!(header_pmmr.head_hash().unwrap(), speculative_hash);
-		}
-
-		assert_eq!(chain.store.header_head().unwrap(), durable_tip);
-		assert_eq!(
-			chain.store.get_block_header(&durable_hash).unwrap(),
-			durable
-		);
-		assert!(chain.store.get_block_header(&speculative_hash).is_err());
-		drop(chain);
-
-		let restarted = Chain::init(
-			&secp,
-			0,
-			chain_dir.clone(),
-			Arc::new(crate::types::NoopAdapter {}),
-			genesis,
-			accept_recovery_test_pow,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		)
-		.unwrap();
-
-		assert_eq!(restarted.header_head().unwrap(), durable_tip);
-		assert_eq!(restarted.header_pmmr.read().size, 4);
-		assert_eq!(
-			restarted.header_pmmr.read().head_hash().unwrap(),
-			durable_tip.last_block_h
-		);
-		assert!(restarted.store.pending_chain_operation().unwrap().is_none());
-		assert!(restarted.store.get_block_header(&speculative_hash).is_err());
-
-		drop(restarted);
-		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
 	#[test]
@@ -10655,7 +7096,8 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			batch
-				.delete(&mwc_store::to_key(b'b', genesis_hash))
+				.db
+				.delete(mwc_store::Table::BLOCKS, genesis_hash.as_bytes())
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -10669,7 +7111,6 @@ mod tests {
 			&secp,
 			&genesis.header,
 			ChainHeadReset::Both,
-			&mut false,
 		)
 		.unwrap_err();
 		assert!(matches!(
@@ -10719,7 +7160,6 @@ mod tests {
 			&secp,
 			&genesis.header,
 			ChainHeadReset::Both,
-			&mut false,
 		)
 		.unwrap_err();
 		assert!(matches!(below_tail, Error::Other(msg) if msg.contains("below BODY_TAIL")));
@@ -10731,7 +7171,6 @@ mod tests {
 			&secp,
 			&fork_2.header,
 			ChainHeadReset::Both,
-			&mut false,
 		)
 		.unwrap_err();
 		assert!(matches!(
@@ -10741,667 +7180,6 @@ mod tests {
 
 		drop(txhashset);
 		drop(header_pmmr);
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn header_recovery_preserves_complete_odd_height_pmmr_size() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = format!(
-			"target/header_recovery_odd_height_size_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-		let genesis = BlockHeader::default(0);
-		let header = recovery_test_header(1, genesis.hash(0).unwrap(), 1);
-		{
-			let batch = store.batch_write().unwrap();
-			batch.save_block_header(&genesis).unwrap();
-			batch.save_block_header(&header).unwrap();
-			batch.commit().unwrap();
-		}
-
-		let mut header_pmmr = recovery_header_pmmr(&chain_dir);
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			pmmr.push(&genesis).unwrap();
-			pmmr.push(&header).unwrap();
-			pmmr.size()
-		};
-		assert_eq!(header_pmmr.size, 3);
-
-		reconcile_header_pmmr_to_header(
-			&genesis,
-			&store,
-			&mut header_pmmr,
-			&header,
-			accept_recovery_test_pow,
-			None,
-		)
-		.unwrap();
-		assert_eq!(header_pmmr.size, 3);
-
-		drop(header_pmmr);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn header_recovery_rejects_hash_data_split() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = format!(
-			"target/header_recovery_hash_data_split_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-		let genesis = BlockHeader::default(0);
-		let old_header = recovery_test_header(1, genesis.hash(0).unwrap(), 1);
-		let new_header = recovery_test_header(1, genesis.hash(0).unwrap(), 2);
-		{
-			let batch = store.batch_write().unwrap();
-			batch.save_block_header(&genesis).unwrap();
-			batch.save_block_header(&old_header).unwrap();
-			batch.commit().unwrap();
-		}
-
-		// Model a crash after the new-fork hash file flush but before the data
-		// file flush: hashes describe the new fork while HeaderEntry data still
-		// describes the old durable HEADER_HEAD fork.
-		let mut header_pmmr = recovery_header_pmmr(&chain_dir);
-		let genesis_hash = genesis.hash_with_index(0, 0).unwrap();
-		let new_leaf_hash = new_header.hash_with_index(0, 1).unwrap();
-		let new_parent_hash = (genesis_hash, new_leaf_hash).hash_with_index(0, 2).unwrap();
-		header_pmmr
-			.backend
-			.append(&genesis, &[genesis_hash])
-			.unwrap();
-		header_pmmr
-			.backend
-			.append(&old_header, &[new_leaf_hash, new_parent_hash])
-			.unwrap();
-		header_pmmr.size = 3;
-
-		let err = reconcile_header_pmmr_to_header(
-			&genesis,
-			&store,
-			&mut header_pmmr,
-			&old_header,
-			accept_recovery_test_pow,
-			None,
-		)
-		.unwrap_err();
-		assert!(matches!(
-			err,
-			Error::InvalidPersistedChainState(msg)
-				if msg.contains("does not authenticate authoritative header")
-		));
-
-		drop(header_pmmr);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn header_recovery_rejects_same_hash_cached_metadata_mismatch() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = format!(
-			"target/header_recovery_cached_metadata_mismatch_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-		let genesis = BlockHeader::default(0);
-		let cached_header = recovery_test_header(1, genesis.hash(0).unwrap(), 1);
-		let mut authoritative_header = cached_header.clone();
-		authoritative_header.pow.total_difficulty = mwc_core::pow::Difficulty::from_num(
-			cached_header.total_difficulty().to_num().saturating_add(1),
-		);
-		assert_eq!(
-			cached_header.hash(0).unwrap(),
-			authoritative_header.hash(0).unwrap()
-		);
-		assert_ne!(cached_header, authoritative_header);
-		{
-			let batch = store.batch_write().unwrap();
-			batch.save_block_header(&genesis).unwrap();
-			batch.save_block_header(&authoritative_header).unwrap();
-			batch.commit().unwrap();
-		}
-
-		let mut header_pmmr = recovery_header_pmmr(&chain_dir);
-		header_pmmr.size = {
-			let mut pmmr = PMMR::at(&mut header_pmmr.backend, header_pmmr.size);
-			pmmr.push(&genesis).unwrap();
-			pmmr.push(&cached_header).unwrap();
-			pmmr.size()
-		};
-
-		let err = reconcile_header_pmmr_to_header(
-			&genesis,
-			&store,
-			&mut header_pmmr,
-			&authoritative_header,
-			accept_recovery_test_pow,
-			None,
-		)
-		.unwrap_err();
-		assert!(matches!(
-			err,
-			Error::InvalidPersistedChainState(msg)
-				if msg.contains("does not match authoritative header")
-		));
-
-		drop(header_pmmr);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn header_recovery_rejects_same_hash_header_with_invalid_pow_binding() {
-		let chain_dir = format!(
-			"target/header_recovery_invalid_pow_binding_{}",
-			std::process::id()
-		);
-		clean_output_dir(&chain_dir);
-		let chain = mine_chain(&chain_dir, 2);
-		let genesis = chain.genesis.clone();
-		let selected_hash = chain.header_head().unwrap().last_block_h;
-		let original = chain.store.get_block_header(&selected_hash).unwrap();
-		assert_eq!(original.height, 1);
-		pow::verify_size(0, &original).unwrap();
-
-		let mut altered = original.clone();
-		altered.prev_root = Hash::from_vec(&[42; Hash::LEN]);
-		assert_ne!(altered, original);
-		assert_eq!(altered.hash(0).unwrap(), selected_hash);
-		let pos0 = pmmr::insertion_to_pmmr_index(altered.height).unwrap();
-		assert_eq!(
-			altered.hash_with_index(0, pos0).unwrap(),
-			original.hash_with_index(0, pos0).unwrap()
-		);
-		assert!(pow::verify_size(0, &altered).is_err());
-
-		{
-			let batch = chain.store.batch_write().unwrap();
-			// Bypass the normal overwrite guard to model a persisted header whose
-			// noncached fields changed while its proof-derived key stayed the same.
-			batch
-				.db
-				.put_ser(&mwc_store::to_key(b'h', selected_hash), &altered)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let mut header_pmmr = chain.header_pmmr.write();
-		let size_before = header_pmmr.size;
-		let head_before = header_pmmr.head_hash().unwrap();
-		let err = reconcile_header_pmmr_to_header(
-			&genesis.header,
-			&chain.store,
-			&mut header_pmmr,
-			&altered,
-			pow::verify_size,
-			None,
-		)
-		.unwrap_err();
-		assert!(matches!(
-			err,
-			Error::InvalidPersistedChainState(msg)
-				if msg.contains("failed PoW authentication")
-		));
-		assert_eq!(header_pmmr.size, size_before);
-		assert_eq!(header_pmmr.head_hash().unwrap(), head_before);
-
-		drop(header_pmmr);
-		drop(chain);
-		clean_output_dir(&chain_dir);
-	}
-
-	#[test]
-	fn marked_recovery_failure_does_not_rebuild_body_at_genesis() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/marked_recovery_no_genesis_fallback_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		let genesis_hash = genesis.hash(0).unwrap();
-		let original_body_head = chain.head().unwrap();
-		let original_header_head = chain.header_head().unwrap();
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessBlock)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch
-				.delete(&mwc_store::to_key(b'b', genesis_hash))
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut txhashset = chain.txhashset.write();
-			let header_size_before = header_pmmr.size;
-			let body_sizes_before = (
-				txhashset.output_mmr_size(),
-				txhashset.rangeproof_mmr_size(),
-				txhashset.kernel_mmr_size(),
-			);
-			let err = recover_pending_chain_operation(
-				&genesis,
-				&chain.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				&secp,
-				pow::verify_size,
-				None,
-			)
-			.unwrap_err();
-			assert!(matches!(
-				err,
-				Error::StoreErr(_, context)
-					if context.contains("reconcile_pmmrs_to_db_heads HEAD preflight")
-			));
-			assert_eq!(header_pmmr.size, header_size_before);
-			assert_eq!(
-				(
-					txhashset.output_mmr_size(),
-					txhashset.rangeproof_mmr_size(),
-					txhashset.kernel_mmr_size(),
-				),
-				body_sizes_before
-			);
-		}
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(op.clone())
-		);
-		assert_eq!(chain.head().unwrap(), original_body_head);
-		assert_eq!(chain.header_head().unwrap(), original_header_head);
-		assert!(!chain.store.block_exists(&genesis_hash).unwrap());
-
-		drop(chain);
-		let restart_err = match Chain::init(
-			&secp,
-			0,
-			chain_dir.clone(),
-			Arc::new(crate::types::NoopAdapter {}),
-			genesis,
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		) {
-			Ok(_) => panic!("startup silently rebuilt the body at genesis"),
-			Err(err) => err,
-		};
-		assert!(matches!(
-			restart_err,
-			Error::StoreErr(_, context)
-				if context.contains("reconcile_pmmrs_to_db_heads HEAD preflight")
-		));
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-		assert_eq!(store.pending_chain_operation().unwrap(), Some(op));
-		assert_eq!(store.head().unwrap(), original_body_head);
-		assert_eq!(store.header_head().unwrap(), original_header_head);
-		assert!(!store.block_exists(&genesis_hash).unwrap());
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn marked_recovery_rejects_invalid_header_when_rebuilding_suffix() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!("target/recovery_short_header_pmmr_{}", std::process::id());
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		let original_body_head = chain.head().unwrap();
-		let target_header = recovery_test_header(1, genesis.hash(0).unwrap(), 41);
-		let target_header_head = Tip::try_from_header(&target_header).unwrap();
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessHeader)
-			.unwrap();
-
-		// A missing PMMR suffix may be rebuilt only from authenticated headers.
-		// This stored header has invalid PoW: recovery must fail without changing
-		// either PMMR or clearing its marker, both live and after restart.
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch.save_block_header(&target_header).unwrap();
-			batch.save_header_head(&target_header_head).unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut txhashset = chain.txhashset.write();
-			let header_size_before = header_pmmr.size;
-			let body_sizes_before = (
-				txhashset.output_mmr_size(),
-				txhashset.rangeproof_mmr_size(),
-				txhashset.kernel_mmr_size(),
-			);
-			let err = recover_pending_chain_operation(
-				&genesis,
-				&chain.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				&secp,
-				pow::verify_size,
-				None,
-			)
-			.unwrap_err();
-			assert!(
-				matches!(err, Error::InvalidPersistedChainState(ref details)
-				if details.contains("failed PoW authentication")),
-				"{:?}",
-				err
-			);
-			assert_eq!(header_pmmr.size, header_size_before);
-			assert_eq!(
-				(
-					txhashset.output_mmr_size(),
-					txhashset.rangeproof_mmr_size(),
-					txhashset.kernel_mmr_size(),
-				),
-				body_sizes_before
-			);
-		}
-		assert_eq!(
-			chain.store.pending_chain_operation().unwrap(),
-			Some(op.clone())
-		);
-		assert_eq!(chain.head().unwrap(), original_body_head);
-		assert_eq!(chain.header_head().unwrap(), target_header_head);
-
-		// Startup must enforce the same authentication check and retain the marker.
-		drop(chain);
-		let restart_err = match Chain::init(
-			&secp,
-			0,
-			chain_dir.clone(),
-			Arc::new(crate::types::NoopAdapter {}),
-			genesis,
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		) {
-			Ok(_) => panic!("startup rebuilt the PMMR from an unauthenticated header"),
-			Err(err) => err,
-		};
-		assert!(matches!(
-			restart_err,
-			Error::InvalidPersistedChainState(ref details)
-				if details.contains("failed PoW authentication")
-		));
-
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-		assert_eq!(store.pending_chain_operation().unwrap(), Some(op));
-		assert_eq!(store.head().unwrap(), original_body_head);
-		assert_eq!(store.header_head().unwrap(), target_header_head);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn marked_recovery_reports_short_body_pmmr_before_mutation() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!("target/recovery_short_body_pmmrs_{}", std::process::id());
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		let original_header_head = chain.header_head().unwrap();
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessBlock)
-			.unwrap();
-
-		let body_sizes_before = {
-			let txhashset = chain.txhashset.read();
-			(
-				txhashset.output_mmr_size(),
-				txhashset.rangeproof_mmr_size(),
-				txhashset.kernel_mmr_size(),
-			)
-		};
-		let output_leaf_count = pmmr::n_leaves(body_sizes_before.0).unwrap();
-		let target_output_size = pmmr::insertion_to_pmmr_index(output_leaf_count + 1).unwrap();
-		assert!(target_output_size > body_sizes_before.0);
-
-		let mut target_block = retained_test_block(1, genesis.hash(0).unwrap(), 42);
-		target_block.header.output_mmr_size = target_output_size;
-		target_block.header.kernel_mmr_size = body_sizes_before.2;
-		let target_body_head = Tip::try_from_header(&target_block.header).unwrap();
-
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch.save_block_header(&target_block.header).unwrap();
-			batch.save_block(&target_block).unwrap();
-			batch.save_body_head(&target_body_head).unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut txhashset = chain.txhashset.write();
-			let header_size_before = header_pmmr.size;
-			let err = recover_pending_chain_operation(
-				&genesis,
-				&chain.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				&secp,
-				pow::verify_size,
-				None,
-			)
-			.unwrap_err();
-			let details = match err {
-				Error::PmmrRecoveryRequired(details) => details,
-				other => panic!("unexpected short-body recovery error: {:?}", other),
-			};
-			assert!(details.contains("durable HEAD"), "{}", details);
-			assert!(details.contains("output PMMR"), "{}", details);
-			assert_eq!(header_pmmr.size, header_size_before);
-			assert_eq!(
-				(
-					txhashset.output_mmr_size(),
-					txhashset.rangeproof_mmr_size(),
-					txhashset.kernel_mmr_size(),
-				),
-				body_sizes_before
-			);
-		}
-
-		assert_eq!(chain.store.pending_chain_operation().unwrap(), Some(op));
-		assert_eq!(chain.head().unwrap(), target_body_head);
-		assert_eq!(chain.header_head().unwrap(), original_header_head);
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn body_reconciliation_requires_complete_output_pos_index() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/body_reconciliation_requires_complete_output_pos_index_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch.set_output_pos_index_complete(false).unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut txhashset = chain.txhashset.write();
-			// Model the reset performed by the startup/recovery entry point.
-			crate::validation::reset(0);
-			let err = reconcile_body_pmmr_to_header(
-				&genesis.header,
-				&chain.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				&secp,
-				&genesis.header,
-				pow::verify_size,
-				None,
-			)
-			.unwrap_err();
-			assert!(matches!(
-				err,
-				Error::InvalidPersistedChainState(msg)
-					if msg.contains("output_pos index is incomplete")
-			));
-		}
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn marked_recovery_failure_retains_marker_without_genesis_fallback() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/marked_recovery_retains_marker_{}",
-			std::process::id()
-		);
-		let corrupt_header_dir = format!("{}_corrupt_header", chain_dir);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let genesis = chain.genesis.clone();
-
-		// Preserve the authoritative HeaderEntry while corrupting its PMMR leaf
-		// hash. init_head() and a same-size rewind accept this split state because
-		// they derive the block hash from HeaderEntry rather than the hash file.
-		let mut corrupt_header_pmmr = recovery_header_pmmr(&corrupt_header_dir);
-		let expected_leaf_hash = genesis.header.hash_with_index(0, 0).unwrap();
-		let corrupt_leaf_hash = Hash::from_vec(&[42; Hash::LEN]);
-		assert_ne!(corrupt_leaf_hash, expected_leaf_hash);
-		corrupt_header_pmmr
-			.backend
-			.append(&genesis.header, &[corrupt_leaf_hash])
-			.unwrap();
-		corrupt_header_pmmr.backend.sync().unwrap();
-		corrupt_header_pmmr.size = 1;
-		assert_eq!(
-			corrupt_header_pmmr.get_header_hash_by_height(0).unwrap(),
-			genesis.hash(0).unwrap()
-		);
-
-		let op = prepare_reconcile_heads_operation(&chain.store, ChainOperationKind::ProcessHeader)
-			.unwrap();
-		chain.store.set_pending_chain_operation(&op).unwrap();
-		{
-			let mut txhashset = chain.txhashset.write();
-			let err = recover_marked_chain_operation(
-				&genesis,
-				&chain.store,
-				&mut corrupt_header_pmmr,
-				&mut txhashset,
-				&secp,
-				pow::verify_size,
-				None,
-				&op,
-			)
-			.unwrap_err();
-			assert!(
-				matches!(
-					&err,
-					Error::InvalidPersistedChainState(msg)
-						if msg.contains("does not authenticate authoritative header")
-				),
-				"unexpected recovery error: {:?}",
-				err
-			);
-		}
-
-		// Recovery must not convert this validation failure into a body reset. The
-		// marker tells every restart to stop until the operator investigates and
-		// explicitly repairs or cleans the state.
-		assert_eq!(chain.store.pending_chain_operation().unwrap(), Some(op));
-
-		drop(corrupt_header_pmmr);
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
-	}
-
-	#[test]
-	fn reconciliation_persists_both_canonical_tip_caches() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/reconciliation_persists_canonical_tips_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let canonical = Tip::try_from_header(&chain.genesis.header).unwrap();
-
-		let mut stale_body_head = canonical;
-		stale_body_head.height = 41;
-		stale_body_head.prev_block_h = Hash::from_vec(&[1; Hash::LEN]);
-		stale_body_head.total_difficulty = mwc_core::pow::Difficulty::from_num(101);
-		let mut stale_header_head = canonical;
-		stale_header_head.height = 73;
-		stale_header_head.prev_block_h = Hash::from_vec(&[2; Hash::LEN]);
-		stale_header_head.total_difficulty = mwc_core::pow::Difficulty::from_num(202);
-		assert_ne!(stale_body_head, canonical);
-		assert_ne!(stale_header_head, canonical);
-		{
-			let batch = chain.store.batch_write().unwrap();
-			batch.save_body_head(&stale_body_head).unwrap();
-			batch.save_header_head(&stale_header_head).unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let mut header_pmmr = chain.header_pmmr.write();
-			let mut txhashset = chain.txhashset.write();
-			reconcile_pmmrs_to_db_heads(
-				&chain.genesis,
-				&chain.store,
-				&mut header_pmmr,
-				&mut txhashset,
-				&secp,
-				pow::verify_size,
-				None,
-			)
-			.unwrap();
-		}
-
-		let batch = chain.store.batch_read().unwrap();
-		assert_eq!(batch.head().unwrap(), canonical);
-		assert_eq!(batch.header_head().unwrap(), canonical);
-		drop(batch);
-
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
@@ -11571,7 +7349,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let header = BlockHeader::default(0);
 		let actual_hash = header.hash(0).unwrap();
 		let selected_hash = Hash::from_vec(&[7; Hash::LEN]);
@@ -11583,7 +7361,7 @@ mod tests {
 			let batch = store.batch_write().unwrap();
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'h', selected_hash), &header)
+				.set(mwc_store::Table::HEADERS, selected_hash.as_bytes(), &header)
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -11626,7 +7404,7 @@ mod tests {
 			// persisted record selected by BODY_HEAD.
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'h', selected_hash), &header)
+				.set(mwc_store::Table::HEADERS, selected_hash.as_bytes(), &header)
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -11641,7 +7419,7 @@ mod tests {
 			.body_chain_header_at_height_maybe_fast(&header_pmmr, &batch, &body_head, header.height)
 			.unwrap_err();
 		let batched_membership_err = chain
-			.is_on_body_chain_with_batch(&batch, &header, &body_head)
+			.check_body_chain_membership(&batch, &header, &body_head)
 			.unwrap_err();
 
 		for err in [slow_err, fast_err, batched_membership_err] {
@@ -11695,7 +7473,7 @@ mod tests {
 			// persisted record selected by HEADER_HEAD.
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'h', selected_hash), &header)
+				.set(mwc_store::Table::HEADERS, selected_hash.as_bytes(), &header)
 				.unwrap();
 			batch.save_header_head(&header_head).unwrap();
 			batch.commit().unwrap();
@@ -11779,17 +7557,17 @@ mod tests {
 			"target/body_chain_fast_target_header_split_{}",
 			std::process::id()
 		);
-		let corrupt_header_dir = format!("{}_corrupt_header", chain_dir);
+
 		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
+
 		let chain = init_automated_test_chain(&chain_dir, &secp);
 		let store = chain.get_store_for_tests();
 		let context_id = chain.get_context_id();
 		let genesis = chain.genesis();
 		let genesis_hash = genesis.hash(context_id).unwrap();
-		let canonical_target = recovery_test_header(1, genesis_hash, 31);
-		let redirected_target = recovery_test_header(1, genesis_hash, 32);
-		let body_header = recovery_test_header(2, canonical_target.hash(context_id).unwrap(), 33);
+		let canonical_target = test_header(1, genesis_hash, 31);
+		let redirected_target = test_header(1, genesis_hash, 32);
+		let body_header = test_header(2, canonical_target.hash(context_id).unwrap(), 33);
 		assert_ne!(
 			canonical_target.hash(context_id).unwrap(),
 			redirected_target.hash(context_id).unwrap()
@@ -11808,30 +7586,40 @@ mod tests {
 
 		// Keep the canonical leaf hash at height one while redirecting its
 		// independently stored HeaderEntry to another same-height header.
-		let mut corrupt_header_pmmr = recovery_header_pmmr(&corrupt_header_dir);
-		let genesis_leaf_hash = genesis.hash_with_index(context_id, 0).unwrap();
-		let canonical_target_leaf_hash = canonical_target.hash_with_index(context_id, 1).unwrap();
-		let parent_hash = (genesis_leaf_hash, canonical_target_leaf_hash)
-			.hash_with_index(context_id, 2)
-			.unwrap();
-		let body_leaf_hash = body_header.hash_with_index(context_id, 3).unwrap();
-		corrupt_header_pmmr
-			.backend
-			.append(&genesis, &[genesis_leaf_hash])
-			.unwrap();
-		corrupt_header_pmmr
-			.backend
-			.append(
-				&redirected_target,
-				&[canonical_target_leaf_hash, parent_hash],
-			)
-			.unwrap();
-		corrupt_header_pmmr
-			.backend
-			.append(&body_header, &[body_leaf_hash])
-			.unwrap();
-		corrupt_header_pmmr.backend.sync().unwrap();
-		corrupt_header_pmmr.size = 4;
+		let corrupt_header_pmmr = HeaderPMMR::new(&chain.store);
+		{
+			let tx = chain.store.batch_write().unwrap();
+			let mut corrupt_header_pmmr = HeaderPMMR::from_batch(&tx).unwrap();
+			corrupt_header_pmmr
+				.backend
+				.rewind(0, &Bitmap::new())
+				.unwrap();
+
+			let genesis_leaf_hash = genesis.hash_with_index(context_id, 0).unwrap();
+			let canonical_target_leaf_hash =
+				canonical_target.hash_with_index(context_id, 1).unwrap();
+			let parent_hash = (genesis_leaf_hash, canonical_target_leaf_hash)
+				.hash_with_index(context_id, 2)
+				.unwrap();
+			let body_leaf_hash = body_header.hash_with_index(context_id, 3).unwrap();
+			corrupt_header_pmmr
+				.backend
+				.append(&genesis, &[genesis_leaf_hash])
+				.unwrap();
+			corrupt_header_pmmr
+				.backend
+				.append(
+					&redirected_target,
+					&[canonical_target_leaf_hash, parent_hash],
+				)
+				.unwrap();
+			corrupt_header_pmmr
+				.backend
+				.append(&body_header, &[body_leaf_hash])
+				.unwrap();
+
+			tx.commit().unwrap();
+		}
 
 		let batch = store.batch_read().unwrap();
 		let err = chain
@@ -11853,7 +7641,6 @@ mod tests {
 		drop(chain);
 		drop(store);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
 	}
 
 	#[test]
@@ -11909,7 +7696,7 @@ mod tests {
 			header
 		);
 		assert!(chain
-			.is_on_body_chain_with_batch(&batch, &header, &stale_low)
+			.check_body_chain_membership(&batch, &header, &stale_low)
 			.unwrap());
 		assert_eq!(
 			chain
@@ -11977,20 +7764,17 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = Arc::new(ChainStore::new(0, &chain_dir).unwrap());
+		let store = Arc::new(ChainStateStore::new(0, &chain_dir).unwrap());
 
-		// Format initialization runs before setup_head and writes this flag even for
-		// a genuinely unused database, so it must remain an allowed fresh state.
-		{
-			let batch = store.batch_write().unwrap();
-			batch.set_blocks_v3_migrated(true).unwrap();
-			batch.commit().unwrap();
-		}
-		let header_pmmr = recovery_header_pmmr(&chain_dir);
-		let txhashset = TxHashSet::open(chain_dir.clone(), store.clone(), None, &secp).unwrap();
+		let txhashset = TxHashSet::open(store.clone());
 		{
 			let batch = store.batch_read().unwrap();
-			ensure_missing_head_is_fresh(&batch, &header_pmmr, &txhashset).unwrap();
+			ensure_missing_head_is_fresh(
+				&batch,
+				&HeaderPMMR::from_batch(&batch).unwrap(),
+				&txhashset,
+			)
+			.unwrap();
 		}
 
 		// A derived index record proves prior chain use even if its completeness
@@ -12005,7 +7789,12 @@ mod tests {
 		}
 		{
 			let batch = store.batch_read().unwrap();
-			let err = ensure_missing_head_is_fresh(&batch, &header_pmmr, &txhashset).unwrap_err();
+			let err = ensure_missing_head_is_fresh(
+				&batch,
+				&HeaderPMMR::from_batch(&batch).unwrap(),
+				&txhashset,
+			)
+			.unwrap_err();
 			assert!(matches!(
 				err,
 				Error::InvalidPersistedChainState(ref msg)
@@ -12023,7 +7812,12 @@ mod tests {
 		}
 		{
 			let batch = store.batch_read().unwrap();
-			let err = ensure_missing_head_is_fresh(&batch, &header_pmmr, &txhashset).unwrap_err();
+			let err = ensure_missing_head_is_fresh(
+				&batch,
+				&HeaderPMMR::from_batch(&batch).unwrap(),
+				&txhashset,
+			)
+			.unwrap_err();
 			assert!(matches!(
 				err,
 				Error::InvalidPersistedChainState(ref msg)
@@ -12032,108 +7826,8 @@ mod tests {
 		}
 
 		drop(txhashset);
-		drop(header_pmmr);
 		drop(store);
 		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_restarts_after_interrupted_genesis_index_initialization() {
-		for chain_type in [
-			global::ChainTypes::Mainnet,
-			global::ChainTypes::Floonet,
-			global::ChainTypes::AutomatedTesting,
-		] {
-			global::set_local_chain_type(chain_type);
-			global::set_local_nrd_enabled(false);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			let genesis = global::get_genesis_block(&secp, 0).unwrap();
-			let genesis_tip = Tip::try_from_header(&genesis.header).unwrap();
-
-			for request_stop in [true, false] {
-				let dir = mwc_crates::tempfile::tempdir().unwrap();
-				let path = dir.path().to_str().unwrap();
-				if request_stop {
-					let stop_state = Arc::new(StopState::new());
-					stop_state.stop();
-					// Skip routine validation on this first run so the pending stop
-					// reaches index initialization after genesis HEAD is committed.
-					let result = Chain::init(
-						&secp,
-						0,
-						path.to_owned(),
-						Arc::new(crate::types::NoopAdapter {}),
-						genesis.clone(),
-						pow::verify_size,
-						false,
-						HashSet::new(),
-						None,
-						Some(stop_state),
-						true,
-					);
-					assert!(matches!(result, Err(Error::Stopped)));
-				} else {
-					let store = Arc::new(ChainStore::new(0, path).unwrap());
-					store.reset_legacy_blocks().unwrap();
-					let mut txhashset =
-						TxHashSet::open(path.to_owned(), store.clone(), None, &secp).unwrap();
-					let mut header_pmmr = recovery_header_pmmr(path);
-					setup_head(
-						&genesis,
-						&store,
-						&mut header_pmmr,
-						&mut txhashset,
-						&secp,
-						pow::verify_size,
-						None,
-						false,
-						None,
-					)
-					.unwrap();
-					// Simulate process exit immediately after validated head setup,
-					// before Chain::init can finish the remaining index work.
-				}
-
-				{
-					let store = ChainStore::new(0, path).unwrap();
-					assert_eq!(store.head().unwrap(), genesis_tip);
-					assert!(store.pending_chain_operation().unwrap().is_none());
-					let batch = store.batch_read().unwrap();
-					assert!(!batch.is_kernel_pos_index_complete().unwrap());
-				}
-
-				// A normal restart must authenticate the committed genesis state
-				// and finish initializing, with startup validation enabled.
-				let restarted = Chain::init(
-					&secp,
-					0,
-					path.to_owned(),
-					Arc::new(crate::types::NoopAdapter {}),
-					genesis.clone(),
-					pow::verify_size,
-					false,
-					HashSet::new(),
-					None,
-					None,
-					false,
-				)
-				.unwrap();
-				assert_eq!(restarted.head().unwrap(), genesis_tip);
-				let batch = restarted.store.batch_read().unwrap();
-				assert!(batch.is_output_pos_index_complete().unwrap());
-				assert!(batch.is_kernel_pos_index_complete().unwrap());
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-				assert_eq!(
-					batch
-						.output_pos_iter()
-						.unwrap()
-						.collect::<Result<Vec<_>, _>>()
-						.unwrap()
-						.len(),
-					genesis.outputs().len()
-				);
-			}
-		}
 	}
 
 	#[test]
@@ -12147,13 +7841,13 @@ mod tests {
 		let genesis = chain.genesis.clone();
 		let genesis_hash = genesis.hash(0).unwrap();
 		let original_header_head = chain.header_head().unwrap();
-		let header_size_before = chain.header_pmmr.read().size;
+		let header_size_before = chain.header_pmmr.read().size().unwrap();
 		let body_sizes_before = {
 			let txhashset = chain.txhashset.read();
 			(
-				txhashset.output_mmr_size(),
-				txhashset.rangeproof_mmr_size(),
-				txhashset.kernel_mmr_size(),
+				txhashset.output_mmr_size().unwrap(),
+				txhashset.rangeproof_mmr_size().unwrap(),
+				txhashset.kernel_mmr_size().unwrap(),
 			)
 		};
 
@@ -12161,7 +7855,7 @@ mod tests {
 		// store. This must not be mistaken for first-run initialization.
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch.delete(&[b'H']).unwrap();
+			batch.db.delete(mwc_store::Table::STATE, b"H").unwrap();
 			batch.commit().unwrap();
 		}
 		drop(chain);
@@ -12189,19 +7883,22 @@ mod tests {
 					&& msg.contains("Automatic genesis rebuild is disabled")
 		));
 
-		let store = Arc::new(ChainStore::new(0, &chain_dir).unwrap());
-		assert!(matches!(store.head(), Err(NotFoundErr(_))));
+		let store = Arc::new(ChainStateStore::new(0, &chain_dir).unwrap());
+		assert!(matches!(
+			store.head(),
+			Err(mwc_store::Error::NotFoundErr(_))
+		));
 		assert_eq!(store.header_head().unwrap(), original_header_head);
 		assert!(store.block_exists(&genesis_hash).unwrap());
-		assert!(store.pending_chain_operation().unwrap().is_none());
-		let header_pmmr = recovery_header_pmmr(&chain_dir);
-		let txhashset = TxHashSet::open(chain_dir.clone(), store.clone(), None, &secp).unwrap();
-		assert_eq!(header_pmmr.size, header_size_before);
+
+		let header_pmmr = HeaderPMMR::new(&store);
+		let txhashset = TxHashSet::open(store.clone());
+		assert_eq!(header_pmmr.size().unwrap(), header_size_before);
 		assert_eq!(
 			(
-				txhashset.output_mmr_size(),
-				txhashset.rangeproof_mmr_size(),
-				txhashset.kernel_mmr_size(),
+				txhashset.output_mmr_size().unwrap(),
+				txhashset.rangeproof_mmr_size().unwrap(),
+				txhashset.kernel_mmr_size().unwrap(),
 			),
 			body_sizes_before
 		);
@@ -12221,29 +7918,38 @@ mod tests {
 			"target/setup_head_header_hash_data_split_{}",
 			std::process::id()
 		);
-		let corrupt_header_dir = format!("{}_corrupt_header", chain_dir);
+
 		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
+
 		let chain = init_automated_test_chain(&chain_dir, &secp);
 		let genesis = chain.genesis.clone();
 
 		// Keep the proof-derived HeaderEntry valid while storing a different PMMR
 		// leaf hash. The lightweight head checks accept this split representation;
 		// persisted-ancestry validation must reject it during ordinary startup.
-		let mut corrupt_header_pmmr = recovery_header_pmmr(&corrupt_header_dir);
-		let expected_leaf_hash = genesis.header.hash_with_index(0, 0).unwrap();
-		let corrupt_leaf_hash = Hash::from_vec(&[42; Hash::LEN]);
-		assert_ne!(corrupt_leaf_hash, expected_leaf_hash);
-		corrupt_header_pmmr
-			.backend
-			.append(&genesis.header, &[corrupt_leaf_hash])
-			.unwrap();
-		corrupt_header_pmmr.backend.sync().unwrap();
-		corrupt_header_pmmr.size = 1;
+		let mut corrupt_header_pmmr = HeaderPMMR::new(&chain.store);
+		{
+			let tx = chain.store.batch_write().unwrap();
+			let mut corrupt_header_pmmr = HeaderPMMR::from_batch(&tx).unwrap();
+			corrupt_header_pmmr
+				.backend
+				.rewind(0, &Bitmap::new())
+				.unwrap();
+
+			let expected_leaf_hash = genesis.header.hash_with_index(0, 0).unwrap();
+			let corrupt_leaf_hash = Hash::from_vec(&[42; Hash::LEN]);
+			assert_ne!(corrupt_leaf_hash, expected_leaf_hash);
+			corrupt_header_pmmr
+				.backend
+				.append(&genesis.header, &[corrupt_leaf_hash])
+				.unwrap();
+
+			tx.commit().unwrap();
+		}
 
 		let err = {
 			let mut txhashset = chain.txhashset.write();
-			// Model the reset performed by the startup/recovery entry point.
+			// Model the reset performed by the startup entry point.
 			crate::validation::reset(0);
 			setup_head(
 				&genesis,
@@ -12271,7 +7977,6 @@ mod tests {
 		drop(corrupt_header_pmmr);
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let _ = fs::remove_dir_all(&corrupt_header_dir);
 	}
 
 	#[test]
@@ -12326,7 +8031,8 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			batch
-				.delete(&mwc_store::to_key(b'b', genesis_hash))
+				.db
+				.delete(mwc_store::Table::BLOCKS, genesis_hash.as_bytes())
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -12383,7 +8089,8 @@ mod tests {
 				// Model a lost body record while preserving its header, PMMR state,
 				// head/tail selectors and index completeness flags.
 				batch
-					.delete(&mwc_store::to_key(b'b', missing_hash))
+					.db
+					.delete(mwc_store::Table::BLOCKS, missing_hash.as_bytes())
 					.unwrap();
 				batch.commit().unwrap();
 			}
@@ -12421,12 +8128,11 @@ mod tests {
 			}
 
 			// Neither failure nor skipping validation may rewind or reset the heads.
-			let store = ChainStore::new(0, path).unwrap();
+			let store = ChainStateStore::new(0, path).unwrap();
 			assert_eq!(store.head().unwrap(), head);
 			assert_eq!(store.header_head().unwrap(), headers);
 			assert_eq!(store.tail().unwrap(), tail);
 			assert!(!store.block_exists(&missing_hash).unwrap());
-			assert!(store.pending_chain_operation().unwrap().is_none());
 		}
 	}
 
@@ -12450,9 +8156,13 @@ mod tests {
 			// Bodies below the retained tail may be absent after pruning or PIBD.
 			// Headers above the body head may still await their full-block download.
 			batch.save_body_tail(&tail).unwrap();
-			batch.delete(&mwc_store::to_key(b'b', old_hash)).unwrap();
 			batch
-				.delete(&mwc_store::to_key(b'b', headers.last_block_h))
+				.db
+				.delete(mwc_store::Table::BLOCKS, old_hash.as_bytes())
+				.unwrap();
+			batch
+				.db
+				.delete(mwc_store::Table::BLOCKS, headers.last_block_h.as_bytes())
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -12528,32 +8238,18 @@ mod tests {
 			genesis.outputs()[0].identifier().features,
 			&replacement_commit,
 		);
-		let mut replacement_bytes = Vec::new();
-		ser::serialize(
-			&mut replacement_bytes,
-			ProtocolVersion(1),
-			0,
-			&replacement_output,
-			true,
-		)
-		.unwrap();
-		let output_data_path = Path::new(&chain_dir)
-			.join("txhashset")
-			.join("output")
-			.join("pmmr_data.bin");
-		let mut output_data = OpenOptions::new()
-			.write(true)
-			.open(&output_data_path)
-			.unwrap();
-		assert_eq!(
-			output_data.metadata().unwrap().len(),
-			u64::try_from(replacement_bytes.len()).unwrap()
-		);
-		output_data.seek(SeekFrom::Start(0)).unwrap();
-		output_data.write_all(&replacement_bytes).unwrap();
-		mwc_util::file::sync_file(&output_data).unwrap();
-		drop(output_data);
-
+		{
+			let store = ChainStateStore::new(0, &chain_dir).unwrap();
+			let tx = store.batch_write().unwrap();
+			tx.db
+				.set(
+					mwc_store::Table::OUTPUT_DATA,
+					&0u64.to_be_bytes(),
+					&replacement_output,
+				)
+				.unwrap();
+			tx.commit().unwrap();
+		}
 		let err = match Chain::init(
 			&secp,
 			0,
@@ -12625,7 +8321,7 @@ mod tests {
 		let err = {
 			let mut header_pmmr = chain.header_pmmr.write();
 			let mut txhashset = chain.txhashset.write();
-			// Model the reset performed by the startup/recovery entry point.
+			// Model the reset performed by the startup entry point.
 			crate::validation::reset(0);
 			setup_head(
 				&genesis,
@@ -12666,10 +8362,8 @@ mod tests {
 			secp.commit_value(41).unwrap(),
 			secp.commit_value(42).unwrap(),
 		);
-		let mut expected_bytes = Vec::new();
-		ser::serialize_default(0, &mut expected_bytes, &expected, true).unwrap();
-		let mut corrupt_bytes = Vec::new();
-		ser::serialize_default(0, &mut corrupt_bytes, &corrupt, true).unwrap();
+		let expected_bytes = ser::serialize_db(0, &expected).unwrap();
+		let corrupt_bytes = ser::serialize_db(0, &corrupt).unwrap();
 		assert_ne!(corrupt_bytes, expected_bytes);
 		{
 			let batch = chain.store.batch_write().unwrap();
@@ -12693,8 +8387,7 @@ mod tests {
 		)
 		.unwrap();
 		let rebuilt = restarted.store.get_block_sums(&head_hash).unwrap();
-		let mut rebuilt_bytes = Vec::new();
-		ser::serialize_default(0, &mut rebuilt_bytes, &rebuilt, true).unwrap();
+		let rebuilt_bytes = ser::serialize_db(0, &rebuilt).unwrap();
 		assert_eq!(rebuilt_bytes, expected_bytes);
 
 		drop(restarted);
@@ -12722,11 +8415,11 @@ mod tests {
 
 		{
 			let batch = store.batch_write().unwrap();
-			// Bypass the ChainStore overwrite guard to model raw persisted-state
+			// Bypass the ChainStateStore overwrite guard to model raw persisted-state
 			// corruption discovered during initialization.
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'h', genesis_hash), &altered)
+				.set(mwc_store::Table::HEADERS, genesis_hash.as_bytes(), &altered)
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -12817,95 +8510,6 @@ mod tests {
 	}
 
 	#[test]
-	fn upgrade_v6_indexes_and_pibd_tail_survive_restart() {
-		for snapshot in [false, true] {
-			let dir = mwc_crates::tempfile::tempdir().unwrap();
-			let path = dir.path().to_str().unwrap();
-			let chain = mine_chain(path, 13);
-			let genesis = chain.genesis.clone();
-			let head = chain.head().unwrap();
-			let header_head = chain.header_head().unwrap();
-			let tail_height = if snapshot { 10 } else { 0 };
-			let tail = chain.get_header_by_height(tail_height).unwrap();
-			let commitment =
-				chain.store.get_block(&head.last_block_h).unwrap().outputs()[0].commitment();
-			let original_pos;
-			{
-				let batch = chain.store.batch_write().unwrap();
-				batch
-					.save_body_tail(&Tip::try_from_header(&tail).unwrap())
-					.unwrap();
-				for flag in [
-					LEGACY_BODY_TAIL_MIGRATED,
-					"output_pos_index_complete",
-					"kernel_pos_index_complete",
-					"spent_index_migrated",
-					"spent_commitment_record_index_complete",
-				] {
-					batch.set_bool_flag(flag, false).unwrap();
-					batch.delete_bool_flag(flag).unwrap();
-				}
-				if snapshot {
-					// V6 PIBD imported state at height 10, then downloaded 11 and 12.
-					// Keep the independently stored headers, but no old full bodies.
-					let mut header = tail.clone();
-					while header.height > 0 {
-						batch.delete_block(&header.hash(0).unwrap()).unwrap();
-						header = batch.get_block_header(&header.prev_hash).unwrap();
-					}
-				}
-				original_pos = batch.get_output_pos_height(&commitment).unwrap().unwrap();
-				// Membership still matches, but rebuilding must refresh creation
-				// heights rather than merely create the missing boolean marker.
-				batch
-					.save_output_pos_height(
-						&commitment,
-						CommitPos {
-							height: original_pos.height + 100,
-							..original_pos
-						},
-					)
-					.unwrap();
-				batch.commit().unwrap();
-			}
-			drop(chain);
-			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-			for _ in 0..2 {
-				let restarted = Chain::init(
-					&secp,
-					0,
-					path.to_owned(),
-					Arc::new(crate::types::NoopAdapter {}),
-					genesis.clone(),
-					pow::verify_size,
-					!snapshot,
-					HashSet::new(),
-					None,
-					None,
-					false,
-				)
-				.unwrap();
-				assert_eq!(restarted.head().unwrap(), head);
-				assert_eq!(restarted.header_head().unwrap(), header_head);
-				assert_eq!(
-					restarted.tail().unwrap().height,
-					if snapshot { 11 } else { 0 }
-				);
-				let batch = restarted.store.batch_read().unwrap();
-				assert_eq!(
-					batch.get_output_pos_height(&commitment).unwrap(),
-					Some(original_pos)
-				);
-				assert!(batch.is_output_pos_index_complete().unwrap());
-				assert!(batch.is_kernel_pos_index_complete().unwrap());
-				assert!(batch.is_spent_index_migrated().unwrap());
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-				assert!(batch.get_bool_flag(LEGACY_BODY_TAIL_MIGRATED).unwrap());
-			}
-		}
-	}
-
-	#[test]
 	fn init_spent_commitment_index_rebuilds_from_retained_blocks() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
@@ -12915,7 +8519,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let reused_commitment = secp.commit_value(17).unwrap();
 
 		let genesis = Block::default(0);
@@ -12995,7 +8599,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let canonical_commitment = secp.commit_value(61).unwrap();
 		let fork_commitment = secp.commit_value(62).unwrap();
 
@@ -13072,7 +8676,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let spent_commitment = secp.commit_value(29).unwrap();
 		let genesis = Block::default(0);
 		let mut block = retained_test_block(1, genesis.hash(0).unwrap(), 29);
@@ -13142,7 +8746,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let body_commitment = secp.commit_value(31).unwrap();
 		let cached_commitment = secp.commit_value(32).unwrap();
 
@@ -13200,7 +8804,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let old_commitment = secp.commit_value(41).unwrap();
 		let recent_commitment = secp.commit_value(42).unwrap();
 
@@ -13239,11 +8843,11 @@ mod tests {
 				batch.save_block(block).unwrap();
 			}
 			// Make one archived body below the horizon unreadable. A global
-			// BLOCK_PREFIX iterator would deserialize it and fail; a bounded body
+			// scan of the blocks table would deserialize it and fail; a bounded body
 			// ancestry rebuild never touches the record.
 			batch
 				.db
-				.put(&mwc_store::to_key(b'b', old_hash), &[1])
+				.put_bytes(mwc_store::Table::BLOCKS, old_hash.as_bytes(), &[1])
 				.unwrap();
 			batch
 				.save_spent_index(
@@ -13287,60 +8891,6 @@ mod tests {
 				spent_output: CommitPos { pos: 2, height: 1 },
 			}])
 		);
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_spent_commitment_index_rebuild_rejects_legacy_spent_index() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuild_rejects_legacy_spent_index_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
-
-		let genesis = Block::default(0);
-		let mut block = retained_test_block(1, genesis.hash(0).unwrap(), 51);
-		block.body.inputs = Inputs::FeaturesAndCommit(vec![
-			Input::new(OutputFeatures::Plain, secp.commit_value(51).unwrap()),
-			Input::new(OutputFeatures::Plain, secp.commit_value(52).unwrap()),
-		]);
-		let block_hash = block.hash(0).unwrap();
-
-		{
-			let batch = store.batch_write().unwrap();
-			for canonical_block in [&genesis, &block] {
-				batch.save_block_header(&canonical_block.header).unwrap();
-				batch.save_block(canonical_block).unwrap();
-			}
-			batch
-				.save_body_head(&Tip::try_from_header(&block.header).unwrap())
-				.unwrap();
-			// Positions-only entry written by a pre-upgrade version. The rebuild
-			// must fail loudly; migrate_spent_index converts
-			// these entries before the rebuild runs.
-			batch
-				.save_spent_index_legacy(
-					&block_hash,
-					&[
-						CommitPos { pos: 1, height: 0 },
-						CommitPos { pos: 2, height: 0 },
-					],
-				)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let err = Chain::init_spent_commitment_index(&store, None).unwrap_err();
-		assert!(matches!(err, Error::StoreErr(..)));
-		let batch = store.batch_read().unwrap();
-		assert!(!batch.is_spent_commitment_record_index_complete().unwrap());
 
 		drop(batch);
 		drop(store);
@@ -13816,7 +9366,7 @@ mod tests {
 
 		// A stored header at a canonical height still need not belong to the
 		// active branch. Reject it even though the hash is known to the node.
-		let fork = recovery_test_header(head.height, head.prev_block_h, 999);
+		let fork = test_header(head.height, head.prev_block_h, 999);
 		let batch = chain.store.batch_write().unwrap();
 		batch.save_block_header(&fork).unwrap();
 		batch.commit().unwrap();
@@ -13892,7 +9442,7 @@ mod tests {
 			std::process::id()
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStore::new(0, &chain_dir).unwrap();
+		let store = ChainStateStore::new(0, &chain_dir).unwrap();
 		let stale_commit = secp.commit_value(8).unwrap();
 		let block = retained_test_block(9, Hash::from_vec(&[1; Hash::LEN]), 1);
 		let tip = Tip::try_from_header(&block.header).unwrap();
@@ -13988,8 +9538,6 @@ mod tests {
 		chain.compact(Arc::new(StopState::new())).unwrap();
 		assert_eq!(chain.store.head().unwrap(), stale_head);
 		assert_eq!(chain.store.tail().unwrap(), stale_tail);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -14007,7 +9555,7 @@ mod tests {
 		let chain = mine_chain(&chain_dir, 4);
 		let context_id = chain.get_context_id();
 		let body_head_header = chain.head_header().unwrap();
-		let off_chain_tail_header = recovery_test_header(
+		let off_chain_tail_header = test_header(
 			body_head_header.height,
 			chain.genesis().hash(context_id).unwrap(),
 			901,
@@ -14036,15 +9584,13 @@ mod tests {
 					&& msg.contains("is not on the durable body chain")
 		));
 		assert_eq!(chain.store.tail().unwrap(), off_chain_tail);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
 	#[test]
-	fn compact_rejects_unusable_target_block_before_marker() {
+	fn compact_rejects_unusable_target_block_before_mutation() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
 		let chain_dir = format!(
@@ -14070,22 +9616,22 @@ mod tests {
 		let target_hash = target_header.hash(context_id).unwrap();
 		let target_block = chain.get_block_for_header(&target_header).unwrap();
 
-		// Raw loss of the retained full-block record must be detected before a
-		// durable Compact marker is installed.
+		// Raw loss of the retained full-block record must be detected before compaction.
 		{
 			let batch = chain.store.batch_write().unwrap();
-			batch.delete(&mwc_store::to_key(b'b', target_hash)).unwrap();
+			batch
+				.db
+				.delete(mwc_store::Table::BLOCKS, target_hash.as_bytes())
+				.unwrap();
 			batch.commit().unwrap();
 		}
 		let err = chain.compact(Arc::new(StopState::new())).unwrap_err();
 		assert!(matches!(
 			err,
-			Error::StoreErr(NotFoundErr(_), ref context)
+			Error::StoreErr(mwc_store::Error::NotFoundErr(_), ref context)
 				if context.contains("compact target BODY_TAIL preflight load full block")
 		));
 		assert_eq!(chain.store.tail().unwrap(), original_tail);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		// Restore the record, then model a same-key record whose complete header
 		// differs from the separately stored canonical ancestry header.
@@ -14097,7 +9643,11 @@ mod tests {
 			let batch = chain.store.batch_write().unwrap();
 			batch
 				.db
-				.put_ser(&mwc_store::to_key(b'b', target_hash), &corrupted_target)
+				.set(
+					mwc_store::Table::BLOCKS,
+					target_hash.as_bytes(),
+					&corrupted_target,
+				)
 				.unwrap();
 			batch.commit().unwrap();
 		}
@@ -14109,8 +9659,6 @@ mod tests {
 					&& msg.contains("does not exactly match persisted ancestry header")
 		));
 		assert_eq!(chain.store.tail().unwrap(), original_tail);
-		assert!(chain.store.pending_chain_operation().unwrap().is_none());
-		assert!(!chain.requires_init_recovery.load(Ordering::SeqCst));
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
@@ -14249,7 +9797,6 @@ impl Chain {
 	/// Calculate the exact post-cut-through input and parent UTXO commitment for
 	/// a mining template, including before activation so the mining RPC always
 	/// checks wallet S2C support. The body excludes its coinbase output/kernel.
-	/// Pending recovery returns an error so mining can retry the whole template.
 	pub fn coinbase_binding_for_template(
 		&self,
 		secp: &Secp256k1,
@@ -14258,23 +9805,21 @@ impl Chain {
 	) -> Result<mwc_core::libtx::coinbase_binding::CoinbaseBindingContext, Error> {
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		self.with_locked_readonly_pmmr_discard_marker("coinbase binding template", || {
-			txhashset::extending_readonly(
-				self.store.get_context_id(),
-				&mut header_pmmr,
-				&mut txhashset,
-				|ext, batch| {
-					self.rewind_and_apply_fork(secp, parent, ext, batch)?;
-					ext.extension.validate_roots(parent)?;
-					ext.extension.validate_sizes(parent)?;
-					ext.extension.coinbase_binding_for_template(
-						parent,
-						body,
-						ext.header_extension,
-						batch,
-					)
-				},
-			)
-		})
+		txhashset::extending_readonly(
+			self.store.get_context_id(),
+			&mut header_pmmr,
+			&mut txhashset,
+			|ext, batch| {
+				self.rewind_and_apply_fork(secp, parent, ext, batch)?;
+				ext.extension.validate_roots_in_batch(parent)?;
+				ext.extension.validate_sizes_in_batch(parent)?;
+				ext.extension.coinbase_binding_for_template(
+					parent,
+					body,
+					ext.header_extension,
+					batch,
+				)
+			},
+		)
 	}
 }

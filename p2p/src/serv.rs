@@ -16,16 +16,14 @@
 use crate::handshake::Handshake;
 use crate::peer::Peer;
 use crate::peers::Peers;
-use crate::store::PeerStore;
+use crate::store::PeerDataStore;
 use crate::tor::arti;
 use crate::tor::tcp_data_stream::TcpDataStream;
 use crate::tracker_requests::RequestScheduler;
-use crate::types::PeerAddr::Onion;
 use crate::types::{
-	Capabilities, ChainAdapter, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan,
+	Capabilities, Error, NetAdapter, P2PChainAdapter, P2PConfig, PeerAddr, PeerInfo, ReasonForBan,
 	TorConfig, PEER_LISTENER_BUFFER_COUNT, PEER_MAX_INBOUND_COUNT,
 };
-use crate::PeerAddr::Ip;
 use mwc_chain;
 use mwc_chain::txhashset::BitmapChunk;
 use mwc_chain::txhashset::Segmenter;
@@ -61,7 +59,7 @@ use std::time::Instant;
 /// P2P server implementation, handling bootstrapping to find and connect to
 /// peers, receiving connections from other peers and keep track of all of them.
 #[derive(Clone)]
-pub struct Server {
+pub struct P2PServer {
 	pub config: P2PConfig,
 	tor_config: TorConfig,
 	capabilities: Capabilities,
@@ -112,7 +110,7 @@ impl Drop for InboundHandshakeGuard {
 }
 
 // TODO TLS
-impl Server {
+impl P2PServer {
 	/// Creates a new idle p2p server with no peers
 	pub fn new(
 		context_id: u32,
@@ -120,17 +118,17 @@ impl Server {
 		capabilities: Capabilities,
 		config: &P2PConfig,
 		tor_config: &TorConfig,
-		adapter: Arc<dyn ChainAdapter>,
+		adapter: Arc<dyn P2PChainAdapter>,
 		genesis: Hash,
 		sync_state: Arc<NodeSyncStatus>,
 		stop_state: Arc<StopState>,
-	) -> Result<Server, Error> {
-		Ok(Server {
+	) -> Result<P2PServer, Error> {
+		Ok(P2PServer {
 			config: config.clone(),
 			tor_config: tor_config.clone(),
 			capabilities,
 			peers: Arc::new(Peers::new(
-				PeerStore::new(context_id, db_root)?,
+				PeerDataStore::new(context_id, db_root)?,
 				adapter,
 				config,
 				sync_state.clone(),
@@ -475,14 +473,14 @@ impl Server {
 		// check if the onion address is self
 		if global::is_production_mode(self.context_id) && self_onion_address.is_some() {
 			match addr {
-				Onion(address) => {
+				PeerAddr::Onion(address) => {
 					if self_onion_address.as_ref() == Some(address) {
 						debug!("error trying to connect with self: {}", address);
 						return Err(Error::PeerWithSelf);
 					}
 					debug!("not self, connecting to {}", address);
 				}
-				Ip(_) => {
+				PeerAddr::Ip(_) => {
 					if addr.is_loopback() {
 						debug!("error trying to connect with self: {:?}", addr);
 						return Err(Error::PeerWithSelf);
@@ -503,7 +501,7 @@ impl Server {
 					let arti_cancelled =
 						arti::get_arti_cancell_token(self.context_id).ok_or(Error::Interrupted)?;
 					let stream = match addr {
-						Ip(socket) => {
+						PeerAddr::Ip(socket) => {
 							let connect_res = tokio::select! {
 								res = arti.connect((socket.ip().to_string(), socket.port())) => res,
 								_ = arti_cancelled.cancelled() => {
@@ -519,7 +517,7 @@ impl Server {
 								))
 							})?
 						}
-						Onion(onion_address) => {
+						PeerAddr::Onion(onion_address) => {
 							let onion_address = Self::format_onion_address(onion_address);
 							let connect_res = tokio::select! {
 								res = arti.connect((onion_address.as_str(), 80)) => res,
@@ -843,7 +841,7 @@ impl Server {
 /// them. In particular, `block_received` returns `Ok(true)` for every block,
 /// which means callers will treat the block as handled successfully and will
 /// not take the bad-block `false` path that can ban a malicious peer. Do not
-/// wire this adapter into a live `Server`.
+/// wire this adapter into a live `P2PServer`.
 ///
 /// This remains public instead of being hidden behind `#[cfg(test)]` because
 /// existing tests and external test crates use `mwc_p2p::DummyAdapter` through
@@ -861,7 +859,7 @@ pub(crate) fn set_dummy_adapter_liveness_deferred_for_test(deferred: bool) -> bo
 	DUMMY_ADAPTER_DEFER_LIVENESS.swap(deferred, Ordering::SeqCst)
 }
 
-impl ChainAdapter for DummyAdapter {
+impl P2PChainAdapter for DummyAdapter {
 	fn get_head(&self) -> Result<core::BlockHeader, mwc_chain::Error> {
 		// DummyAdapter has no chain context. Avoid BlockHeader::default(), which
 		// requires global chain settings even when only height and work are read.
@@ -1147,7 +1145,7 @@ fn stop_cancels_arti_context_for_tor_server() {
 	arti::init_arti_cancelling(context_id);
 
 	let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-	let server = Server::new(
+	let server = P2PServer::new(
 		context_id,
 		dir.path().to_str().unwrap(),
 		Capabilities::UNKNOWN,
@@ -1173,7 +1171,7 @@ fn stop_keeps_arti_context_for_non_tor_server() {
 	arti::init_arti_cancelling(context_id);
 
 	let dir = mwc_crates::tempfile::TempDir::new().unwrap();
-	let server = Server::new(
+	let server = P2PServer::new(
 		context_id,
 		dir.path().to_str().unwrap(),
 		Capabilities::UNKNOWN,

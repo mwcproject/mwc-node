@@ -32,8 +32,7 @@ use mwc_crates::sysinfo::{CpuRefreshKind, RefreshKind, System};
 use mwc_p2p;
 use mwc_p2p::tor::arti::is_arti_healthy;
 use mwc_p2p::types::{OutboundConnectFailure, PeerAddr, BAN_WINDOW, PEER_MAX_INBOUND_COUNT};
-use mwc_p2p::ChainAdapter;
-use mwc_p2p::PeerAddr::Onion;
+use mwc_p2p::P2PChainAdapter;
 use mwc_p2p::{msg::PeerAddrs, network_status, Capabilities, P2PConfig};
 use mwc_util::StopState;
 use std::any::Any;
@@ -60,7 +59,7 @@ type PeerConnectThread = thread::JoinHandle<Result<(), mwc_p2p::Error>>;
 // cleanup, worker-join, or chain-state read failures. The monitor must stay
 // online despite these errors, so it logs them and continues processing.
 pub fn connect_and_monitor(
-	p2p_server: Arc<mwc_p2p::Server>,
+	p2p_server: Arc<mwc_p2p::P2PServer>,
 	seed_list: Box<dyn Fn() -> Vec<PeerAddr> + Send>,
 	config: P2PConfig,
 	stop_state: Arc<StopState>,
@@ -284,7 +283,7 @@ fn monitor_peers(
 
 	for x in peer_data.into_iter() {
 		match x.flags {
-			mwc_p2p::State::Banned => {
+			mwc_p2p::PeerState::Banned => {
 				let interval = Utc::now().timestamp().saturating_sub(x.last_banned);
 				// Unban peer
 				if interval >= config.ban_window.unwrap_or(BAN_WINDOW) {
@@ -302,8 +301,8 @@ fn monitor_peers(
 					banned_count += 1;
 				}
 			}
-			mwc_p2p::State::Healthy => healthy_count += 1,
-			mwc_p2p::State::Defunct => defuncts.push(x),
+			mwc_p2p::PeerState::Healthy => healthy_count += 1,
+			mwc_p2p::PeerState::Defunct => defuncts.push(x),
 		}
 		total_count += 1;
 	}
@@ -644,7 +643,7 @@ fn panic_payload_message(payload: &(dyn Any + Send + 'static)) -> String {
 /// peers is also automatically sent after connection.
 fn listen_for_addrs(
 	peers: Arc<mwc_p2p::Peers>,
-	p2p: Arc<mwc_p2p::Server>,
+	p2p: Arc<mwc_p2p::P2PServer>,
 	connecting_history: &mut HashMap<PeerAddr, time::Instant>,
 	use_tor_connection: bool,
 	connection_threads: &mut Vec<PeerConnectThread>,
@@ -700,7 +699,7 @@ fn listen_for_addrs(
 
 		if !use_tor_connection {
 			match &addr {
-				Onion(_) => {
+				PeerAddr::Onion(_) => {
 					continue;
 				}
 				_ => {}
@@ -763,7 +762,7 @@ fn listen_for_addrs(
 					Err(e) => match e.outbound_connect_failure() {
 						OutboundConnectFailure::Ignore => {
 							// Ignore means "do not mark this peer Defunct", not
-							// that connect was perfect. Server::connect can fail
+							// that connect was perfect. P2PServer::connect can fail
 							// for local/thread/transport conditions where there
 							// is no peer reputation update to make. Log the error
 							// and let the worker complete so peer discovery stays
@@ -775,7 +774,9 @@ fn listen_for_addrs(
 						}
 						OutboundConnectFailure::MarkDefunct => {
 							debug!("Connection to the peer {} was rejected, {}", addr_c, e);
-							if let Err(e) = peers_c.update_state(&addr_c, mwc_p2p::State::Defunct) {
+							if let Err(e) =
+								peers_c.update_state(&addr_c, mwc_p2p::PeerState::Defunct)
+							{
 								error!(
 									"Failed to persist Defunct state for peer {}: {}",
 									addr_c, e
@@ -823,7 +824,7 @@ fn mark_peer_defunct_after_initial_send_failure(
 		"Failed {} to {}, marking peer Defunct. Error: {}",
 		action, addr, send_err
 	);
-	if let Err(e) = peers.update_state(addr, mwc_p2p::State::Defunct) {
+	if let Err(e) = peers.update_state(addr, mwc_p2p::PeerState::Defunct) {
 		error!("Failed to persist Defunct state for peer {}: {}", addr, e);
 		return Err(e);
 	}
@@ -942,7 +943,7 @@ mod tests {
 		let status = Arc::new(NodeSyncStatus::new(false));
 		status.update_status(SyncStatus::NoSync).unwrap();
 		let peers = Arc::new(mwc_p2p::Peers::new(
-			mwc_p2p::store::PeerStore::new(0, dir.path().to_str().unwrap()).unwrap(),
+			mwc_p2p::store::PeerDataStore::new(0, dir.path().to_str().unwrap()).unwrap(),
 			Arc::new(mwc_p2p::DummyAdapter {}),
 			&config,
 			status,
@@ -961,7 +962,7 @@ mod tests {
 							Capabilities::UNKNOWN
 						},
 					user_agent: "candidate-test".into(),
-					flags: mwc_p2p::State::Healthy,
+					flags: mwc_p2p::PeerState::Healthy,
 					last_banned: 0,
 					ban_reason: mwc_p2p::ReasonForBan::None,
 					last_connected: 1,
