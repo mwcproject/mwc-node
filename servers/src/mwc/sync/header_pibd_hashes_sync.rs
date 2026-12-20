@@ -23,6 +23,7 @@ use mwc_chain::{Chain, Error};
 use mwc_core::core::hash::Hash;
 use mwc_core::core::hash::Hashed;
 use mwc_core::core::{Segment, SegmentIdentifier};
+use mwc_core::global::PibdArchive;
 use mwc_crates::log::{error, info, warn};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::rand;
@@ -157,7 +158,7 @@ impl HeadersPibdHashSync {
 
 	pub fn snapshot_for_best_height(&self, best_height: u64) -> HeadersPibdHashSyncSnapshot {
 		let target_archive_height =
-			Chain::height_2_archive_height(self.chain.get_context_id(), best_height);
+			PibdArchive::Current.height(self.chain.get_context_id(), best_height);
 		let agreed_peers = self
 			.headers_hash_desegmenter
 			.as_ref()
@@ -344,7 +345,7 @@ impl HeadersPibdHashSync {
 	pub fn request_pre(&self, best_height: u64) -> Result<Option<SyncResponse>, Error> {
 		// Sending headers hash request to all peers that has the same archive height...
 		let target_archive_height =
-			Chain::height_2_archive_height(self.chain.get_context_id(), best_height);
+			PibdArchive::Current.height(self.chain.get_context_id(), best_height);
 
 		{
 			let mut loaded_archive_height = self.pibd_headers_are_loaded.write();
@@ -396,7 +397,7 @@ impl HeadersPibdHashSync {
 		best_height: u64,
 	) -> Result<SyncResponse, Error> {
 		let context_id = self.chain.get_context_id();
-		let target_archive_height = Chain::height_2_archive_height(context_id, best_height);
+		let target_archive_height = PibdArchive::Current.height(context_id, best_height);
 		let request_timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		self.responded_with_another_height
 			.retain(|_, response_time| response_time.elapsed() <= request_timeout);
@@ -1123,7 +1124,8 @@ mod task_tests {
 				tx_base_fee: 0,
 			};
 			info.update(
-				self.sync.target_archive_height + u64::from(global::state_sync_threshold(0)),
+				self.sync.target_archive_height
+					+ u64::from(global::state_sync_threshold(0, PibdArchive::Current)),
 				pow::Difficulty::min(),
 			);
 			let (peer, messages) = Peer::connected_for_test(info, 0, Arc::new(DummyAdapter {}));
@@ -1135,8 +1137,8 @@ mod task_tests {
 		}
 
 		fn schedule(&mut self) {
-			let best_height =
-				self.sync.target_archive_height + u64::from(global::state_sync_threshold(0));
+			let best_height = self.sync.target_archive_height
+				+ u64::from(global::state_sync_threshold(0, PibdArchive::Current));
 			self.sync
 				.request_impl(&self.peers, &NodeSyncStatus::new(false), best_height)
 				.unwrap();

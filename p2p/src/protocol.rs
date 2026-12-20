@@ -481,16 +481,17 @@ impl MessageHandler for Protocol {
 					"handle_payload: start Headers Hash request for archive hegiht {}",
 					sm_req.archive_height
 				);
-				let archive_header = match self.adapter.txhashset_archive_header() {
-					Ok(header) => header,
-					Err(e) => {
-						warn!(
-							"Unable to read archive header for Headers Hash request {}. Error: {}",
-							sm_req.archive_height, e
-						);
-						return Ok(Consumed::None);
-					}
-				};
+				let (archive, archive_header) =
+					match self.adapter.txhashset_archive_header(sm_req.archive_height) {
+						Ok(header) => header,
+						Err(e) => {
+							warn!(
+								"Unable to read archive header for Headers Hash request {}. Error: {}",
+								sm_req.archive_height, e
+							);
+							return Ok(Consumed::None);
+						}
+					};
 				let archive_hash = archive_header.hash(self.server.get_context_id())?;
 				if archive_header.height != sm_req.archive_height {
 					return Ok(Consumed::Response(Msg::new(
@@ -504,7 +505,7 @@ impl MessageHandler for Protocol {
 						block_extra,
 					)?));
 				}
-				match self.adapter.prepare_segmenter() {
+				match self.adapter.prepare_segmenter(archive) {
 					Ok(segmenter) => {
 						let header = segmenter.header();
 						if header.height == sm_req.archive_height {
@@ -662,16 +663,17 @@ impl MessageHandler for Protocol {
 					"handle_payload: start PIBD request for {} at {}",
 					sm_req.hash, sm_req.height
 				);
-				let archive_header = match self.adapter.txhashset_archive_header() {
-					Ok(header) => header,
-					Err(e) => {
-						warn!(
-							"Unable to read archive header for PIBD request for {} at {}. Error: {}",
-							sm_req.hash, sm_req.height, e
-						);
-						return Ok(Consumed::None);
-					}
-				};
+				let (archive, archive_header) =
+					match self.adapter.txhashset_archive_header(sm_req.height) {
+						Ok(header) => header,
+						Err(e) => {
+							warn!(
+								"Unable to read archive header for PIBD request for {} at {}. Error: {}",
+								sm_req.hash, sm_req.height, e
+							);
+							return Ok(Consumed::None);
+						}
+					};
 				let archive_hash = archive_header.hash(self.server.get_context_id())?;
 				if archive_hash != sm_req.hash || archive_header.height != sm_req.height {
 					return Ok(Consumed::Response(Msg::new(
@@ -685,7 +687,7 @@ impl MessageHandler for Protocol {
 						block_extra,
 					)?));
 				}
-				match self.adapter.prepare_segmenter() {
+				match self.adapter.prepare_segmenter(archive) {
 					Ok(segmenter) => {
 						let header = segmenter.header();
 						let header_hash = header.hash(self.server.get_context_id())?;

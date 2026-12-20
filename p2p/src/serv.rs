@@ -958,7 +958,10 @@ impl P2PChainAdapter for DummyAdapter {
 		Ok(None)
 	}
 
-	fn txhashset_archive_header(&self) -> Result<core::BlockHeader, mwc_chain::Error> {
+	fn txhashset_archive_header(
+		&self,
+		_height: u64,
+	) -> Result<(mwc_chain::PibdArchive, core::BlockHeader), mwc_chain::Error> {
 		Err(mwc_chain::Error::Other(
 			"DummyAdapter does not support txhashset_archive_header".into(),
 		))
@@ -976,7 +979,10 @@ impl P2PChainAdapter for DummyAdapter {
 		))
 	}
 
-	fn prepare_segmenter(&self) -> Result<Segmenter, mwc_chain::Error> {
+	fn prepare_segmenter(
+		&self,
+		_archive: mwc_chain::PibdArchive,
+	) -> Result<Segmenter, mwc_chain::Error> {
 		Err(mwc_chain::Error::Other(
 			"DummyAdapter does not support prepare_segmenter".into(),
 		))

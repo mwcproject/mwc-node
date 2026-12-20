@@ -18,7 +18,7 @@ use mwc_chain::txhashset::StateSegment;
 use mwc_chain::txhashset::{Desegmenter, HeaderHashesDesegmenter};
 use mwc_chain::types::NoopAdapter;
 use mwc_chain::types::HEADERS_PER_BATCH;
-use mwc_chain::{Error, NodeSyncStatus, Options};
+use mwc_chain::{Error, NodeSyncStatus, Options, PibdArchive};
 use mwc_core::core::{
 	hash::{Hash, Hashed},
 	pmmr::segment::{Segment, SegmentIdentifier, SegmentType},
@@ -95,35 +95,43 @@ impl SegmenterResponder {
 	}
 
 	pub fn get_headers_root_hash(&self) -> Hash {
-		self.chain.segmenter().unwrap().headers_root().unwrap()
+		self.chain
+			.segmenter(PibdArchive::Current)
+			.unwrap()
+			.headers_root()
+			.unwrap()
 	}
 
 	pub fn get_headers_segment(&self, seg_id: SegmentIdentifier) -> Segment<Hash> {
-		let segmenter = self.chain.segmenter().unwrap();
+		let segmenter = self.chain.segmenter(PibdArchive::Current).unwrap();
 		segmenter.headers_segment(seg_id).unwrap()
 	}
 
 	pub fn get_bitmap_root_hash(&self) -> Hash {
-		self.chain.segmenter().unwrap().bitmap_root().unwrap()
+		self.chain
+			.segmenter(PibdArchive::Current)
+			.unwrap()
+			.bitmap_root()
+			.unwrap()
 	}
 
 	pub fn get_bitmap_segment(&self, seg_id: SegmentIdentifier) -> Segment<BitmapChunk> {
-		let segmenter = self.chain.segmenter().unwrap();
+		let segmenter = self.chain.segmenter(PibdArchive::Current).unwrap();
 		segmenter.bitmap_segment(seg_id).unwrap()
 	}
 
 	pub fn get_output_segment(&self, seg_id: SegmentIdentifier) -> Segment<OutputIdentifier> {
-		let segmenter = self.chain.segmenter().unwrap();
+		let segmenter = self.chain.segmenter(PibdArchive::Current).unwrap();
 		segmenter.output_segment(seg_id).unwrap()
 	}
 
 	pub fn get_rangeproof_segment(&self, seg_id: SegmentIdentifier) -> Segment<RangeProof> {
-		let segmenter = self.chain.segmenter().unwrap();
+		let segmenter = self.chain.segmenter(PibdArchive::Current).unwrap();
 		segmenter.rangeproof_segment(seg_id).unwrap()
 	}
 
 	pub fn get_kernel_segment(&self, seg_id: SegmentIdentifier) -> Segment<TxKernel> {
-		let segmenter = self.chain.segmenter().unwrap();
+		let segmenter = self.chain.segmenter(PibdArchive::Current).unwrap();
 		segmenter.kernel_segment(seg_id).unwrap()
 	}
 }
@@ -307,7 +315,7 @@ fn test_pibd_copy_impl(secp: &Secp256k1, src_root_dir: &str, dest_root_dir: &str
 
 	let archive_header_height = src_responder
 		.chain
-		.txhashset_archive_header_header_only()
+		.txhashset_archive_header_header_only(PibdArchive::Current)
 		.unwrap()
 		.height;
 

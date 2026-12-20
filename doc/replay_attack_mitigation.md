@@ -51,8 +51,17 @@ wallet, user can opt out if they understand and want to take the risk.
 The spent-commitment index is a best-effort replay-mitigation cache, not a
 consensus-complete history. PIBD restores the authenticated txhashset state but
 does not download the old full block bodies used to reconstruct this cache. The
-node therefore initializes an empty retained-body index after PIBD; the normal
-one-by-one body sync populates it as each following block is validated.
+node therefore initializes an empty retained-body index after PIBD. It records
+spends as it validates the following blocks.
+
+On mainnet and Floonet, new downloads select a snapshot 5,760 to 6,479 blocks
+behind the target. The replay check includes spends from the previous tip back
+through 5,040 blocks before it, inclusive. After applying 5,041 consecutive
+blocks on that branch, the index covers the whole window for the next block.
+Before that point, or after a reorganization that reaches back into missing
+history, a fresh node can accept a replay that a node with the older spend
+record rejects. Serving the two-day snapshot to older clients preserves their
+existing behavior.
 
 Index coverage or temporary readiness must never cause the chain to reset.
 During synchronization, recovery, or a reorganization, the locally retained

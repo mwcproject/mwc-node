@@ -24,6 +24,7 @@ use mwc_chain::{Chain, NodeSyncStatus, SyncStatus};
 use mwc_core::core::hash::Hash;
 use mwc_core::core::{hash::Hashed, pmmr::segment::SegmentType};
 use mwc_core::core::{OutputIdentifier, Segment, SegmentTypeIdentifier, TxKernel};
+use mwc_core::global::PibdArchive;
 use mwc_crates::log::{debug, error, info, warn};
 use mwc_crates::parking_lot::{Mutex, RecursiveRwLock, RecursiveRwLockReadGuard};
 use mwc_crates::rand;
@@ -179,7 +180,7 @@ impl StateSync {
 			.with_min_height(height)
 			.into_iter()
 			.filter(|peer| {
-				Chain::height_2_archive_height(
+				PibdArchive::Current.height(
 					self.chain.get_context_id(),
 					peer.get_info().get_height_and_difficulty().0,
 				) == height
@@ -247,7 +248,7 @@ impl StateSync {
 
 		// Let's check if we need to calculate/update archive height.
 		let target_archive_height =
-			Chain::height_2_archive_height(self.chain.get_context_id(), best_height);
+			PibdArchive::Current.height(self.chain.get_context_id(), best_height);
 
 		// After a manual head reset, discard the completed session even if
 		// peers still advertise the same target.
@@ -1419,7 +1420,11 @@ mod task_tests {
 			let chain_dir = TempDir::new().unwrap();
 			let source = init(&source_dir);
 			let chain = init(&chain_dir);
-			let root = source.segmenter().unwrap().bitmap_root().unwrap();
+			let root = source
+				.segmenter(PibdArchive::Current)
+				.unwrap()
+				.bitmap_root()
+				.unwrap();
 			let sync = StateSync::new(chain);
 			*sync.target_archive_hash.write() = genesis.hash(0).unwrap();
 			*sync.desegmenter.write() =
@@ -1465,7 +1470,12 @@ mod task_tests {
 			let (peer, messages) = Peer::connected_for_test(info, 0, Arc::new(DummyAdapter {}));
 			let peer = Arc::new(peer);
 			self.peers.add_connected(peer.clone()).unwrap();
-			let root = self.source.segmenter().unwrap().bitmap_root().unwrap();
+			let root = self
+				.source
+				.segmenter(PibdArchive::Current)
+				.unwrap()
+				.bitmap_root()
+				.unwrap();
 			self.sync
 				.responded_root_hash
 				.write()
@@ -1651,7 +1661,7 @@ mod task_tests {
 		} else {
 			&first
 		};
-		let segmenter = f.source.segmenter().unwrap();
+		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
 		let bitmap = segmenter.bitmap_segment(bitmap_id).unwrap();
 
 		// Another committed peer can fulfill the task. Responses only buffer;
@@ -1758,7 +1768,7 @@ mod task_tests {
 			.unwrap();
 		let bitmap_id = f.sync.tasks.lock()[0].id.identifier;
 		drop(session);
-		let segmenter = f.source.segmenter().unwrap();
+		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
 		f.sync
 			.receive_bitmap_segment(
 				&first,
@@ -1918,7 +1928,7 @@ mod task_tests {
 			.send_requests(&[peer.clone()], &session, &f.peers)
 			.unwrap();
 		let bitmap_id = f.sync.tasks.lock()[0].id.identifier;
-		let segmenter = f.source.segmenter().unwrap();
+		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
 		f.sync
 			.receive_bitmap_segment(
 				&peer,
@@ -2022,7 +2032,7 @@ mod task_tests {
 		assert_eq!(before.len(), 1);
 		let bitmap = f
 			.source
-			.segmenter()
+			.segmenter(PibdArchive::Current)
 			.unwrap()
 			.bitmap_segment(before[0].identifier)
 			.unwrap();
@@ -2087,7 +2097,12 @@ mod task_tests {
 			.unwrap();
 		let before = session.desegmenter.get_pibd_progress(0);
 		let id = f.sync.tasks.lock()[0].id.identifier;
-		let original = f.source.segmenter().unwrap().bitmap_segment(id).unwrap();
+		let original = f
+			.source
+			.segmenter(PibdArchive::Current)
+			.unwrap()
+			.bitmap_segment(id)
+			.unwrap();
 		let segment = Segment::from_parts(
 			id,
 			vec![],
@@ -2134,7 +2149,12 @@ mod task_tests {
 			.send_requests(&[peer.clone()], &session, &f.peers)
 			.unwrap();
 		let id = f.sync.tasks.lock()[0].id.identifier;
-		let bitmap = f.source.segmenter().unwrap().bitmap_segment(id).unwrap();
+		let bitmap = f
+			.source
+			.segmenter(PibdArchive::Current)
+			.unwrap()
+			.bitmap_segment(id)
+			.unwrap();
 		let segment = session
 			.desegmenter
 			.validate_segment(StateSegment::Bitmap(bitmap))
@@ -2372,7 +2392,7 @@ mod task_tests {
 		let id = f.sync.tasks.lock()[0].id.identifier;
 		let archive_hash = session.archive_hash;
 		drop(session);
-		let segmenter = f.source.segmenter().unwrap();
+		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
 		let wrong_id = SegmentIdentifier::new(id.height + 1, id.idx);
 
 		// Matching only the index is insufficient: a different segment height

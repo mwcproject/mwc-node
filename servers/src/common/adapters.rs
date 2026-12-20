@@ -22,7 +22,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use mwc_chain::txhashset::BitmapChunk;
-use mwc_chain::{self, BlockStatus, ChainAdapter, NodeSyncStatus, Options, SyncStatus};
+use mwc_chain::{
+	self, BlockStatus, ChainAdapter, NodeSyncStatus, Options, PibdArchive, SyncStatus,
+};
 
 use crate::common::hooks::{ChainEvents, NetEvents};
 use crate::common::types::DandelionEpoch;
@@ -834,8 +836,21 @@ where
 		}
 	}
 
-	fn txhashset_archive_header(&self) -> Result<core::BlockHeader, mwc_chain::Error> {
-		self.chain()?.txhashset_archive_header()
+	fn txhashset_archive_header(
+		&self,
+		height: u64,
+	) -> Result<(PibdArchive, core::BlockHeader), mwc_chain::Error> {
+		let chain = self.chain()?;
+		let current = chain.txhashset_archive_header(PibdArchive::Current)?;
+		if height == current.height {
+			return Ok((PibdArchive::Current, current));
+		}
+		let legacy = chain.txhashset_archive_header(PibdArchive::Legacy)?;
+		if height.abs_diff(legacy.height) < height.abs_diff(current.height) {
+			Ok((PibdArchive::Legacy, legacy))
+		} else {
+			Ok((PibdArchive::Current, current))
+		}
 	}
 
 	fn get_tmp_dir(&self) -> Result<PathBuf, mwc_chain::Error> {
@@ -846,11 +861,11 @@ where
 		self.chain()?.get_tmpfile_pathname(tmpfile_name)
 	}
 
-	fn prepare_segmenter(&self) -> Result<Segmenter, mwc_chain::Error> {
+	fn prepare_segmenter(&self, archive: PibdArchive) -> Result<Segmenter, mwc_chain::Error> {
 		if self.sync_state.get_status().is_syncing() {
 			return Err(mwc_chain::Error::ChainInSync);
 		}
-		self.chain()?.segmenter()
+		self.chain()?.segmenter(archive)
 	}
 
 	fn get_kernel_segment(
@@ -861,9 +876,9 @@ where
 		if self.sync_state.get_status().is_syncing() {
 			return Err(mwc_chain::Error::ChainInSync);
 		}
-		let (chain, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
+		let (chain, archive, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
 		mwc_chain::txhashset::validate_kernel_segment_request(id, archive_header.kernel_mmr_size)?;
-		let segmenter = self.segmenter_for_archive_hash_checked(&chain, hash)?;
+		let segmenter = self.segmenter_for_archive_hash_checked(&chain, archive, hash)?;
 		segmenter.kernel_segment(id)
 	}
 
@@ -875,9 +890,9 @@ where
 		if self.sync_state.get_status().is_syncing() {
 			return Err(mwc_chain::Error::ChainInSync);
 		}
-		let (chain, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
+		let (chain, archive, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
 		mwc_chain::txhashset::validate_bitmap_segment_request(id, archive_header.output_mmr_size)?;
-		let segmenter = self.segmenter_for_archive_hash_checked(&chain, hash)?;
+		let segmenter = self.segmenter_for_archive_hash_checked(&chain, archive, hash)?;
 		segmenter.bitmap_segment(id)
 	}
 
@@ -889,12 +904,12 @@ where
 		if self.sync_state.get_status().is_syncing() {
 			return Err(mwc_chain::Error::ChainInSync);
 		}
-		let (chain, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
+		let (chain, archive, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
 		// Validate the peer-controlled id before Chain::segmenter(). On a cache
 		// miss, segmenter initialization rewinds the txhashset and builds the
 		// bitmap accumulator, so invalid requests must be rejected first.
 		mwc_chain::txhashset::validate_output_segment_request(id, archive_header.output_mmr_size)?;
-		let segmenter = self.segmenter_for_archive_hash_checked(&chain, hash)?;
+		let segmenter = self.segmenter_for_archive_hash_checked(&chain, archive, hash)?;
 		segmenter.output_segment(id)
 	}
 
@@ -906,14 +921,14 @@ where
 		if self.sync_state.get_status().is_syncing() {
 			return Err(mwc_chain::Error::ChainInSync);
 		}
-		let (chain, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
+		let (chain, archive, archive_header) = self.chain_and_archive_header_for_hash(hash)?;
 		// Rangeproof segments use the output MMR size at the archive header.
 		// Preflight keeps bogus peer ids from forcing segmenter cache creation.
 		mwc_chain::txhashset::validate_rangeproof_segment_request(
 			id,
 			archive_header.output_mmr_size,
 		)?;
-		let segmenter = self.segmenter_for_archive_hash_checked(&chain, hash)?;
+		let segmenter = self.segmenter_for_archive_hash_checked(&chain, archive, hash)?;
 		segmenter.rangeproof_segment(id)
 	}
 
@@ -973,18 +988,32 @@ where
 			return Err(mwc_chain::Error::ChainInSync);
 		}
 		let chain = self.chain()?;
-		let archive_header = chain.txhashset_archive_header()?;
-		mwc_chain::txhashset::validate_header_hashes_segment_request(id, archive_header.height)?;
-		let archive_hash = archive_header.hash(self.context_id)?;
-		let chain_header_hashes_root = chain.header_hashes_root(&archive_header)?;
-		if header_hashes_root != chain_header_hashes_root {
-			return Err(mwc_chain::Error::SegmenterHeaderMismatch(
-				archive_hash,
-				archive_header.height,
-			));
+
+		// The legacy tree can have more leaves, so an id outside the current
+		// tree may still be valid for the legacy snapshot.
+		let current = chain.txhashset_archive_header(PibdArchive::Current)?;
+		if mwc_chain::txhashset::validate_header_hashes_segment_request(id, current.height).is_ok()
+			&& chain.header_hashes_root(&current)? == header_hashes_root
+		{
+			let hash = current.hash(self.context_id)?;
+			let segmenter =
+				self.segmenter_for_archive_hash_checked(&chain, PibdArchive::Current, hash)?;
+			return segmenter.headers_segment(id);
 		}
-		let segmenter = self.segmenter_for_archive_hash_checked(&chain, archive_hash)?;
-		segmenter.headers_segment(id)
+
+		let legacy = chain.txhashset_archive_header(PibdArchive::Legacy)?;
+		mwc_chain::txhashset::validate_header_hashes_segment_request(id, legacy.height)?;
+		if chain.header_hashes_root(&legacy)? == header_hashes_root {
+			let hash = legacy.hash(self.context_id)?;
+			let segmenter =
+				self.segmenter_for_archive_hash_checked(&chain, PibdArchive::Legacy, hash)?;
+			return segmenter.headers_segment(id);
+		}
+
+		Err(mwc_chain::Error::SegmenterHeaderMismatch(
+			current.hash(self.context_id)?,
+			current.height,
+		))
 	}
 
 	fn receive_header_hashes_segment(
@@ -1154,25 +1183,30 @@ where
 	fn chain_and_archive_header_for_hash(
 		&self,
 		hash: Hash,
-	) -> Result<(Arc<mwc_chain::Chain>, BlockHeader), mwc_chain::Error> {
+	) -> Result<(Arc<mwc_chain::Chain>, PibdArchive, BlockHeader), mwc_chain::Error> {
 		let chain = self.chain()?;
-		let archive_header = chain.txhashset_archive_header()?;
-		let head_hash = archive_header.hash(self.context_id)?;
-		if head_hash != hash {
-			return Err(mwc_chain::Error::SegmenterHeaderMismatch(
-				head_hash,
-				archive_header.height,
-			));
+		let current = chain.txhashset_archive_header(PibdArchive::Current)?;
+		let current_hash = current.hash(self.context_id)?;
+		if current_hash == hash {
+			return Ok((chain, PibdArchive::Current, current));
 		}
-		Ok((chain, archive_header))
+		let legacy = chain.txhashset_archive_header(PibdArchive::Legacy)?;
+		if legacy.hash(self.context_id)? == hash {
+			return Ok((chain, PibdArchive::Legacy, legacy));
+		}
+		Err(mwc_chain::Error::SegmenterHeaderMismatch(
+			current_hash,
+			current.height,
+		))
 	}
 
 	fn segmenter_for_archive_hash_checked(
 		&self,
 		chain: &mwc_chain::Chain,
+		archive: PibdArchive,
 		hash: Hash,
 	) -> Result<Segmenter, mwc_chain::Error> {
-		let segmenter = chain.segmenter()?;
+		let segmenter = chain.segmenter(archive)?;
 		// Second check is needed because of possible race condition,  archive height can be changed
 		let segmenter_hash = segmenter.header().hash(self.context_id)?;
 		if segmenter_hash != hash {

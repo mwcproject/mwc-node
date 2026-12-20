@@ -709,6 +709,7 @@ mod tests {
 	use mwc_chain::pibd_params;
 	use mwc_chain::types::NoopAdapter;
 	use mwc_core::core::pmmr::{self, ReadablePMMR, VecBackend, PMMR};
+	use mwc_core::global::PibdArchive;
 	use mwc_core::{consensus, global, pow, ser::ProtocolVersion};
 	use mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_crates::tempfile::TempDir;
@@ -1317,7 +1318,7 @@ mod tests {
 				tx_base_fee: 0,
 			};
 			info.update(
-				target + u64::from(global::state_sync_threshold(0)),
+				target + u64::from(global::state_sync_threshold(0, PibdArchive::Current)),
 				pow::Difficulty::min(),
 			);
 			let (peer, receiver) = Peer::connected_for_test(info, 0, Arc::new(DummyAdapter {}));
@@ -1943,7 +1944,7 @@ mod tests {
 
 		let f = HeaderSyncFixture::new();
 		let target = global::txhashset_archive_interval(0);
-		let best_height = target + u64::from(global::state_sync_threshold(0));
+		let best_height = target + u64::from(global::state_sync_threshold(0, PibdArchive::Current));
 		let first = f.peer(1, target);
 		let second = f.peer(2, target);
 		let genesis = f.sync.chain.genesis().hash(0).unwrap();

@@ -386,6 +386,61 @@ fn next_block(
 }
 
 #[test]
+fn pibd_archive_requests_select_the_matching_snapshot() {
+	let mut f = CompactBlockFixture::new(1_934_121);
+	// At test height 30 the preferred snapshot is at 10 and the legacy one
+	// at 20. Genesis is empty. Each following block adds one kernel.
+	while f.chain.head().unwrap().height < 30 {
+		let block = f.block(&[]);
+		f.chain
+			.process_block(&mut f.secp, block, Options::NONE, HashSet::new())
+			.unwrap();
+	}
+
+	// Alternate clients. The handshake selects by height, then each body
+	// segment must use the snapshot identified by the requested block hash.
+	let id = SegmentIdentifier::new(5, 0);
+	for (height, expected) in [
+		(10, PibdArchive::Current),
+		(20, PibdArchive::Legacy),
+		(10, PibdArchive::Current),
+	] {
+		let (archive, header) = f.adapter.txhashset_archive_header(height).unwrap();
+		assert_eq!(archive, expected);
+		assert_eq!(header.height, height);
+		let segmenter = f.adapter.prepare_segmenter(archive).unwrap();
+		assert_eq!(segmenter.header(), &header);
+		let hash = header.hash(f.context).unwrap();
+		let kernels = f.adapter.get_kernel_segment(hash, id).unwrap();
+		assert_eq!(kernels.leaf_iter().count() as u64, height);
+		f.adapter.get_bitmap_segment(hash, id).unwrap();
+		f.adapter.get_output_segment(hash, id).unwrap();
+		f.adapter.get_rangeproof_segment(hash, id).unwrap();
+		f.adapter
+			.get_header_hashes_segment(segmenter.headers_root().unwrap(), id)
+			.unwrap();
+	}
+
+	// Advertise the closest snapshot on a mismatch. At the midpoint prefer
+	// the current one, and handle the full range of peer-supplied heights.
+	for (requested, expected, height) in [
+		(0, PibdArchive::Current, 10),
+		(14, PibdArchive::Current, 10),
+		(15, PibdArchive::Current, 10),
+		(16, PibdArchive::Legacy, 20),
+		(u64::MAX, PibdArchive::Legacy, 20),
+	] {
+		let (archive, header) = f.adapter.txhashset_archive_header(requested).unwrap();
+		assert_eq!((archive, header.height), (expected, height));
+	}
+	// A hash-only request gives us no height to compare.
+	assert!(matches!(
+		f.adapter.get_kernel_segment(Hash::default(), id),
+		Err(mwc_chain::Error::SegmenterHeaderMismatch(_, 10))
+	));
+}
+
+#[test]
 fn peer_head_follows_body_progress_at_activation() {
 	let mut f = CompactBlockFixture::new(1_934_005);
 	let block = f.block(&[]);

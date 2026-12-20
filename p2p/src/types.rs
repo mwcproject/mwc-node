@@ -1282,8 +1282,11 @@ pub trait P2PChainAdapter: Sync + Send {
 		peer_info: &PeerInfo,
 	) -> Result<Option<core::Block>, mwc_chain::Error>;
 
-	/// Header of the txhashset archive currently being served to peers.
-	fn txhashset_archive_header(&self) -> Result<core::BlockHeader, mwc_chain::Error>;
+	/// Return the closest supported snapshot, preferring the current one on ties.
+	fn txhashset_archive_header(
+		&self,
+		height: u64,
+	) -> Result<(mwc_chain::PibdArchive, core::BlockHeader), mwc_chain::Error>;
 
 	/// Get the Grin specific tmp dir
 	fn get_tmp_dir(&self) -> Result<PathBuf, mwc_chain::Error>;
@@ -1293,7 +1296,10 @@ pub trait P2PChainAdapter: Sync + Send {
 	fn get_tmpfile_pathname(&self, tmpfile_name: String) -> Result<PathBuf, mwc_chain::Error>;
 
 	/// For MWC handshake we need to have a segmenter ready with output bitmap ready and commited.
-	fn prepare_segmenter(&self) -> Result<Segmenter, mwc_chain::Error>;
+	fn prepare_segmenter(
+		&self,
+		archive: mwc_chain::PibdArchive,
+	) -> Result<Segmenter, mwc_chain::Error>;
 
 	fn get_kernel_segment(
 		&self,

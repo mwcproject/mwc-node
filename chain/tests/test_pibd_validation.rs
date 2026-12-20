@@ -21,6 +21,7 @@ use mwc_chain::pibd_params;
 use mwc_chain::txhashset::BitmapAccumulator;
 use mwc_chain::txhashset::{BitmapChunk, Desegmenter};
 use mwc_chain::types::NoopAdapter;
+use mwc_chain::PibdArchive;
 use mwc_core::core::hash::Hashed;
 use mwc_core::core::pmmr;
 use mwc_core::core::TxKernel;
@@ -68,7 +69,9 @@ fn test_pibd_chain_validation_impl(secp: &Secp256k1, is_test_chain: bool, src_ro
 		let sh = src_chain.get_header_by_height(0).unwrap();
 		println!("Source Genesis - {}", sh.hash(0).unwrap());
 
-		let horizon_header = src_chain.txhashset_archive_header().unwrap();
+		let horizon_header = src_chain
+			.txhashset_archive_header(PibdArchive::Current)
+			.unwrap();
 
 		println!("Horizon header: {:?}", horizon_header);
 
@@ -81,7 +84,7 @@ fn test_pibd_chain_validation_impl(secp: &Secp256k1, is_test_chain: bool, src_ro
 
 		// Init segmenter, (note this still has to be lazy init somewhere on a peer)
 		// This is going to use the same block as horizon_header
-		let segmenter = src_chain.segmenter().unwrap();
+		let segmenter = src_chain.segmenter(PibdArchive::Current).unwrap();
 
 		let bitmap_root = segmenter.bitmap_root().unwrap();
 		println!(

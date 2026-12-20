@@ -1554,8 +1554,11 @@ impl P2PChainAdapter for Peers {
 		self.adapter.get_block(secp, h, peer_info)
 	}
 
-	fn txhashset_archive_header(&self) -> Result<core::BlockHeader, mwc_chain::Error> {
-		self.adapter.txhashset_archive_header()
+	fn txhashset_archive_header(
+		&self,
+		height: u64,
+	) -> Result<(mwc_chain::PibdArchive, core::BlockHeader), mwc_chain::Error> {
+		self.adapter.txhashset_archive_header(height)
 	}
 
 	fn get_tmp_dir(&self) -> Result<PathBuf, mwc_chain::Error> {
@@ -1567,8 +1570,11 @@ impl P2PChainAdapter for Peers {
 	}
 
 	/// For MWC handshake we need to have a segmenter ready with output bitmap ready and commited.
-	fn prepare_segmenter(&self) -> Result<Segmenter, mwc_chain::Error> {
-		self.adapter.prepare_segmenter()
+	fn prepare_segmenter(
+		&self,
+		archive: mwc_chain::PibdArchive,
+	) -> Result<Segmenter, mwc_chain::Error> {
+		self.adapter.prepare_segmenter(archive)
 	}
 
 	fn get_kernel_segment(

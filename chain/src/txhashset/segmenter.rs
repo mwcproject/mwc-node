@@ -309,7 +309,7 @@ impl Segmenter {
 	/// Whether this instance is still valid after a reset or PIBD session change.
 	///
 	/// Ordinary body reorgs deliberately do not invalidate Segmenters. The PIBD
-	/// archive point is kept at least `state_sync_threshold` blocks behind HEAD
+	/// archive point is kept at least two days behind HEAD on mainnet
 	/// (and rounded down to an archive interval), which is intended to keep it
 	/// behind normal reorgs. If an exceptional deeper reorg crosses an in-flight
 	/// archive point, the receiver validates every segment against the PMMR roots

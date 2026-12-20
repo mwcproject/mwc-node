@@ -21,7 +21,7 @@ use mwc_core::core::{
 	block, pmmr, transaction, Block, BlockHeader, Inputs, KernelFeatures, Output, OutputFeatures,
 	Transaction,
 };
-use mwc_core::global::ChainTypes;
+use mwc_core::global::{ChainTypes, PibdArchive};
 use mwc_core::libtx::proof::{self, ProofBuild};
 use mwc_core::libtx::{self, Error, ProofBuilder};
 use mwc_core::pow::Difficulty;
@@ -1415,7 +1415,7 @@ fn rewind_bad_block_uses_canonical_header_head_and_invalidates_pibd_state() {
 	let block_b = prepare_block(&mut secp, &kc, &block_a.header, &chain, 2);
 	process_header(&chain, &block_b.header);
 
-	let old_segmenter = chain.segmenter().unwrap();
+	let old_segmenter = chain.segmenter(PibdArchive::Current).unwrap();
 	assert!(old_segmenter.is_current());
 
 	// Preserve the authoritative selected hash while making the redundant cached
@@ -2161,7 +2161,7 @@ fn mine_reorg() {
 		let head = chain.head().unwrap();
 		assert_eq!(head.height, NUM_BLOCKS_MAIN);
 		assert_eq!(head.hash(0).unwrap(), prev.hash(0).unwrap());
-		let old_segmenter = chain.segmenter().unwrap();
+		let old_segmenter = chain.segmenter(PibdArchive::Current).unwrap();
 		assert!(old_segmenter.is_current());
 		assert!(old_segmenter.bitmap_root().is_ok());
 

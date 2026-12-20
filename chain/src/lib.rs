@@ -49,6 +49,7 @@ pub use crate::types::{
 	BlockStatus, ChainAdapter, ChainHeadReset, NodeSyncStatus, Options, PibdResetMode, SyncStatus,
 	Tip, TxHashsetStateValidationStage,
 };
+pub use mwc_core::global::PibdArchive;
 
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader};

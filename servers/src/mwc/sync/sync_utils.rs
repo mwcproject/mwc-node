@@ -15,7 +15,8 @@
 // sync_utils contain banch of shared between mutiple sync modules routines
 // Normally we would put that into the base class, but rust doesn't support that.
 
-use mwc_chain::{Chain, Error};
+use mwc_chain::Error;
+use mwc_core::global::PibdArchive;
 use mwc_p2p::{Capabilities, Peer, Peers};
 use std::cmp;
 use std::collections::HashMap;
@@ -175,7 +176,7 @@ pub fn get_qualify_peers(
 		.into_iter()
 		.filter(|peer| {
 			let (height, _) = peer.get_info().get_height_and_difficulty();
-			Chain::height_2_archive_height(peers.get_context_id(), height) == archive_height
+			PibdArchive::Current.height(peers.get_context_id(), height) == archive_height
 				&& peer.get_info().capabilities.contains(capability)
 		})
 		.collect()

@@ -21,8 +21,8 @@ use crate::consensus;
 use crate::consensus::{
 	graph_weight, Error, HeaderDifficultyInfo, IntoHeaderDifficultyInfo, BASE_EDGE_BITS,
 	BLOCK_KERNEL_WEIGHT, BLOCK_OUTPUT_WEIGHT, COINBASE_MATURITY, CUT_THROUGH_HORIZON, DAY_HEIGHT,
-	DEFAULT_MIN_EDGE_BITS, INITIAL_DIFFICULTY, MAX_BLOCK_WEIGHT, PROOFSIZE, SECOND_POW_EDGE_BITS,
-	STATE_SYNC_THRESHOLD,
+	DEFAULT_MIN_EDGE_BITS, INITIAL_DIFFICULTY, LEGACY_STATE_SYNC_THRESHOLD, MAX_BLOCK_WEIGHT,
+	PROOFSIZE, SECOND_POW_EDGE_BITS, STATE_SYNC_THRESHOLD,
 };
 use crate::core::block::Block;
 use crate::difficulty_cache::DifficultyCache;
@@ -112,7 +112,7 @@ pub const COMPACTION_CHECK: u64 = DAY_HEIGHT;
 /// Number of blocks to reuse a txhashset zip for (automated testing and user testing).
 pub const TESTING_TXHASHSET_ARCHIVE_INTERVAL: u64 = 10;
 
-/// Number of blocks to reuse a txhashset zip for.
+/// Number of blocks between consecutive PIBD snapshots.
 pub const TXHASHSET_ARCHIVE_INTERVAL: u64 = 12 * 60;
 
 /// MWC - all DNS hosts are updated with seed1.mwc.mw/seed2.mwc.mw and others
@@ -562,16 +562,39 @@ pub fn cut_through_horizon(context_id: u32) -> u32 {
 	}
 }
 
-/// Threshold at which we can request a txhashset (and full blocks from)
-pub fn state_sync_threshold(context_id: u32) -> u32 {
-	match get_chain_type(context_id) {
-		ChainTypes::AutomatedTesting => TESTING_STATE_SYNC_THRESHOLD,
-		ChainTypes::UserTesting => TESTING_STATE_SYNC_THRESHOLD,
-		_ => STATE_SYNC_THRESHOLD,
+/// Only these two snapshot distances may trigger a PIBD rewind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PibdArchive {
+	/// Used for all new downloads.
+	Current,
+	/// Served to older peers requesting the two-day snapshot.
+	Legacy,
+}
+
+impl PibdArchive {
+	/// Round down to the common archive boundary for this snapshot.
+	pub fn height(self, context_id: u32, head: u64) -> u64 {
+		let distance = state_sync_threshold(context_id, self);
+		let height = head.saturating_sub(u64::from(distance));
+		height - height % txhashset_archive_interval(context_id)
 	}
 }
 
-/// Number of blocks to reuse a txhashset zip for.
+/// Distance in blocks from the tip to the snapshot before archive rounding.
+pub fn state_sync_threshold(context_id: u32, archive: PibdArchive) -> u32 {
+	match (get_chain_type(context_id), archive) {
+		(ChainTypes::AutomatedTesting | ChainTypes::UserTesting, PibdArchive::Current) => {
+			TESTING_STATE_SYNC_THRESHOLD
+		}
+		(ChainTypes::AutomatedTesting | ChainTypes::UserTesting, PibdArchive::Legacy) => {
+			TESTING_STATE_SYNC_THRESHOLD / 2
+		}
+		(_, PibdArchive::Current) => STATE_SYNC_THRESHOLD,
+		(_, PibdArchive::Legacy) => LEGACY_STATE_SYNC_THRESHOLD,
+	}
+}
+
+/// Number of blocks between consecutive PIBD snapshots.
 pub fn txhashset_archive_interval(context_id: u32) -> u64 {
 	match get_chain_type(context_id) {
 		ChainTypes::AutomatedTesting => TESTING_TXHASHSET_ARCHIVE_INTERVAL,

@@ -162,13 +162,12 @@ pub const BASE_EDGE_BITS: u8 = 24;
 /// easier to reason about.
 pub const CUT_THROUGH_HORIZON: u32 = WEEK_HEIGHT as u32;
 
-/// Default number of blocks in the past to determine the height where we request
-/// a txhashset (and full blocks from). Needs to be long enough to not overlap with
-/// a long reorg.
-/// Rational behind the value is the longest bitcoin fork was about 30 blocks, so 5h.
-/// We add an order of magnitude to be safe and round to 2x24h of blocks to make it
-/// easier to reason about.
-pub const STATE_SYNC_THRESHOLD: u32 = 2 * DAY_HEIGHT as u32;
+/// Download four days of bodies after PIBD so the inclusive half-horizon
+/// replay window is populated by the time we reach the advertised tip.
+pub const STATE_SYNC_THRESHOLD: u32 = 4 * DAY_HEIGHT as u32;
+
+/// Older peers request snapshots two days behind the tip. Serving only.
+pub const LEGACY_STATE_SYNC_THRESHOLD: u32 = 2 * DAY_HEIGHT as u32;
 
 /// Size Weight of an input when counted against the max block weight capacity
 pub const BLOCK_INPUT_WEIGHT: u64 = 1;
@@ -534,7 +533,8 @@ pub(crate) fn next_difficulty_from_diff_data(
 				"consensus::next_difficulty, diff_sum={} block_time_sec={}",
 				diff_sum, BLOCK_TIME_SEC
 			))
-		})? / max(1u128, adj_ts as u128);
+		})?
+		/ max(1u128, adj_ts as u128);
 	// It is implicit change in consensus, in case if difficulty will skyrocket, we don't want to go offline because of that.
 	// In case of overflow we will specify maximum possible difficulty
 	let res_difficulty = match u64::try_from(res_difficulty) {

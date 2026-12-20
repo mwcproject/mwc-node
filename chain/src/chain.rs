@@ -40,6 +40,7 @@ use mwc_core::core::{
 	Transaction, TransactionBody, TxKernel,
 };
 use mwc_core::difficulty_cache::DifficultyCache;
+use mwc_core::global::PibdArchive;
 use mwc_core::pow;
 use mwc_core::ser;
 use mwc_core::ser::ProtocolVersion;
@@ -124,7 +125,8 @@ pub struct Chain {
 	adapter: Arc<dyn ChainAdapter + Send + Sync>,
 	txhashset: Arc<RecursiveRwLock<txhashset::TxHashSet>>, // Lock order (with childrer):   2
 	header_pmmr: Arc<RecursiveRwLock<HeaderPMMR<'static>>>, // Lock order  (with childrer):  1
-	pibd_segmenter: Arc<RecursiveRwLock<Option<Segmenter>>>,
+	pibd_segmenter_current: RecursiveRwLock<Option<Segmenter>>,
+	pibd_segmenter_legacy: RecursiveRwLock<Option<Segmenter>>,
 	// POW verification function
 	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
 	archive_mode: bool,
@@ -444,9 +446,8 @@ impl Chain {
 	/// Invalidate every PIBD producer or consumer derived from the current PMMR state.
 	///
 	/// Callers that can invalidate a PIBD session's PMMR snapshot must advance this
-	/// generation while holding the PMMR locks. Do not take `pibd_segmenter`
-	/// here: `segmenter()` takes the cache lock before the PMMR locks, so doing so
-	/// would invert the lock order.
+	/// generation while holding the PMMR locks. Taking either segmenter cache
+	/// lock here would invert the lock order used by `segmenter()`.
 	///
 	/// Exhaustion fails closed instead of wrapping to a value held by an old
 	/// Segmenter or Desegmenter. A process restart safely resets the generation
@@ -560,7 +561,8 @@ impl Chain {
 			adapter,
 			txhashset: Arc::new(RecursiveRwLock::new(txhashset)),
 			header_pmmr: Arc::new(RecursiveRwLock::new(header_pmmr)),
-			pibd_segmenter: Arc::new(RecursiveRwLock::new(None)),
+			pibd_segmenter_current: RecursiveRwLock::new(None),
+			pibd_segmenter_legacy: RecursiveRwLock::new(None),
 			pow_verifier,
 			archive_mode,
 			genesis: genesis,
@@ -2082,22 +2084,17 @@ impl Chain {
 		pipe::rewind_and_apply_header_fork(self.store.get_context_id(), header, ext, batch)
 	}
 
-	/// The segmenter is responsible for generation PIBD segments.
-	/// We cache a segmenter instance based on the current archve period (new period every 12 hours).
-	/// This allows us to efficiently generate bitmap segments for the current archive period.
-	///
-	/// It is a relatively expensive operation to initializa and cache a new segmenter instance
-	/// as this involves rewinding the txhashet by approx 720 blocks (12 hours).
-	///
-	/// Caller is responsible for only doing this when required.
-	/// Caller should verify a peer segment request is valid before calling this for example.
-	///
-	pub fn segmenter(&self) -> Result<Segmenter, Error> {
+	/// Cache each archive independently so alternating requests do not repeatedly
+	/// rewind the shared txhashset. Validate peer requests before calling this.
+	pub fn segmenter(&self, archive: PibdArchive) -> Result<Segmenter, Error> {
+		let slot = match archive {
+			PibdArchive::Current => &self.pibd_segmenter_current,
+			PibdArchive::Legacy => &self.pibd_segmenter_legacy,
+		};
 		loop {
-			// The archive header corresponds to the data we will segment.
-			let archive_header = self.txhashset_archive_header()?;
+			let archive_header = self.txhashset_archive_header(archive)?;
 
-			if let Some(x) = self.pibd_segmenter.read().as_ref() {
+			if let Some(x) = slot.read().as_ref() {
 				if x.header() == &archive_header && x.is_current() {
 					return Ok(x.clone());
 				}
@@ -2105,14 +2102,14 @@ impl Chain {
 
 			// We have no current cached segmenter. Take the write lock before
 			// initializing so concurrent callers do not all run the expensive path.
-			let mut cache = self.pibd_segmenter.write();
+			let mut cache = slot.write();
 			if let Some(x) = cache.as_ref() {
 				if x.header() == &archive_header && x.is_current() {
 					return Ok(x.clone());
 				}
 			}
 
-			let segmenter = self.init_segmenter(&archive_header)?;
+			let segmenter = self.init_segmenter(archive, &archive_header)?;
 			if !segmenter.is_current() {
 				drop(cache);
 				continue;
@@ -2166,7 +2163,11 @@ impl Chain {
 
 	/// This is an expensive rewind to recreate bitmap state but we only need to do this once.
 	/// Caller is responsible for "caching" the segmenter (per archive period) for reuse.
-	fn init_segmenter(&self, header: &BlockHeader) -> Result<Segmenter, Error> {
+	fn init_segmenter(
+		&self,
+		archive: PibdArchive,
+		header: &BlockHeader,
+	) -> Result<Segmenter, Error> {
 		let now = Instant::now();
 		let context_id = self.store.get_context_id();
 		let header_hash = header.hash(context_id)?;
@@ -2191,7 +2192,7 @@ impl Chain {
 					.map_err(|e| Error::StoreErr(e, "init_segmenter HEAD".to_owned()))?;
 				let (_, canonical_body_head) =
 					canonical_tip_header("init_segmenter HEAD", &persisted_body_head, &batch)?;
-				Self::height_2_archive_height(context_id, canonical_body_head.height)
+				archive.height(context_id, canonical_body_head.height)
 			};
 			if header.height != archive_height {
 				return Err(Error::ChainInSyncing(format!(
@@ -2338,22 +2339,8 @@ impl Chain {
 		Ok(session)
 	}
 
-	/// Static method to convert height to archive height. Used in chain and also in Sync process
-	pub fn height_2_archive_height(context_id: u32, height: u64) -> u64 {
-		let sync_threshold = u64::from(global::state_sync_threshold(context_id));
-		let archive_interval = global::txhashset_archive_interval(context_id);
-		let mut archive_height = height.saturating_sub(sync_threshold);
-		archive_height = archive_height.saturating_sub(archive_height % archive_interval);
-		archive_height
-	}
-
-	/// To support the ability to download the txhashset from multiple peers in parallel,
-	/// the peers must all agree on the exact binary representation of the txhashset.
-	/// This means compacting and rewinding to the exact same header.
-	/// Since compaction is a heavy operation, peers can agree to compact every 12 hours,
-	/// and no longer support requesting arbitrary txhashsets.
-	/// Here we return the header of the txhashset we are currently offering to peers.
-	pub fn txhashset_archive_header(&self) -> Result<BlockHeader, Error> {
+	/// Resolve a supported snapshot against the canonical body head.
+	pub fn txhashset_archive_header(&self, archive: PibdArchive) -> Result<BlockHeader, Error> {
 		let context_id = self.store.get_context_id();
 		// Derive the archive period from the header selected by HEAD rather than
 		// trusting its redundant cached height. Keep the selector and selected
@@ -2367,7 +2354,7 @@ impl Chain {
 				canonical_tip_header("txhashset archive HEAD", &persisted_body_head, &batch)?;
 			canonical_body_head
 		};
-		let txhashset_height = Self::height_2_archive_height(context_id, body_head.height);
+		let txhashset_height = archive.height(context_id, body_head.height);
 
 		debug!(
 			"txhashset_archive_header: body_head - {}, {}, txhashset height - {}",
@@ -2390,10 +2377,12 @@ impl Chain {
 
 	/// Return the Block Header at the txhashset horizon, considering only the
 	/// contents of the header PMMR
-	pub fn txhashset_archive_header_header_only(&self) -> Result<BlockHeader, Error> {
+	pub fn txhashset_archive_header_header_only(
+		&self,
+		archive: PibdArchive,
+	) -> Result<BlockHeader, Error> {
 		let header_head = self.header_head()?;
-		let txhashset_height =
-			Self::height_2_archive_height(self.store.get_context_id(), header_head.height);
+		let txhashset_height = archive.height(self.store.get_context_id(), header_head.height);
 		self.get_header_by_height(txhashset_height)
 	}
 
@@ -6449,6 +6438,24 @@ mod tests {
 	}
 
 	#[test]
+	fn pibd_archive_distances_cover_the_replay_window() {
+		for network in [global::ChainTypes::Mainnet, global::ChainTypes::Floonet] {
+			global::set_local_chain_type(network);
+			// The target stays fixed for 720 blocks. Even at the boundary the
+			// downloaded bodies must cover both ends of the replay window.
+			for offset in 0..720 {
+				let head = 72_000 + offset;
+				let current = PibdArchive::Current.height(0, head);
+				assert_eq!(current, 72_000 - 5_760);
+				assert!(head - current > u64::from(global::cut_through_horizon(0)) / 2);
+				assert_eq!(PibdArchive::Legacy.height(0, head), 72_000 - 2_880);
+			}
+			assert_eq!(PibdArchive::Current.height(0, 5_759), 0);
+			assert_eq!(PibdArchive::Legacy.height(0, 2_879), 0);
+		}
+	}
+
+	#[test]
 	fn segmenter_archive_height_uses_header_selected_by_head() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
@@ -6461,16 +6468,16 @@ mod tests {
 		// Put the canonical head exactly on an archive-period transition. Moving
 		// only the redundant cached height down by one then selects the preceding
 		// archive period if a caller trusts Tip.height directly.
-		let head_height =
-			u64::from(global::state_sync_threshold(0)) + global::txhashset_archive_interval(0);
+		let head_height = u64::from(global::state_sync_threshold(0, PibdArchive::Current))
+			+ global::txhashset_archive_interval(0);
 		let chain = mine_chain(&chain_dir, head_height + 1);
 		let canonical_head = chain.store.head().unwrap();
 		assert_eq!(canonical_head.height, head_height);
-		let canonical_archive_height = Chain::height_2_archive_height(0, canonical_head.height);
+		let canonical_archive_height = PibdArchive::Current.height(0, canonical_head.height);
 
 		let mut stale_head = canonical_head;
 		stale_head.height = stale_head.height.checked_sub(1).unwrap();
-		let stale_archive_height = Chain::height_2_archive_height(0, stale_head.height);
+		let stale_archive_height = PibdArchive::Current.height(0, stale_head.height);
 		assert_ne!(stale_archive_height, canonical_archive_height);
 		let stale_archive_header = chain.get_header_by_height(stale_archive_height).unwrap();
 		let canonical_archive_header = chain
@@ -6484,7 +6491,7 @@ mod tests {
 		}
 		assert_eq!(chain.head().unwrap(), stale_head);
 
-		let err = match chain.init_segmenter(&stale_archive_header) {
+		let err = match chain.init_segmenter(PibdArchive::Current, &stale_archive_header) {
 			Ok(_) => panic!("stale archive header unexpectedly initialized a segmenter"),
 			Err(err) => err,
 		};
@@ -6497,10 +6504,12 @@ mod tests {
 		// The public selector must also use the canonicalized height so callers
 		// propose the candidate that init_segmenter will accept.
 		assert_eq!(
-			chain.txhashset_archive_header().unwrap(),
+			chain
+				.txhashset_archive_header(PibdArchive::Current)
+				.unwrap(),
 			canonical_archive_header
 		);
-		let segmenter = chain.segmenter().unwrap();
+		let segmenter = chain.segmenter(PibdArchive::Current).unwrap();
 		assert_eq!(segmenter.header(), &canonical_archive_header);
 		assert!(segmenter.is_current());
 
@@ -6519,7 +6528,7 @@ mod tests {
 		);
 		let _ = fs::remove_dir_all(&chain_dir);
 		let chain = init_automated_test_chain(&chain_dir, &secp);
-		let old_segmenter = chain.segmenter().unwrap();
+		let old_segmenter = chain.segmenter(PibdArchive::Current).unwrap();
 		assert!(old_segmenter.is_current());
 
 		chain
@@ -6783,9 +6792,11 @@ mod tests {
 	where
 		F: FnOnce() -> Result<(), Error>,
 	{
-		let old_segmenter = chain.segmenter().unwrap();
+		let old_segmenter = chain.segmenter(PibdArchive::Current).unwrap();
+		let legacy = chain.segmenter(PibdArchive::Legacy).unwrap();
 		assert!(old_segmenter.is_current());
 		assert!(old_segmenter.bitmap_root().is_ok());
+		assert!(legacy.bitmap_root().is_ok());
 		let generation_before = chain.pibd_state_generation.load(Ordering::SeqCst);
 
 		reset().unwrap();
@@ -6796,9 +6807,12 @@ mod tests {
 		);
 		assert!(!old_segmenter.is_current());
 		assert!(old_segmenter.bitmap_root().is_err());
-		assert!(!chain.pibd_segmenter.read().as_ref().unwrap().is_current());
+		assert!(legacy.bitmap_root().is_err());
+		for slot in [&chain.pibd_segmenter_current, &chain.pibd_segmenter_legacy] {
+			assert!(!slot.read().as_ref().unwrap().is_current());
+		}
 
-		let fresh_segmenter = chain.segmenter().unwrap();
+		let fresh_segmenter = chain.segmenter(PibdArchive::Current).unwrap();
 		assert!(fresh_segmenter.is_current());
 		assert!(fresh_segmenter.bitmap_root().is_ok());
 	}

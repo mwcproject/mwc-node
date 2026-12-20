@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use self::chain_test_helper::clean_output_dir;
 use mwc_chain::types::{NoopAdapter, Options};
+use mwc_chain::PibdArchive;
 use mwc_core::core::hash::Hashed;
 use mwc_core::{genesis, global, pow};
 use mwc_crates::secp::{ContextFlag, Secp256k1};
@@ -88,7 +89,9 @@ fn test_header_perf_impl(
 		let dh = dest_chain.get_header_by_height(0).unwrap();
 		debug!("Destination Genesis - {}", dh.hash(0).unwrap());
 
-		let horizon_header = src_chain.txhashset_archive_header().unwrap();
+		let horizon_header = src_chain
+			.txhashset_archive_header(PibdArchive::Current)
+			.unwrap();
 
 		debug!("Horizon header: {:?}", horizon_header);
 

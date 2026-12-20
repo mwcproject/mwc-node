@@ -28,6 +28,7 @@ use mwc_chain::txhashset::BitmapChunk;
 use mwc_chain::{Chain, ChainHeadReset, Error, NodeSyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader, OutputIdentifier, Segment, TxKernel};
+use mwc_core::global::PibdArchive;
 use mwc_crates::log::{debug, info};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::secp::pedersen::RangeProof;
@@ -104,7 +105,7 @@ impl SyncManager {
 			.into_iter()
 			.map(|peer| {
 				let (height, _) = peer.get_info().get_height_and_difficulty();
-				(Chain::height_2_archive_height(context_id, height), height)
+				(PibdArchive::Current.height(context_id, height), height)
 			})
 			.collect();
 		let required_responses = sync_target_votes.len() / 2 + 1;
@@ -625,7 +626,10 @@ mod pibd_successor_flow {
 					self.manager.sync_state.clone(),
 					self.manager.stop_state.clone(),
 					archive_height
-						+ u64::from(global::state_sync_threshold(self.chain.get_context_id())),
+						+ u64::from(global::state_sync_threshold(
+							self.chain.get_context_id(),
+							PibdArchive::Current,
+						)),
 				)
 				.unwrap()
 		}
@@ -719,7 +723,10 @@ mod pibd_successor_flow {
 		let replacement_rx = connect_sync_supplier(&fixture, 3, true);
 		// The fixture already has the validated chain through the archive height.
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		fixture
 			.manager
 			.request_chain(&fixture.peers, best_height)
@@ -1099,7 +1106,10 @@ mod pibd_successor_flow {
 			(tip.total_difficulty + Difficulty::from_num(200)).unwrap(),
 		);
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		fixture
 			.manager
 			.sync_state
@@ -1222,7 +1232,10 @@ mod pibd_successor_flow {
 		let failed = fixture.peers.get_connected_peer(&peer(2)).unwrap();
 		drop(failed_rx);
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		let poll = || {
 			fixture
 				.manager
@@ -1272,7 +1285,10 @@ mod pibd_successor_flow {
 			.reset_pibd_chain(mwc_chain::PibdResetMode::Body)
 			.unwrap();
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		let result = fixture
 			.manager
 			.request_chain(&fixture.peers, best_height)
@@ -1290,7 +1306,10 @@ mod pibd_successor_flow {
 		let fixture = SyncManagerFixture::new(961_115);
 		let rx = connect_sync_supplier(&fixture, 1, false);
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		fixture
 			.manager
 			.request_chain(&fixture.peers, best_height)
@@ -1341,7 +1360,10 @@ mod pibd_successor_flow {
 	fn regular_headers_and_bodies_start_only_after_validation() {
 		let fixture = SyncManagerFixture::new(961_113);
 		let best_height = ARCHIVE_HEIGHT
-			+ u64::from(global::state_sync_threshold(fixture.chain.get_context_id()));
+			+ u64::from(global::state_sync_threshold(
+				fixture.chain.get_context_id(),
+				PibdArchive::Current,
+			));
 		let header_rx = connect_sync_supplier(&fixture, 1, true);
 		let body_rx = connect_sync_supplier(&fixture, 2, false);
 		fixture
@@ -1391,7 +1413,7 @@ mod pibd_successor_flow {
 		fixture.block = fixture.chain.get_block_for_header(&successor).unwrap();
 		// Plan requests using a separate receiver. Starting PIBD clears its body.
 		let (root, archive_hash, bitmap, output, rangeproof, kernel) = {
-			let segmenter = fixture.chain.segmenter().unwrap();
+			let segmenter = fixture.chain.segmenter(PibdArchive::Current).unwrap();
 			assert_eq!(segmenter.header().height, ARCHIVE_HEIGHT);
 			let root = segmenter.bitmap_root().unwrap();
 			let dir = TempDir::new().unwrap();

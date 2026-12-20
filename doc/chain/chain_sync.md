@@ -110,7 +110,7 @@ Current mainnet and Floonet values are:
 
 | Parameter | Blocks | Purpose |
 | --- | ---: | --- |
-| State-sync threshold | 2,880 | Keep the snapshot roughly two days behind the advertised tip. |
+| State-sync threshold | 5,760 | Download at least four days of bodies to populate the spent-commitment replay index. |
 | Archive interval | 720 | Round snapshots to a common half-day boundary. |
 | Cut-through horizon | 10,080 | Retain roughly a week of recent block history for ordinary catch-up and rewinds. |
 
@@ -118,8 +118,8 @@ These times assume the target one-minute block interval; the rules use block
 counts. Automated and user-testing networks have smaller values. The archive
 point and pruning horizon are different parameters. They are defined in
 [consensus](../../core/src/consensus.rs) and
-[global network parameters](../../core/src/global.rs); the calculation is in
-[Chain::height_2_archive_height](../../chain/src/chain.rs).
+[global network parameters](../../core/src/global.rs). The latter defines
+`PibdArchive::height()`, which calculates the snapshot height.
 
 Archive nodes can start with one suitable supplier. They skip the following
 bootstrap votes and use ordinary header and block requests throughout.
@@ -255,11 +255,15 @@ The source of these rules is
 
 ### Serving other nodes
 
-A normal node can serve PIBD snapshots; serving them does not require archive
-mode. The producer prepares state at its current archive height and generates
-proof-bearing segments. The receiver must use a consistent archive header and
-root across suppliers. Archive mode adds the ability to serve older full block
-bodies, which is a different service.
+A normal node can serve two snapshots when it has the bodies needed to rewind.
+New downloads use the four-day snapshot. Older clients can still request the
+two-day snapshot (2,880 blocks before rounding). Both use the existing PIBD
+messages. A supplier builds each segmenter on demand and caches it separately.
+The two segmenters share the live txhashset.
+
+The receiver must use a consistent archive header and root across suppliers.
+During rollout, a new node needs enough upgraded suppliers to reach quorum
+for the four-day snapshot. It will wait for them if only older peers respond.
 
 Snapshot generation is implemented by the
 [segmenter](../../chain/src/txhashset/segmenter.rs). The request and response
