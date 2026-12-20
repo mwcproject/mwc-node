@@ -19,9 +19,10 @@ use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr;
 use mwc_core::core::pmmr::segment::{SegmentError, SegmentProof};
 use mwc_core::core::pmmr::ReadablePMMR;
-use mwc_core::core::{Segment, SegmentIdentifier};
+use mwc_core::core::{OutputIdentifier, Segment, SegmentIdentifier, TxKernel};
 use mwc_core::ser;
 use mwc_crates::croaring::Bitmap;
+use mwc_crates::secp::pedersen::RangeProof;
 use std::convert::TryInto;
 use test_pmmr::TestElem;
 
@@ -404,6 +405,73 @@ fn segment_read_rejects_oversized_counts_before_allocation() {
 			assert!(msg.contains("Segment::read_network n_leaves"), "{}", msg);
 		}
 		other => panic!("expected oversized n_leaves rejection, got {:?}", other),
+	}
+}
+
+#[test]
+fn segment_read_checks_capacity_and_memory_before_reading_positions() {
+	// Stop each input after the count. A size error instead of EOF proves the
+	// decoder rejected the declaration before trying to read any positions.
+	fn check<T: ser::NetworkReadable>() {
+		for (height, count, reason) in [
+			(1, 3u64, "segment capacity"),
+			(17, ser::READ_VEC_SIZE_LIMIT, "decode budget"),
+		] {
+			let mut bytes = Vec::new();
+			ser::serialize_network_default(0, &mut bytes, &SegmentIdentifier::new(height, 0), true)
+				.unwrap();
+			bytes.extend_from_slice(&0u64.to_be_bytes()); // No hashes.
+			bytes.extend_from_slice(&count.to_be_bytes());
+			assert!(matches!(
+				ser::deserialize_network_default::<Segment<T>, _>(0, &mut &bytes[..], true),
+				Err(ser::Error::TooLargeReadErr(msg)) if msg.contains(reason)
+			));
+		}
+	}
+
+	// Bitmap segments have a separate block/chunk decoder in mwc_chain.
+	check::<Hash>();
+	check::<OutputIdentifier>();
+	check::<RangeProof>();
+	check::<TxKernel>();
+}
+
+#[test]
+fn segment_read_charges_hashes_and_leaves_to_one_budget() {
+	// Each group fits alone. Together their data and positions exceed 1 MiB.
+	let count = 16_384u64;
+	let mut bytes = Vec::new();
+	ser::serialize_network_default(0, &mut bytes, &SegmentIdentifier::new(15, 0), true).unwrap();
+	bytes.extend_from_slice(&count.to_be_bytes());
+	for pos in 1..=count {
+		bytes.extend_from_slice(&pos.to_be_bytes());
+	}
+	bytes.resize(bytes.len() + count as usize * Hash::LEN, 0);
+	bytes.extend_from_slice(&count.to_be_bytes());
+	assert!(matches!(
+		ser::deserialize_network_default::<Segment<Hash>, _>(0, &mut &bytes[..], true),
+		Err(ser::Error::TooLargeReadErr(msg)) if msg.contains("decode budget")
+	));
+}
+
+#[test]
+fn segment_read_accepts_full_and_partial_segments() {
+	// Three leaves give one full segment and a one-leaf tail at height one.
+	let mut backend = pmmr::VecBackend::new(0);
+	let mut mmr = pmmr::PMMR::new(&mut backend);
+	for i in 0..3 {
+		mmr.push(&TestElem([i; 4])).unwrap();
+	}
+	for idx in 0..2 {
+		let id = SegmentIdentifier::new(1, idx);
+		let segment =
+			Segment::<TestElem>::from_pmmr(id, &mmr.readonly_pmmr(), None, 16, usize::MAX).unwrap();
+		let mut bytes = Vec::new();
+		ser::serialize_network_default(0, &mut bytes, &segment, true).unwrap();
+		let decoded =
+			ser::deserialize_network_default::<Segment<TestElem>, _>(0, &mut &bytes[..], true)
+				.unwrap();
+		assert_eq!(decoded, segment);
 	}
 }
 

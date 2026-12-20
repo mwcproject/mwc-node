@@ -31,6 +31,10 @@ use std::fmt::{Debug, Display};
 const SEGMENT_POSITION_SIZE: usize = 8;
 const SEGMENT_HASH_PAYLOAD_SIZE: usize = SEGMENT_POSITION_SIZE + Hash::LEN;
 const MAX_SEGMENT_PROOF_HASHES: u64 = u64::BITS as u64 * 2 + 1;
+// PIBD producers allow up to 512 KiB of prunable payload. Leave room for
+// in-memory layouts and the proof, while bounding the decoded vectors even
+// when a short wire encoding expands into a fixed-size leaf.
+const MAX_SEGMENT_DECODE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 /// Possible segment types, according to this desegmenter
@@ -1103,12 +1107,42 @@ fn checked_read_count(context: &str, count: u64) -> Result<usize, Error> {
 	usize::try_from(count).map_err(|_| Error::DataOverflow(format!("{} count {}", context, count)))
 }
 
+// Each hash or leaf has a parallel vector of u64 positions. Charge both
+// vectors before reserving either, using the same budget for the whole segment.
+fn checked_segment_count<T>(
+	context: &str,
+	count: u64,
+	remaining: &mut usize,
+) -> Result<usize, Error> {
+	let count = checked_read_count(context, count)?;
+	let bytes = size_of::<T>()
+		.checked_add(size_of::<u64>())
+		.and_then(|size| size.checked_mul(count))
+		.ok_or_else(|| Error::DataOverflow(format!("{context} allocation size overflow")))?;
+	*remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+		Error::TooLargeReadErr(format!(
+			"{context} exceeds segment decode budget of {MAX_SEGMENT_DECODE_BYTES} bytes"
+		))
+	})?;
+	Ok(count)
+}
+
 impl<T: NetworkReadable> NetworkReadable for Segment<T> {
 	fn read_network<R: NetworkReader>(reader: &mut R) -> Result<Self, Error> {
-		let identifier = NetworkReadable::read_network(reader)?;
+		let identifier = SegmentIdentifier::read_network(reader)?;
+		let capacity = identifier
+			.segment_capacity()
+			.map_err(|e| Error::CorruptedData(format!("Invalid segment identifier: {e}")))?;
+		// The proof is decoded last and has its own protocol count limit.
+		let mut remaining =
+			MAX_SEGMENT_DECODE_BYTES - MAX_SEGMENT_PROOF_HASHES as usize * size_of::<Hash>();
 
 		let n_hashes_u64 = reader.read_u64()?;
-		let n_hashes = checked_read_count("Segment::read_network n_hashes", n_hashes_u64)?;
+		let n_hashes = checked_segment_count::<Hash>(
+			"Segment::read_network n_hashes",
+			n_hashes_u64,
+			&mut remaining,
+		)?;
 		let mut hash_pos = Vec::with_capacity(n_hashes);
 		let mut last_pos = 0;
 		for _ in 0..n_hashes {
@@ -1128,7 +1162,16 @@ impl<T: NetworkReadable> NetworkReadable for Segment<T> {
 		}
 
 		let n_leaves_u64 = reader.read_u64()?;
-		let n_leaves = checked_read_count("Segment::read_network n_leaves", n_leaves_u64)?;
+		if n_leaves_u64 > capacity {
+			return Err(Error::TooLargeReadErr(format!(
+				"Segment::read_network n_leaves {n_leaves_u64} exceeds segment capacity {capacity}"
+			)));
+		}
+		let n_leaves = checked_segment_count::<T>(
+			"Segment::read_network n_leaves",
+			n_leaves_u64,
+			&mut remaining,
+		)?;
 		let mut leaf_pos = Vec::with_capacity(n_leaves);
 		last_pos = 0;
 		for _ in 0..n_leaves {
