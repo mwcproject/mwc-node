@@ -15,6 +15,7 @@
 //! Tracker for the peer activity. Note, the tracker mostky attached to the peer's
 //! session, but it still can survive the peer disconnection
 
+use crate::msg::Type;
 use crate::tracker_message::TrackerMessage;
 use crate::PeerAddr;
 use mwc_core::core::hash::Hash;
@@ -201,6 +202,19 @@ impl Tracker {
 		entry.outstanding = entry.outstanding.saturating_add(1);
 		entry.answered = false;
 		entry
+	}
+
+	/// The per-peer LRU holds at most REQUEST_LIMIT (100) distinct keys.
+	/// Even on a miss, this scan performs at most REQUEST_LIMIT enum comparisons
+	/// under the read lock and allocates nothing. Retries share a key until all
+	/// attempts are consumed or the key is evicted.
+	///
+	/// Only the type is known before decoding. Leave LRU order, outstanding
+	/// attempts and latency unchanged until the exact response key is checked.
+	pub(crate) fn has_pending_response(&self, msg_type: Type) -> bool {
+		self.p2p_requests
+			.iter()
+			.any(|(request, _)| request.response_type() == msg_type)
 	}
 
 	/// Whether a repeated announcement can rely on a recent unanswered request.
@@ -560,6 +574,63 @@ mod tests {
 	}
 
 	#[test]
+	fn response_admission_checks_only_the_wire_type() {
+		use crate::msg::{ArchiveHeaderData, SegmentRequest};
+		use mwc_core::core::SegmentIdentifier;
+
+		// Each request admits only its own response type. Looking twice must
+		// leave both the exact key and latency measurement for the decoder.
+		let hash = Hash::from_vec(&[1; 32]);
+		let segment = SegmentRequest {
+			block_hash: hash,
+			identifier: SegmentIdentifier::new(1, 0),
+		};
+		let pairs = [
+			(TrackerMessage::PingPong, Type::Pong),
+			(TrackerMessage::PeerAddrs, Type::PeerAddrs),
+			(TrackerMessage::Block(hash), Type::Block),
+			(TrackerMessage::Transaction(hash), Type::Transaction),
+			(TrackerMessage::Headers(hash), Type::Headers),
+			(
+				TrackerMessage::StartHeadersHash(10),
+				Type::StartHeadersHashResponse,
+			),
+			(
+				TrackerMessage::PibdSyncRequest(ArchiveHeaderData { hash, height: 10 }),
+				Type::PibdSyncState,
+			),
+			(
+				TrackerMessage::HeadersHashesSegment(segment.clone()),
+				Type::OutputHeadersHashesSegment,
+			),
+			(
+				TrackerMessage::OutputBitmapSegment(segment.clone()),
+				Type::OutputBitmapSegment,
+			),
+			(
+				TrackerMessage::OutputSegment(segment.clone()),
+				Type::OutputSegment,
+			),
+			(
+				TrackerMessage::RangeProofSegment(segment.clone()),
+				Type::RangeProofSegment,
+			),
+			(TrackerMessage::KernelSegment(segment), Type::KernelSegment),
+		];
+		for (request, response) in &pairs {
+			let mut tr = Tracker::new();
+			tr.report_p2p_request(request.clone());
+			for (_, kind) in &pairs {
+				assert_eq!(tr.has_pending_response(*kind), kind == response);
+			}
+			assert!(tr.has_pending_response(*response));
+			assert!(tr.get_average_latency(request.get_request_type()).is_none());
+			assert!(tr.report_p2p_response(request.clone()));
+			assert!(!tr.has_pending_response(*response));
+		}
+	}
+
+	#[test]
 	fn responses_match_type_and_hash_and_are_consumed_once() {
 		// Wrong types and hashes must leave the real request pending. A matched
 		// response records one Run sample; a duplicate cannot record another.
@@ -644,7 +715,10 @@ mod tests {
 		assert!(tr.block_request_pending(hash));
 		assert!(tr.report_p2p_response(TrackerMessage::Block(hash)));
 		assert!(!tr.block_request_pending(hash));
+		// A retry can still return its own response after the first answer.
+		assert!(tr.has_pending_response(Type::Block));
 		assert!(tr.report_p2p_response(TrackerMessage::Block(hash)));
+		assert!(!tr.has_pending_response(Type::Block));
 		assert!(!tr.report_p2p_response(TrackerMessage::Block(hash)));
 	}
 

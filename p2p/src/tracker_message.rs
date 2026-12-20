@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::msg::{ArchiveHeaderData, SegmentRequest};
+use crate::msg::{ArchiveHeaderData, SegmentRequest, Type};
 use crate::tracker::RequestType;
 use mwc_core::core::hash::Hash;
 
@@ -34,6 +34,24 @@ pub enum TrackerMessage {
 }
 
 impl TrackerMessage {
+	/// The wire type can be checked before decoding the response key.
+	pub(crate) fn response_type(&self) -> Type {
+		match self {
+			Self::PingPong => Type::Pong,
+			Self::Transaction(_) => Type::Transaction,
+			Self::Block(_) => Type::Block,
+			Self::Headers(_) => Type::Headers,
+			Self::PeerAddrs => Type::PeerAddrs,
+			Self::StartHeadersHash(_) => Type::StartHeadersHashResponse,
+			Self::HeadersHashesSegment(_) => Type::OutputHeadersHashesSegment,
+			Self::PibdSyncRequest(_) => Type::PibdSyncState,
+			Self::OutputBitmapSegment(_) => Type::OutputBitmapSegment,
+			Self::OutputSegment(_) => Type::OutputSegment,
+			Self::RangeProofSegment(_) => Type::RangeProofSegment,
+			Self::KernelSegment(_) => Type::KernelSegment,
+		}
+	}
+
 	pub fn get_request_type(&self) -> RequestType {
 		match self {
 			Self::PingPong => RequestType::Ping,

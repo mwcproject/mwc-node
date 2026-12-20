@@ -52,6 +52,7 @@ use std::sync::Arc;
 pub const USER_AGENT: &str = concat!("MW/MWC ", env!("CARGO_PKG_VERSION"));
 pub const ONION_PROOF_SIGNATURE_LEN: usize = 64;
 pub const ONION_PROOF_TIMESTAMP_LEN: usize = 8;
+pub(crate) const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 // MWC - Magic number are updated to be different from mwc.
 /// Magic numbers expected in the header of every message
@@ -257,9 +258,13 @@ pub fn read_network_body<T: NetworkReadable, R: Read>(
 }
 
 /// Read (an unknown) message from the provided stream and discard it.
-pub fn discard_network_message<R: Read>(msg_len: usize, stream: &mut R) -> Result<(), Error> {
-	let mut buffer = vec![0u8; msg_len];
-	stream.read_exact(&mut buffer)?;
+pub fn discard_network_message<R: Read>(mut msg_len: usize, stream: &mut R) -> Result<(), Error> {
+	let mut buffer = [0; READ_CHUNK_SIZE];
+	while msg_len > 0 {
+		let len = msg_len.min(buffer.len());
+		stream.read_exact(&mut buffer[..len])?;
+		msg_len -= len;
+	}
 	Ok(())
 }
 
@@ -1479,6 +1484,17 @@ mod tests {
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 	const FUTURE_CAPABILITY_BIT: u32 = 0x0000_0200;
+
+	#[test]
+	fn discard_stops_at_the_message_boundary() {
+		// Skip a full chunk and a partial one. The following byte belongs to
+		// the next message, and skipping past the available data must fail.
+		let bytes = [42; READ_CHUNK_SIZE + 2];
+		let mut input = bytes.as_slice();
+		discard_network_message(READ_CHUNK_SIZE + 1, &mut input).unwrap();
+		assert_eq!(input, &[42]);
+		assert!(discard_network_message(2, &mut input).is_err());
+	}
 
 	#[test]
 	fn block_extra_wire_encoding_preserves_legacy_prefix_and_bounds() {

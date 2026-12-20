@@ -22,7 +22,7 @@
 //! stream and make sure we get the right number of bytes out.
 
 use crate::codec::{NetworkCodec, BODY_IO_TIMEOUT};
-use crate::msg::{write_network_message, Consumed, Message, Msg};
+use crate::msg::{write_network_message, Consumed, Message, Msg, Type};
 use crate::tor::tcp_data_stream::TcpDataStream;
 use crate::tracker::Tracker;
 use crate::types::Error;
@@ -49,6 +49,10 @@ const CHANNEL_TIMEOUT: Duration = Duration::from_millis(1000);
 /// A trait to be implemented in order to receive messages from the
 /// connection. Allows providing an optional response.
 pub trait MessageHandler: Send + 'static {
+	/// Called once per known wire message before reading or allocating its body.
+	/// Returning false discards exactly that body and keeps the connection open.
+	fn accept_message(&self, msg_type: Type) -> Result<bool, Error>;
+
 	fn consume(&self, secp: &mut Secp256k1, message: Message) -> Result<Consumed, Error>;
 }
 
@@ -374,7 +378,7 @@ where
 				// we don't want to do that because DDOS attacks. One peer can't get more than a single thread of this node.
 
 				// check the read end
-				let (next, bytes_read) = codec.read();
+				let (next, bytes_read) = codec.read(|msg_type| handler.accept_message(msg_type));
 
 				// retry on TimedOut & WouldBlock
 				if codec.is_none_state() && !codec.has_buffered_data() {
@@ -396,9 +400,10 @@ where
 					tracker1.write().inc_received(bytes_read as u64)
 				}
 
-				let message = match try_return!(next, "read income message", peer_name1) {
-					Some(message) => message,
-					None => continue,
+				let Some(message) =
+					try_return!(next, "read incoming message", peer_name1).flatten()
+				else {
+					continue;
 				};
 
 				if reader_stopped.load(Ordering::Relaxed) {
@@ -409,21 +414,7 @@ where
 					break;
 				}
 
-				let message = match message {
-					Message::Unknown(type_byte) => {
-						debug!(
-							"Received unknown message, type {:?}, len {}.",
-							type_byte, bytes_read
-						);
-						continue;
-					}
-
-					message => {
-						trace!("Received message, type {}, len {}.", message, bytes_read);
-						message
-					}
-				};
-
+				trace!("Received message, type {}, len {}.", message, bytes_read);
 				//debug!("IN_{} {}: {:?}", counter, peer_addr, message);
 				let consumed = handler.consume(&mut secp, message)?;
 				//debug!("OUT_{} {}: {:?}", counter, peer_addr, consumed);

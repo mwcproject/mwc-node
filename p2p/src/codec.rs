@@ -22,7 +22,7 @@
 //! stream and make sure we get the right number of bytes out.
 
 use crate::msg::HeadersData;
-use crate::msg::{Message, MsgHeader, MsgHeaderWrapper, Type};
+use crate::msg::{Message, MsgHeader, MsgHeaderWrapper, Type, READ_CHUNK_SIZE};
 use crate::tor::tcp_data_stream::TcpDataReadHalfStream;
 use crate::types::{Error, MAX_BLOCK_HEADERS};
 use mwc_core::core::block::{BlockHeader, UntrustedBlockHeader};
@@ -39,11 +39,11 @@ use std::time::{Duration, Instant};
 const HEADER_IO_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const BODY_IO_TIMEOUT: Duration = Duration::from_millis(60000);
 const HEADER_BATCH_SIZE: usize = 32;
-const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 enum DecodeState {
 	None,
-	Header(MsgHeaderWrapper),
+	Header(MsgHeader),
+	Discard(usize),
 	BlockHeaders {
 		bytes_left: usize,
 		items_left: usize,
@@ -66,6 +66,7 @@ pub struct NetworkCodec {
 	block_extra: bool,
 	stream: TcpDataReadHalfStream,
 	buffer: BytesMut,
+	read_buf: [u8; READ_CHUNK_SIZE],
 	state: DecodeState,
 	bytes_read: usize,
 	body_deadline: Option<Instant>,
@@ -83,7 +84,8 @@ impl NetworkCodec {
 			context_id,
 			block_extra,
 			stream,
-			buffer: BytesMut::with_capacity(8 * 1024),
+			buffer: BytesMut::with_capacity(READ_CHUNK_SIZE),
+			read_buf: [0; READ_CHUNK_SIZE],
 			state: DecodeState::None,
 			bytes_read: 0,
 			body_deadline: Option::None,
@@ -110,12 +112,12 @@ impl NetworkCodec {
 	fn next_len(&self) -> Result<usize, Error> {
 		match &self.state {
 			DecodeState::None => Ok(MsgHeader::LEN),
-			DecodeState::Header(MsgHeaderWrapper::Known(h)) if h.msg_type == Type::Headers => {
+			DecodeState::Header(h) if h.msg_type == Type::Headers => {
 				// If we are receiving a list of headers, read off the item count first
 				Ok(min(h.msg_len, 2))
 			}
-			DecodeState::Header(MsgHeaderWrapper::Known(header)) => Ok(header.msg_len),
-			DecodeState::Header(MsgHeaderWrapper::Unknown(len, _)) => Ok(*len),
+			DecodeState::Header(header) => Ok(header.msg_len),
+			DecodeState::Discard(remaining) => Ok(min(*remaining, READ_CHUNK_SIZE)),
 			DecodeState::BlockHeaders { bytes_left, .. } => {
 				// The header length varies with the number of edge bits. Therefore we overestimate
 				// its size and only actually read the bytes we need
@@ -147,7 +149,6 @@ impl NetworkCodec {
 		}
 
 		self.buffer.reserve(to_read);
-		let mut read_buf = vec![0; min(READ_CHUNK_SIZE, to_read)];
 		let deadline = self.read_deadline();
 
 		while self.buffer.len() < next_len {
@@ -162,8 +163,8 @@ impl NetworkCodec {
 
 			self.set_stream_timeout(timeout)?;
 			let remaining = next_len - self.buffer.len();
-			let read_len = min(read_buf.len(), remaining);
-			match self.stream.read(&mut read_buf[..read_len]) {
+			let read_len = min(self.read_buf.len(), remaining);
+			match self.stream.read(&mut self.read_buf[..read_len]) {
 				Ok(0) => {
 					return Err(io::Error::new(
 						io::ErrorKind::UnexpectedEof,
@@ -172,7 +173,7 @@ impl NetworkCodec {
 					.into());
 				}
 				Ok(read) => {
-					self.buffer.extend_from_slice(&read_buf[..read]);
+					self.buffer.extend_from_slice(&self.read_buf[..read]);
 					self.bytes_read = self.bytes_read.checked_add(read).ok_or_else(|| {
 						Error::DataOverflow(format!(
 							"NetworkCodec::read_inner, bytes_read={} read={}",
@@ -187,7 +188,10 @@ impl NetworkCodec {
 		Ok(())
 	}
 
-	fn read_inner(&mut self) -> Result<Message, Error> {
+	fn read_inner(
+		&mut self,
+		mut accept: impl FnMut(Type) -> Result<bool, Error>,
+	) -> Result<Option<Message>, Error> {
 		self.bytes_read = 0;
 		loop {
 			let next_len = self.next_len()?;
@@ -202,10 +206,17 @@ impl NetworkCodec {
 						self.context_id,
 						self.block_extra,
 					);
-					let header = MsgHeaderWrapper::read_network(&mut reader)?;
-					self.state = DecodeState::Header(header);
+					// Validate the envelope first. Store the decision across partial reads
+					// and header batches so scheduling and penalties happen only once.
+					self.state = match MsgHeaderWrapper::read_network(&mut reader)? {
+						MsgHeaderWrapper::Known(header) if accept(header.msg_type)? => {
+							DecodeState::Header(header)
+						}
+						MsgHeaderWrapper::Known(header) => DecodeState::Discard(header.msg_len),
+						MsgHeaderWrapper::Unknown(len, _) => DecodeState::Discard(len),
+					};
 				}
-				DecodeState::Header(MsgHeaderWrapper::Known(header)) => {
+				DecodeState::Header(header) => {
 					let mut raw = self.buffer.split_to(next_len).freeze();
 					if header.msg_type == Type::Headers {
 						// Special consideration for a list of headers, as we want to verify and process
@@ -248,16 +259,19 @@ impl NetworkCodec {
 						);
 						self.state = DecodeState::None;
 						self.body_deadline = Option::None;
-						return msg;
+						return msg.map(Some);
 					}
 				}
-				DecodeState::Header(MsgHeaderWrapper::Unknown(_, msg_type)) => {
-					// Discard body and return
-					let msg_type = *msg_type;
+				DecodeState::Discard(remaining) => {
+					// Consume only this frame, in bounded chunks under one body deadline.
+					// read_until_buffered accounts for partial reads and buffered bytes.
 					self.buffer.advance(next_len);
-					self.state = DecodeState::None;
-					self.body_deadline = Option::None;
-					return Ok(Message::Unknown(msg_type));
+					*remaining -= next_len;
+					if *remaining == 0 {
+						self.state = DecodeState::None;
+						self.body_deadline = None;
+						return Ok(None);
+					}
 				}
 				DecodeState::BlockHeaders {
 					bytes_left,
@@ -271,10 +285,10 @@ impl NetworkCodec {
 						if items_left > 0 {
 							return Err(Error::BadMessage("Headers read error".into()));
 						}
-						return Ok(Message::Headers(HeadersData {
+						return Ok(Some(Message::Headers(HeadersData {
 							headers: vec![],
 							remaining: 0,
-						}));
+						})));
 					}
 
 					let mut reader = BufferedNetworkReader::new(
@@ -310,19 +324,23 @@ impl NetworkCodec {
 								return Err(Error::BadMessage("Headers read error".into()));
 							}
 						}
-						return Ok(Message::Headers(HeadersData {
+						return Ok(Some(Message::Headers(HeadersData {
 							headers: h,
 							remaining,
-						}));
+						})));
 					}
 				}
 			}
 		}
 	}
 
-	/// Blocking read of the next message
-	pub fn read(&mut self) -> (Result<Message, Error>, usize) {
-		let msg = self.read_inner();
+	/// Return one decoded message or header batch. Skipped frames return None
+	/// so the reader can account for their bytes and check for shutdown.
+	pub fn read(
+		&mut self,
+		accept: impl FnMut(Type) -> Result<bool, Error>,
+	) -> (Result<Option<Message>, Error>, usize) {
+		let msg = self.read_inner(accept);
 		(msg, self.bytes_read)
 	}
 }
@@ -466,6 +484,65 @@ mod tests {
 			ser::serialize_network_vec(0, &header, ProtocolVersion::local(), true).unwrap();
 		bytes.truncate(MsgHeader::LEN - 1);
 		bytes
+	}
+
+	#[test]
+	fn rejected_and_unknown_frames_are_drained_before_the_next_message() {
+		setup();
+		// Both bodies span multiple reads and contain invalid block bytes. Neither
+		// should be deserialized, and the following Ping must remain intact.
+		let len = 2 * READ_CHUNK_SIZE + 17;
+		let header = MsgHeader::new(0, Type::Block, len);
+		let version = ProtocolVersion::local();
+		let mut frame = ser::serialize_network_vec(0, &header, version, true).unwrap();
+		frame.resize(MsgHeader::LEN + len, 0xff);
+		let mut wire = frame.clone();
+		frame[2] = 255; // Unknown wire type.
+		wire.extend_from_slice(&frame);
+		let ping = ping_body();
+		let header = MsgHeader::new(0, Type::Ping, ping.len());
+		wire.extend(ser::serialize_network_vec(0, &header, version, true).unwrap());
+		wire.extend_from_slice(&ping);
+
+		let mut codec = codec_with_input(wire);
+		let mut checked = Vec::new();
+		for _ in 0..2 {
+			let (result, bytes) = codec.read(|kind| {
+				checked.push(kind);
+				Ok(false)
+			});
+			assert!(matches!(result, Ok(None)));
+			assert_eq!(bytes, frame.len());
+			assert!(codec.buffer.capacity() <= READ_CHUNK_SIZE);
+			assert!(codec.is_none_state());
+			assert!(codec.body_deadline.is_none());
+		}
+		assert_eq!(checked, [Type::Block]);
+		let (result, bytes) = codec.read(|kind| Ok(kind == Type::Ping));
+		assert!(matches!(result, Ok(Some(Message::Ping(p))) if p.height == 42));
+		assert_eq!(bytes, MsgHeader::LEN + ping.len());
+	}
+
+	#[test]
+	fn admission_runs_before_reading_the_body() {
+		setup();
+		// With only the envelope available the handler must run before the
+		// stream reaches EOF. A truncated discard must fail without resyncing.
+		let header = MsgHeader::new(0, Type::Headers, 100);
+		let wire = ser::serialize_network_vec(0, &header, ProtocolVersion::local(), true).unwrap();
+		let mut codec = codec_with_input(wire);
+		let mut checked = false;
+		let (result, bytes) = codec.read(|kind| {
+			assert_eq!(kind, Type::Headers);
+			checked = true;
+			Ok(false)
+		});
+		assert!(checked);
+		assert_eq!(bytes, MsgHeader::LEN);
+		assert!(
+			matches!(result, Err(Error::Connection(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+		);
+		assert!(matches!(codec.state, DecodeState::Discard(100)));
 	}
 
 	#[test]
@@ -682,7 +759,7 @@ mod tests {
 		setup();
 		let mut codec = codec_with_input(headers_message_with_count_only(1));
 
-		match codec.read_inner() {
+		match codec.read_inner(|_| Ok(true)) {
 			Err(Error::BadMessage(msg)) => assert!(msg.contains("Headers read error"), "{}", msg),
 			Ok(_) => panic!("expected missing header bytes rejection"),
 			Err(err) => panic!("expected bad message rejection, got {:?}", err),
@@ -696,7 +773,7 @@ mod tests {
 			MAX_BLOCK_HEADERS as u16 + 1,
 		));
 
-		match codec.read_inner() {
+		match codec.read_inner(|_| Ok(true)) {
 			Err(Error::BadMessage(msg)) => {
 				assert!(msg.contains("Too many block headers"), "{}", msg);
 			}
@@ -710,7 +787,7 @@ mod tests {
 		setup();
 		let mut codec = codec_with_input(headers_message_with_len_and_count(3, 0));
 
-		match codec.read_inner() {
+		match codec.read_inner(|_| Ok(true)) {
 			Err(Error::BadMessage(msg)) => {
 				assert!(msg.contains("Empty headers message"), "{}", msg)
 			}
@@ -725,7 +802,7 @@ mod tests {
 		let bytes = partial_header_bytes();
 		let mut codec = codec_with_input(bytes.clone());
 
-		let (msg, bytes_read) = codec.read();
+		let (msg, bytes_read) = codec.read(|_| Ok(true));
 
 		match msg {
 			Err(Error::Connection(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),

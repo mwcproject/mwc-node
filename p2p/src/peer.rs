@@ -837,6 +837,47 @@ mod tests {
 	}
 
 	#[test]
+	fn admission_rejects_unsolicited_replies_and_preserves_the_pending_request() {
+		use crate::conn::MessageHandler;
+		use crate::types::TorConfig;
+
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let server = P2PServer::new(
+			0,
+			dir.path().to_str().unwrap(),
+			Capabilities::UNKNOWN,
+			&P2PConfig::default(),
+			&TorConfig::no_tor_config(),
+			Arc::new(DummyAdapter {}),
+			Hash::default(),
+			Arc::new(NodeSyncStatus::new(false)),
+			Arc::new(mwc_util::StopState::new()),
+		)
+		.unwrap();
+		let peer = test_peer(Direction::Outbound);
+		let (peer, _messages) = Peer::connected_for_test(peer.info, 0, peer.adapter);
+		let peer = Arc::new(peer);
+		let protocol = Protocol::new(Arc::downgrade(&peer), peer.adapter.clone(), server);
+
+		// A block request allows a Block, but no unrelated Headers response.
+		// Rejecting the latter scores one error and leaves the exact match intact.
+		let hash = Hash::from_vec(&[1; 32]);
+		peer.send_block_request(hash).unwrap();
+		assert!(!protocol.accept_message(Type::Headers).unwrap());
+		assert!(protocol.accept_message(Type::Block).unwrap());
+		assert_eq!(
+			peer.tracker().read().check_status("test").1,
+			"Err: Unexpected Headers message"
+		);
+		assert!(peer
+			.tracker()
+			.write()
+			.report_p2p_response(TrackerMessage::Block(hash)));
+		assert!(!protocol.accept_message(Type::Block).unwrap());
+	}
+
+	#[test]
 	fn outbound_tip_updates_must_qualify_to_prevent_liveness_timeout() {
 		// from_num(0) clamps to one; use an actual zero for invalid-work updates.
 		let difficulty = |work| {

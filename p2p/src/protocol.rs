@@ -76,6 +76,64 @@ impl Protocol {
 }
 
 impl MessageHandler for Protocol {
+	fn accept_message(&self, msg_type: Type) -> Result<bool, Error> {
+		let peer = self
+			.peer
+			.upgrade()
+			.ok_or_else(|| Error::ConnectionClose("Peer dropped".into()))?;
+		let delay_ms = match msg_type {
+			Type::Ping => 10,
+			Type::TransactionKernel => 20,
+			Type::GetTransaction => 40,
+			Type::GetBlock | Type::Header | Type::GetPeerAddrs => 50,
+			Type::StemTransaction | Type::GetHeaders => 100,
+			Type::GetCompactBlock => 150,
+			// HasAnotherArchiveHeader can answer several different PIBD requests.
+			Type::CompactBlock
+			| Type::HasAnotherArchiveHeader
+			| Type::GetOutputBitmapSegment
+			| Type::GetOutputSegment
+			| Type::GetRangeProofSegment
+			| Type::GetKernelSegment => 200,
+			Type::GetHeadersHashesSegment => 300,
+			Type::StartHeadersHashRequest | Type::StartPibdSyncRequest => 400,
+
+			// Exact matching in consume still owns latency and request accounting.
+			Type::Pong
+			| Type::PeerAddrs
+			| Type::Transaction
+			| Type::Block
+			| Type::Headers
+			| Type::StartHeadersHashResponse
+			| Type::OutputHeadersHashesSegment
+			| Type::PibdSyncState
+			| Type::OutputBitmapSegment
+			| Type::OutputSegment
+			| Type::RangeProofSegment
+			| Type::KernelSegment => {
+				if peer.tracker().read().has_pending_response(msg_type) {
+					return Ok(true);
+				}
+				peer.report_event(EventType::Error(format!(
+					"Unexpected {:?} message",
+					msg_type
+				)));
+				return Ok(false);
+			}
+
+			// Preserve the existing handling for control and retired messages.
+			Type::BanReason
+			| Type::TorAddress
+			| Type::TxHashSetRequest
+			| Type::TxHashSetArchive
+			| Type::Error
+			| Type::Hand
+			| Type::Shake => return Ok(true),
+		};
+		self.wait_for_scheduled_time(&peer.get_info().addr, Duration::from_millis(delay_ms));
+		Ok(true)
+	}
+
 	fn consume(&self, secp: &mut Secp256k1, message: Message) -> Result<Consumed, Error> {
 		let adapter = &self.adapter;
 
@@ -112,7 +170,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::Ping(ping) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(10));
 				peer_info.update(ping.height, ping.total_difficulty);
 				let head = adapter.get_head()?;
 				Consumed::Response(Msg::new(
@@ -147,7 +204,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::TransactionKernel(h) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(20));
 				debug!("handle_payload: received tx kernel: {}", h);
 				tracker.write().add_received_by_hash(h);
 				adapter.tx_kernel_received(h, peer_info)?;
@@ -156,7 +212,6 @@ impl MessageHandler for Protocol {
 
 			Message::GetTransaction(h) => {
 				debug!("handle_payload: GetTransaction: {}", h);
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(40));
 				let tx = adapter.get_transaction(h)?;
 				if let Some(tx) = tx {
 					Consumed::Response(Msg::new(
@@ -204,7 +259,6 @@ impl MessageHandler for Protocol {
 
 			Message::StemTransaction(tx) => {
 				debug!("handle_payload: received stem tx");
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
 				// Do not track stem transactions so fluff and embargo expiration still work.
 				adapter.transaction_received(secp, tx, true)?;
 				Consumed::None
@@ -212,7 +266,6 @@ impl MessageHandler for Protocol {
 
 			Message::GetBlock(h) => {
 				trace!("handle_payload: GetBlock: {}", h);
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(50));
 				let bo = adapter.get_block(secp, h, peer_info)?;
 				if let Some(b) = bo {
 					let response = Msg::new(
@@ -259,7 +312,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::GetCompactBlock(h) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(150));
 				if let Some(b) = adapter.get_block(secp, h, peer_info)? {
 					let cb: CompactBlock = CompactBlock::from(b).map_err(|e| {
 						Error::Internal(format!("Unable to build COmpact block, {}", e))
@@ -278,7 +330,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::CompactBlock(b) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				debug!("handle_payload: received compact block");
 				let b: CompactBlock = b.into();
 				let hash = b
@@ -307,7 +358,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::GetHeaders(loc) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(100));
 				// load headers from the locator
 				let headers = adapter.locate_headers(&loc.hashes)?;
 
@@ -324,7 +374,6 @@ impl MessageHandler for Protocol {
 			// "header first" block propagation - if we have not yet seen this block
 			// we can go request it from some of our peers
 			Message::Header(header) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(50));
 				let header: mwc_core::core::BlockHeader = header.into();
 				let hash = header
 					.hash(self.server.get_context_id())
@@ -358,7 +407,6 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::GetPeerAddrs(get_peers) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(50));
 				let mut peers =
 					adapter.find_peer_addrs(get_peers.capabilities & !Capabilities::TOR_ADDRESS)?;
 
@@ -476,7 +524,6 @@ impl MessageHandler for Protocol {
 			// sync where peers are penalized, so keep this protocol layer coarse and
 			// handle archive mismatches and oversized requests explicitly.
 			Message::StartHeadersHashRequest(sm_req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(400));
 				debug!(
 					"handle_payload: start Headers Hash request for archive hegiht {}",
 					sm_req.archive_height
@@ -575,7 +622,6 @@ impl MessageHandler for Protocol {
 				Consumed::None
 			}
 			Message::GetHeadersHashesSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(300));
 				let SegmentRequest {
 					block_hash: header_hashes_root,
 					identifier,
@@ -658,7 +704,6 @@ impl MessageHandler for Protocol {
 				Consumed::None
 			}
 			Message::StartPibdSyncRequest(sm_req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(400));
 				debug!(
 					"handle_payload: start PIBD request for {} at {}",
 					sm_req.hash, sm_req.height
@@ -737,7 +782,6 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetOutputBitmapSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -776,7 +820,6 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetOutputSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -822,7 +865,6 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetRangeProofSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -865,7 +907,6 @@ impl MessageHandler for Protocol {
 				}
 			}
 			Message::GetKernelSegment(req) => {
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				let SegmentRequest {
 					block_hash,
 					identifier,
@@ -941,8 +982,6 @@ impl MessageHandler for Protocol {
 				Consumed::None
 			}
 			Message::HasAnotherArchiveHeader(req) => {
-				// We can't check if that request was asked, only can wait
-				self.wait_for_scheduled_time(&peer_info.addr, Duration::from_millis(200));
 				debug!(
 					"Received HasAnotherArchiveHeader from peer {:?}. Has header at height {}",
 					peer_info.addr, req.height
