@@ -82,7 +82,7 @@ pub struct PreflightTransaction {
 	pub allow_future_height: bool,
 }
 
-/// Ordered unsigned transactions checked against one chain/public-pool snapshot.
+/// Ordered unsigned transactions checked against public-pool and chain snapshots.
 /// Parents must precede children. No signatures or proofs are representable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "serde", deny_unknown_fields)]

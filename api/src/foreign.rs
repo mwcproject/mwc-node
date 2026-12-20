@@ -495,7 +495,7 @@ where
 	/// `is_complete` scope for balance and fee checks. Only complete successful
 	/// parents supply outputs to children in the temporary validation view.
 	/// `allow_future_height` permits an absolute timelock and reports its required
-	/// height. The response uses one current body-chain snapshot and a stable
+	/// height. The response uses one current body-chain snapshot and an earlier
 	/// local public-pool view, excludes private stempool state,
 	/// and does not reserve inputs or promise later admission. Callers must
 	/// still verify signatures, proofs, and protocol-specific terms locally.
@@ -504,8 +504,7 @@ where
 	///
 	/// Public-pool checks are intentionally best-effort. This node may not know
 	/// a parent transaction, and its pool may still await reconciliation after
-	/// a block updates the chain. The pool lock keeps entries stable during
-	/// this call but does not ensure they remain valid at `checked_tip`.
+	/// a block updates the chain. The pool can change during chain validation.
 	/// A missing parent can cause rejection; a stale parent can let a child's
 	/// checks pass even when that parent is already invalid at `checked_tip`.
 	/// This advisory endpoint intentionally neither waits for reconciliation
@@ -525,8 +524,7 @@ where
 			.upgrade()
 			.ok_or_else(|| Error::Internal("pool is not available".into()))?;
 		let secp = Secp256k1::with_caps(mwc_crates::secp::ContextFlag::Commit)?;
-		// Hold the public pool view through the chain snapshot. Pool admission
-		// uses the same pool-then-chain lock order. Do not examine stempool.
+		// Do not examine stempool.
 		let pool = pool_arc.read();
 		let pool_state = request
 			.transactions
@@ -534,6 +532,7 @@ where
 			.map(|tx| pool.txpool.preflight_state(tx))
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(|e| Error::Internal(e.to_string()))?;
+		drop(pool);
 		chain
 			.test_mempool_accept(&request, &pool_state, &secp)
 			.map_err(|e| Error::RequestError(e.to_string()))

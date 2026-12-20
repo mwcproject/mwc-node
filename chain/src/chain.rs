@@ -1543,7 +1543,7 @@ impl Chain {
 	/// Validate the supplied input/output commitments and unsigned kernel data
 	/// for all requested transactions against one body-chain snapshot. Complete,
 	/// successful parents fund later children in a temporary view. Public pool
-	/// state comes only from the API's locked local pool view. Those entries
+	/// state comes only from the API's local pool snapshot. Those entries
 	/// were validated at admission and may still await reconciliation with
 	/// this body-chain tip; preflight uses them on a best-effort basis.
 	/// Signatures and rangeproofs are not supplied. This check does not insert
