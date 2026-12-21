@@ -231,6 +231,26 @@ impl<'a, T: PMMRable> PMMRBackend<'a, T> {
 			)))
 		})
 	}
+	/// Check that an earlier view is still retained and return the current size.
+	pub fn check_rewind_in_batch(&self, n: u64) -> Result<u64, Error> {
+		let old = self.unpruned_size()?;
+		if n > old || !pmmr::is_leaf(n) {
+			return Err(Error::InvalidState(format!(
+				"invalid rewind from {old} to {n}"
+			)));
+		}
+		if n < old {
+			if let Some(prune) = self.tree.tables().2 {
+				if self.tx()?.set_indices(prune, n, old)?.next().is_some() {
+					return Err(Error::InvalidState(
+						"rewind would discard retained compacted-subtree root".into(),
+					));
+				}
+			}
+		}
+		Ok(old)
+	}
+
 	/// Delete descendants of fully spent subtrees while preserving their roots.
 	/// Positions in the rewind set are one-based, unlike database keys.
 	pub fn check_compact_in_batch(&mut self, cutoff: u64, rewind: &Bitmap) -> Result<(), Error> {
@@ -344,26 +364,14 @@ where
 		self.write_hashes_in_batch(self.unpruned_size()?, &[h])
 	}
 	fn rewind(&mut self, n: u64, restore: &Bitmap) -> Result<(), Error> {
-		let old = self.unpruned_size()?;
-		if n > old || !pmmr::is_leaf(n) {
-			return Err(Error::InvalidState(format!(
-				"invalid rewind from {old} to {n}"
-			)));
-		}
+		let old = self.check_rewind_in_batch(n)?;
 		if let Some(o) = &mut self.overlay {
 			o.hashes.split_off(&n);
 			o.data.split_off(&n);
 		} else {
 			let tx = self.tx()?;
-			let (hashes, data, prune) = self.tree.tables();
+			let (hashes, data, _) = self.tree.tables();
 			if n < old {
-				if let Some(t) = prune {
-					if tx.set_indices(t, n, old)?.next().is_some() {
-						return Err(Error::InvalidState(
-							"rewind would discard retained compacted-subtree root".into(),
-						));
-					}
-				}
 				tx.truncate(hashes, n)?;
 				tx.truncate(data, n)?;
 				if self.tree == Tree::Output {

@@ -121,10 +121,10 @@ pub(crate) fn blocks_equal_as_v3(
 /// maintains locking for the pipeline to avoid conflicting processing.
 pub struct Chain {
 	db_root: String,
-	store: Arc<store::ChainStateStore>, // Lock order (with childrer):   3
+	store: Arc<store::ChainStateStore>, // Lock order (with children):   3
 	adapter: Arc<dyn ChainAdapter + Send + Sync>,
-	txhashset: Arc<RecursiveRwLock<txhashset::TxHashSet>>, // Lock order (with childrer):   2
-	header_pmmr: Arc<RecursiveRwLock<HeaderPMMR<'static>>>, // Lock order  (with childrer):  1
+	txhashset: Arc<RecursiveRwLock<txhashset::TxHashSet>>, // Lock order (with children):   2
+	header_pmmr: Arc<RecursiveRwLock<HeaderPMMR<'static>>>, // Lock order  (with children):  1
 	pibd_segmenter_current: RecursiveRwLock<Option<Segmenter>>,
 	pibd_segmenter_legacy: RecursiveRwLock<Option<Segmenter>>,
 	// POW verification function
@@ -1134,7 +1134,7 @@ impl Chain {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
 
-			txhashset::extending_readonly(
+			txhashset::extending_with_rollback(
 				self.store.get_context_id(),
 				&mut header_pmmr,
 				&mut txhashset,
@@ -1570,173 +1570,155 @@ impl Chain {
 			.map(|tx| tx.validation_transaction(context_id, secp))
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(Error::Other)?;
-		let mut header_pmmr = self.header_pmmr.write();
-		let mut txhashset = self.txhashset.write();
-		txhashset::extending_readonly(
-			context_id,
-			&mut header_pmmr,
-			&mut txhashset,
-			|ext, batch| {
-				let head = batch.head_header()?;
-				let tip = head.hash(context_id)?;
-				let next_height = head
-					.height
-					.checked_add(1)
-					.ok_or_else(|| Error::DataOverflow("preflight height".into()))?;
-				self.rewind_and_apply_header_fork(&head, ext.header_extension, batch)?;
-				let mut response = MempoolAcceptResponse::new(request, tip, head.height);
-				if let Some(expected) = request.expected_tip {
-					let on_chain = match batch.get_block_header(&expected) {
-						Ok(anchor) if anchor.height <= head.height => {
-							ext.header_extension
-								.get_header_hash_by_height_in_batch(anchor.height)?
-								== Some(expected)
+		txhashset::with_body_snapshot(&self.store, |headers, body, batch| {
+			let head = batch.head_header()?;
+			let tip = head.hash(context_id)?;
+			let next_height = head
+				.height
+				.checked_add(1)
+				.ok_or_else(|| Error::DataOverflow("preflight height".into()))?;
+			self.rewind_and_apply_header_fork(&head, headers, batch)?;
+			let mut response = MempoolAcceptResponse::new(request, tip, head.height);
+			if let Some(expected) = request.expected_tip {
+				let on_chain = match batch.get_block_header(&expected) {
+					Ok(anchor) if anchor.height <= head.height => {
+						headers.get_header_hash_by_height_in_batch(anchor.height)? == Some(expected)
+					}
+					Ok(_) => false,
+					Err(err) if err.store_error_is_not_found() => false,
+					Err(err) => return Err(err.into()),
+				};
+				if !on_chain {
+					response.reject(
+						"tip",
+						"Requested anchor is not on the current body chain".into(),
+					);
+					return Ok(response);
+				}
+			}
+			if !batch.is_kernel_pos_index_complete()? {
+				return Err(Error::KernelPosIndexIncomplete);
+			}
+			let utxo = body.utxo_view_in_batch(headers);
+			#[cfg(test)]
+			tests::pause_snapshot_if_requested();
+			let mut dependencies = PreflightDependencies::default();
+			let empty_pool = PreflightPoolState::default();
+			for (index, (request, tx)) in request.transactions.iter().zip(&transactions).enumerate()
+			{
+				let result = &mut response.transactions[index];
+				// Check mined kernels before any balance, UTXO or replay checks.
+				// The full kernel index has no replay-window age limit.
+				let mut already_confirmed = false;
+				for kernel in &request.kernels {
+					if let Some(excess) = kernel.excess {
+						if batch
+							.kernel_pos_iter(&excess)?
+							.next()
+							.transpose()?
+							.is_some()
+						{
+							already_confirmed = true;
+							break;
 						}
-						Ok(_) => false,
-						Err(err) if err.store_error_is_not_found() => false,
-						Err(err) => return Err(err.into()),
-					};
-					if !on_chain {
-						response.reject(
-							"tip",
-							"Requested anchor is not on the current body chain".into(),
-						);
-						return Ok(response);
 					}
 				}
-				if !batch.is_kernel_pos_index_complete()? {
-					return Err(Error::KernelPosIndexIncomplete);
+				if already_confirmed {
+					result.reject(
+						"already_confirmed",
+						"Transaction kernel already confirmed on the current chain".into(),
+					);
+					continue;
 				}
-				let mut dependencies = PreflightDependencies::default();
-				let empty_pool = PreflightPoolState::default();
-				for (index, (request, tx)) in
-					request.transactions.iter().zip(&transactions).enumerate()
-				{
-					let result = &mut response.transactions[index];
-					// Check mined kernels before any balance, UTXO or replay checks.
-					// The full kernel index has no replay-window age limit.
-					let mut already_confirmed = false;
-					for kernel in &request.kernels {
-						if let Some(excess) = kernel.excess {
-							if batch
-								.kernel_pos_iter(&excess)?
-								.next()
-								.transpose()?
-								.is_some()
-							{
-								already_confirmed = true;
-								break;
-							}
-						}
-					}
-					if already_confirmed {
-						result.reject(
-							"already_confirmed",
-							"Transaction kernel already confirmed on the current chain".into(),
-						);
-						continue;
-					}
-					let pool = pool_state.get(index).unwrap_or(&empty_pool);
-					result.already_known = pool.already_known;
-					for conflict in &pool.conflicts {
-						result.reject("pool", conflict.clone());
-					}
-					request.check_balance(tx, secp, result);
-					result.valid_from_height = tx.lock_height();
-					let mut available = dependencies.check(request, result);
-					// Intentionally trust pool parents' admission-time validation here.
-					// Preflight does not wait for pool reconciliation or revalidate
-					// pool ancestors, so a stale parent can temporarily fund a child
-					// in this advisory result. Normal admission validates independently.
-					available.extend_from_slice(&pool.available_inputs);
-					if !request.allow_future_height && result.valid_from_height > next_height {
-						result.reject(
-							"height",
-							format!(
-								"Transaction is locked until height {}",
-								result.valid_from_height
-							),
-						);
-					}
-					if request.is_complete {
-						let fee = tx.fee()?;
-						if fee < tx.accept_fee(context_id)? {
-							result.reject("fee", "Transaction fee is below node policy".into());
-						}
-					}
-					if tx.kernels().iter().any(|k| k.is_nrd()) {
-						if head.version < mwc_core::core::HeaderVersion(4) {
-							result.reject(
-								"kernels",
-								"NRD kernels are not active at this height".into(),
-							);
-						} else {
-							result.record(
-								"kernels",
-								ext.extension.apply_kernels(
-									tx.kernels(),
-									next_height,
-									batch,
-									false,
-								),
-							);
-						}
-					}
-					if !tx.outputs().is_empty() {
-						result.record(
-							"replay",
-							pipe::check_against_spent_output(
-								&tx.body,
-								head.height,
-								None,
-								None,
-								ext.header_extension,
-								batch,
-							),
-						);
-					}
-					let utxo = ext.extension.utxo_view_in_batch(ext.header_extension);
-					result.record("outputs", utxo.validate_outputs(tx.outputs(), batch));
-					let check_inputs = || -> Result<(), Error> {
-						let mut chain_inputs = Vec::new();
-						for input in &request.inputs {
-							let output = if let Some(output) = available
-								.iter()
-								.find(|o| o.commitment() == input.commitment)
-							{
-								*output
-							} else {
-								let one =
-									Inputs::CommitOnly(vec![mwc_core::core::CommitWrapper::from(
-										input.commitment,
-									)]);
-								let outputs = utxo.validate_inputs(&one, batch)?;
-								let output = outputs[0].0;
-								chain_inputs.push(output);
-								output
-							};
-							if input
-								.features
-								.is_some_and(|features| features != output.features)
-							{
-								return Err(Error::InputMismatch(input.commitment));
-							}
-						}
-						let inputs = Inputs::from_output_identifiers(context_id, &chain_inputs)?;
-						utxo.verify_coinbase_maturity(context_id, &inputs, next_height, batch)
-					};
-					match check_inputs() {
-						Err(Error::AlreadySpent(commitment)) => result.reject(
-							"input_missing",
-							format!("Input is not unspent: {:?}", commitment),
+				let pool = pool_state.get(index).unwrap_or(&empty_pool);
+				result.already_known = pool.already_known;
+				for conflict in &pool.conflicts {
+					result.reject("pool", conflict.clone());
+				}
+				request.check_balance(tx, secp, result);
+				result.valid_from_height = tx.lock_height();
+				let mut available = dependencies.check(request, result);
+				// Intentionally trust pool parents' admission-time validation here.
+				// Preflight does not wait for pool reconciliation or revalidate
+				// pool ancestors, so a stale parent can temporarily fund a child
+				// in this advisory result. Normal admission validates independently.
+				available.extend_from_slice(&pool.available_inputs);
+				if !request.allow_future_height && result.valid_from_height > next_height {
+					result.reject(
+						"height",
+						format!(
+							"Transaction is locked until height {}",
+							result.valid_from_height
 						),
-						result_inputs => result.record("inputs", result_inputs),
-					}
-					dependencies.remember(request, result);
+					);
 				}
-				Ok(response.finish())
-			},
-		)
+				if request.is_complete {
+					let fee = tx.fee()?;
+					if fee < tx.accept_fee(context_id)? {
+						result.reject("fee", "Transaction fee is below node policy".into());
+					}
+				}
+				if head.version < mwc_core::core::HeaderVersion(4)
+					&& tx.kernels().iter().any(|k| k.is_nrd())
+				{
+					result.reject(
+						"kernels",
+						"NRD kernels are not active at this height".into(),
+					);
+				}
+				if !tx.outputs().is_empty() {
+					result.record(
+						"replay",
+						pipe::check_against_spent_output(
+							&tx.body,
+							head.height,
+							None,
+							None,
+							headers,
+							batch,
+						),
+					);
+				}
+				result.record("outputs", utxo.validate_outputs(tx.outputs(), batch));
+				let check_inputs = || -> Result<(), Error> {
+					let mut chain_inputs = Vec::new();
+					for input in &request.inputs {
+						let output = if let Some(output) = available
+							.iter()
+							.find(|o| o.commitment() == input.commitment)
+						{
+							*output
+						} else {
+							let one =
+								Inputs::CommitOnly(vec![mwc_core::core::CommitWrapper::from(
+									input.commitment,
+								)]);
+							let outputs = utxo.validate_inputs(&one, batch)?;
+							let output = outputs[0].0;
+							chain_inputs.push(output);
+							output
+						};
+						if input
+							.features
+							.is_some_and(|features| features != output.features)
+						{
+							return Err(Error::InputMismatch(input.commitment));
+						}
+					}
+					let inputs = Inputs::from_output_identifiers(context_id, &chain_inputs)?;
+					utxo.verify_coinbase_maturity(context_id, &inputs, next_height, batch)
+				};
+				match check_inputs() {
+					Err(Error::AlreadySpent(commitment)) => result.reject(
+						"input_missing",
+						format!("Input is not unspent: {:?}", commitment),
+					),
+					result_inputs => result.record("inputs", result_inputs),
+				}
+				dependencies.remember(request, result);
+			}
+			Ok(response.finish())
+		})
 	}
 
 	/// Whether any transaction kernel is already mined on the current body chain.
@@ -1779,7 +1761,7 @@ impl Chain {
 	}
 
 	/// Validates NRD relative height locks against "recent" kernel history.
-	/// Applies the kernels to the current kernel MMR in a readonly extension.
+	/// Applies the kernels to the current kernel MMR in a temporary extension.
 	/// The extension and the db batch are discarded.
 	/// The batch ensures duplicate NRD kernels within the tx are handled correctly.
 	fn validate_tx_kernels(&self, tx: &Transaction) -> Result<(), Error> {
@@ -1794,7 +1776,7 @@ impl Chain {
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
 
-		txhashset::extending_readonly(
+		txhashset::extending_with_rollback(
 			self.store.get_context_id(),
 			&mut header_pmmr,
 			&mut txhashset,
@@ -1906,7 +1888,7 @@ impl Chain {
 		// Now create an extension from the txhashset and validate against the
 		// latest block header. Rewind the extension to the specified header to
 		// ensure the view is consistent.
-		txhashset::extending_readonly(
+		txhashset::extending_with_rollback(
 			self.store.get_context_id(),
 			&mut header_pmmr,
 			&mut txhashset,
@@ -1957,7 +1939,7 @@ impl Chain {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
 
-			txhashset::extending_readonly(
+			txhashset::extending_with_rollback(
 				self.store.get_context_id(),
 				&mut header_pmmr,
 				&mut txhashset,
@@ -2085,7 +2067,7 @@ impl Chain {
 	}
 
 	/// Cache each archive independently so alternating requests do not repeatedly
-	/// rewind the shared txhashset. Validate peer requests before calling this.
+	/// rebuild its bitmap. Validate peer requests before calling this.
 	pub fn segmenter(&self, archive: PibdArchive) -> Result<Segmenter, Error> {
 		let slot = match archive {
 			PibdArchive::Current => &self.pibd_segmenter_current,
@@ -2110,7 +2092,8 @@ impl Chain {
 			}
 
 			let segmenter = self.init_segmenter(archive, &archive_header)?;
-			if !segmenter.is_current() {
+			if !segmenter.is_current() || self.txhashset_archive_header(archive)? != archive_header
+			{
 				drop(cache);
 				continue;
 			}
@@ -2161,8 +2144,7 @@ impl Chain {
 		})
 	}
 
-	/// This is an expensive rewind to recreate bitmap state but we only need to do this once.
-	/// Caller is responsible for "caching" the segmenter (per archive period) for reuse.
+	/// Build the cached archive bitmap and header hashes from one committed snapshot.
 	fn init_segmenter(
 		&self,
 		archive: PibdArchive,
@@ -2177,16 +2159,29 @@ impl Chain {
 		);
 
 		let (bitmap_snapshot, segm_header_pmmr_backend, state_generation) = {
-			let mut header_pmmr = self.header_pmmr.write();
-			let mut txhashset = self.txhashset.write();
+			// A header-only rewind in `rewind_bad_block` advances the generation
+			// under the header write lock without locking the txhashset. Hold the
+			// read lock to avoid pairing an old snapshot with the new generation.
+			let (batch, state_generation) = {
+				let _headers = self.header_pmmr.read();
+				(
+					self.store.batch_read()?,
+					self.pibd_state_generation.load(Ordering::SeqCst),
+				)
+			};
+			batch.check_body_ready()?;
+
+			#[cfg(test)]
+			tests::pause_snapshot_if_requested();
+
+			let header_pmmr = HeaderPMMR::from_batch(&batch)?;
+			let txhashset = TxHashSetTrees::from_batch(&batch, self.store.clone())?;
 
 			// `last_block_h` is the authoritative HEAD selector. Rebuild the
 			// redundant Tip fields from its selected header in one DB snapshot
 			// before deriving the archive period. In particular, a stale cached
 			// height must not make an older, otherwise valid archive acceptable.
 			let archive_height = {
-				let batch = self.store.batch_read()?;
-				batch.check_body_ready()?;
 				let persisted_body_head = batch
 					.head()
 					.map_err(|e| Error::StoreErr(e, "init_segmenter HEAD".to_owned()))?;
@@ -2226,69 +2221,54 @@ impl Chain {
 				)));
 			}
 
-			txhashset::extending_readonly(
-				context_id,
-				&mut header_pmmr,
-				&mut txhashset,
-				|ext, batch| {
-					let extension = &mut ext.extension;
-					extension.rewind(header, batch, None)?;
-					Ok(extension.build_bitmap_accumulator_in_batch()?)
-				},
-			)
-			.and_then(|bitmap_snapshot| {
-				// Creating headers hashes PIBD data. With that we can download headers in parallel.
-				let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
-				{
-					let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
+			// Creating headers hashes PIBD data. With that we can download headers in parallel.
+			let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
+			{
+				let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
 
-					let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
-					for i in 0..hash_num {
-						let data = header_pmmr
-							.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
-							.map_err(|e| {
-								Error::Other(format!(
-									"init_segmenter internal error, header data is expected below horizon, {}",
-									e
-								))
-							})?;
-						segm_header_pmmr.push(&data).map_err(|s| {
-							Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
+				let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
+				for i in 0..hash_num {
+					let data = header_pmmr
+						.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
+						.map_err(|e| {
+							Error::Other(format!(
+								"init_segmenter internal error, header data is expected below horizon, {}",
+								e
+							))
 						})?;
-					}
+					segm_header_pmmr.push(&data).map_err(|s| {
+						Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
+					})?;
 				}
+			}
 
-				let output_pmmr = txhashset.output_pmmr_at(header);
-				let output_pmmr_root = output_pmmr
-					.root()
-					.map_err(|e| Error::Other(format!("Invalid output_pmmr, {}", e)))?;
-				if header.output_root != output_pmmr_root {
-					return Err(Error::InvalidRoot("output PMMR root mismatch".into()));
-				}
+			let output_pmmr = txhashset.output_pmmr_at(header);
+			let output_pmmr_root = output_pmmr
+				.root()
+				.map_err(|e| Error::Other(format!("Invalid output_pmmr, {}", e)))?;
+			if header.output_root != output_pmmr_root {
+				return Err(Error::InvalidRoot("output PMMR root mismatch".into()));
+			}
 
-				let rangeproof_pmmr = txhashset.rangeproof_pmmr_at(header);
-				let rangeproof_pmmr_root = rangeproof_pmmr
-					.root()
-					.map_err(|e| Error::Other(format!("Invalid rangeproof_pmmr, {}", e)))?;
-				if header.range_proof_root != rangeproof_pmmr_root {
-					return Err(Error::InvalidRoot("rangeproof PMMR root mismatch".into()));
-				}
+			let rangeproof_pmmr = txhashset.rangeproof_pmmr_at(header);
+			let rangeproof_pmmr_root = rangeproof_pmmr
+				.root()
+				.map_err(|e| Error::Other(format!("Invalid rangeproof_pmmr, {}", e)))?;
+			if header.range_proof_root != rangeproof_pmmr_root {
+				return Err(Error::InvalidRoot("rangeproof PMMR root mismatch".into()));
+			}
 
-				let kernel_pmmr = txhashset.kernel_pmmr_at(header);
-				let kernel_pmmr_root = kernel_pmmr
-					.root()
-					.map_err(|e| Error::Other(format!("Invalid kernel_pmmr, {}", e)))?;
-				if header.kernel_root != kernel_pmmr_root {
-					return Err(Error::InvalidRoot("kernel PMMR root mismatch".into()));
-				}
+			let kernel_pmmr = txhashset.kernel_pmmr_at(header);
+			let kernel_pmmr_root = kernel_pmmr
+				.root()
+				.map_err(|e| Error::Other(format!("Invalid kernel_pmmr, {}", e)))?;
+			if header.kernel_root != kernel_pmmr_root {
+				return Err(Error::InvalidRoot("kernel PMMR root mismatch".into()));
+			}
 
-				Ok((
-					bitmap_snapshot,
-					segm_header_pmmr_backend,
-					self.pibd_state_generation.load(Ordering::SeqCst),
-				))
-			})
-		}?;
+			let bitmap_snapshot = txhashset.archive_bitmap_in_batch(header, &batch)?;
+			(bitmap_snapshot, segm_header_pmmr_backend, state_generation)
+		};
 
 		debug!("init_segmenter: done, took {}ms", now.elapsed().as_millis());
 
@@ -4635,6 +4615,8 @@ mod tests {
 	use mwc_crates::rand::rngs::SysRng;
 	use mwc_crates::secp::SecretKey;
 	use mwc_keychain::{ExtKeychain, Keychain};
+	use std::sync::mpsc;
+	use std::time::Duration;
 
 	fn reject_non_genesis_pow(_: u32, header: &BlockHeader) -> Result<(), pow::Error> {
 		if header.height == 0 {
@@ -4893,7 +4875,7 @@ mod tests {
 		let chain = mine_chain(dir.path().to_str().unwrap(), 3);
 		let header = chain.head_header().unwrap();
 		let hash = header.hash(0).unwrap();
-		let bitmap = txhashset::extending_readonly(
+		let bitmap = txhashset::extending_with_rollback(
 			0,
 			&mut chain.header_pmmr.write(),
 			&mut chain.txhashset.write(),
@@ -6453,6 +6435,72 @@ mod tests {
 			assert_eq!(PibdArchive::Current.height(0, 5_759), 0);
 			assert_eq!(PibdArchive::Legacy.height(0, 2_879), 0);
 		}
+	}
+
+	#[test]
+	fn segmenter_snapshot_allows_block_commit_across_archive_boundary() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 31);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let next = chain
+			.get_block_for_header(&chain.head_header().unwrap())
+			.unwrap();
+		let parent = chain.get_header_by_height(29).unwrap();
+		chain
+			.reset_chain_head(&secp, &parent, ChainHeadReset::Both)
+			.unwrap();
+		assert_eq!(
+			chain
+				.txhashset_archive_header(PibdArchive::Current)
+				.unwrap()
+				.height,
+			0
+		);
+
+		std::thread::scope(|scope| {
+			let (ready, started) = mpsc::channel();
+			let (done, resume) = mpsc::channel();
+			let chain = &chain;
+			let reader = scope.spawn(move || {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				global::set_local_nrd_enabled(false);
+				SNAPSHOT_PAUSE.set(Some((ready, resume)));
+				chain.segmenter(PibdArchive::Current).unwrap()
+			});
+			started.recv_timeout(Duration::from_secs(5)).unwrap();
+			chain
+				.process_block(&mut secp, next, Options::SKIP_POW, HashSet::new())
+				.unwrap();
+			assert_eq!(chain.head().unwrap().height, 30);
+			let _ = done.send(());
+			let segmenter = reader.join().unwrap();
+			assert_eq!(segmenter.header(), &chain.get_header_by_height(10).unwrap());
+			assert!(segmenter.is_current());
+		});
+	}
+
+	#[test]
+	fn segmenter_snapshot_can_read_while_database_writer_is_active() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 4);
+		std::thread::scope(|scope| {
+			let (done, finished) = mpsc::channel();
+			let trees = chain.txhashset.write();
+			let batch = chain.store.batch_write().unwrap();
+			batch.set_bool_flag(store::PIBD_IN_PROGRESS, true).unwrap();
+			let chain = &chain;
+			scope.spawn(move || {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				global::set_local_nrd_enabled(false);
+				let segmenter = chain.segmenter(PibdArchive::Legacy).unwrap();
+				assert_eq!(segmenter.header(), &chain.genesis());
+				let _ = done.send(());
+			});
+			let result = finished.recv_timeout(Duration::from_secs(5));
+			drop(batch);
+			drop(trees);
+			result.expect("segmenter waited for the database writer");
+		});
 	}
 
 	#[test]
@@ -8911,6 +8959,84 @@ mod tests {
 		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
+	thread_local! {
+		static SNAPSHOT_PAUSE: std::cell::Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+			const { std::cell::Cell::new(None) };
+	}
+
+	pub(super) fn pause_snapshot_if_requested() {
+		if let Some((ready, resume)) = SNAPSHOT_PAUSE.take() {
+			ready.send(()).unwrap();
+			resume
+				.recv_timeout(Duration::from_secs(5))
+				.expect("block processing waited for the read snapshot");
+		}
+	}
+
+	#[test]
+	fn preflight_reads_committed_state_while_chain_writer_is_active() {
+		use mwc_core::core::transaction_preflight::{
+			MempoolAcceptRequest, PreflightInput, PreflightKernel, PreflightTransaction,
+		};
+
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 10);
+		global::set_local_nrd_enabled(true);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let genesis = chain.get_header_by_height(0).unwrap();
+		let input = chain.get_block_for_header(&genesis).unwrap().outputs()[0];
+		let mut request = MempoolAcceptRequest::single(PreflightTransaction {
+			is_complete: false,
+			inputs: vec![PreflightInput {
+				commitment: input.commitment(),
+				features: None,
+			}],
+			outputs: vec![],
+			kernels: vec![PreflightKernel {
+				features: KernelFeatures::NoRecentDuplicate {
+					fee: mwc_core::core::FeeFields::new(10).unwrap(),
+					relative_height: mwc_core::core::NRDRelativeHeight::new(2).unwrap(),
+				},
+				excess: Some(secp.commit_value(42).unwrap()),
+				kernel_hash: None,
+			}],
+			offset: None,
+			allow_future_height: false,
+		});
+
+		std::thread::scope(|scope| {
+			let (ready, started) = mpsc::channel();
+			let (done, finished) = mpsc::channel();
+			let chain = &chain;
+			let writer = scope.spawn(move || {
+				let _headers = chain.header_pmmr.write();
+				let _trees = chain.txhashset.write();
+				let batch = chain.store.batch_write().unwrap();
+				batch.set_kernel_pos_index_complete(false).unwrap();
+				ready.send(()).unwrap();
+				finished.recv_timeout(Duration::from_secs(5))
+			});
+			started.recv().unwrap();
+			let result = chain.test_mempool_accept(&request, &[], &secp);
+			let _ = done.send(());
+			writer
+				.join()
+				.unwrap()
+				.expect("preflight waited for a writer");
+			let result = result.unwrap();
+			assert!(result.checks_passed, "{result:?}");
+		});
+		let mut repeated = request.transactions[0].clone();
+		repeated.inputs.clear();
+		request.transactions.push(repeated);
+		let result = chain.test_mempool_accept(&request, &[], &secp).unwrap();
+		assert!(result.transactions[0].checks_passed);
+		assert!(result.transactions[1]
+			.failures
+			.iter()
+			.any(|failure| failure.check == "kernels"));
+	}
+
 	#[test]
 	fn preflight_checks_chain_state_without_mutating_it() {
 		global::set_local_accept_fee_base(1).unwrap();
@@ -9330,11 +9456,28 @@ mod tests {
 		assert_eq!(advanced.checked_tip, chain.head().unwrap().last_block_h);
 		assert_eq!(advanced.checked_height, 4);
 
-		// The anchor remains an ancestor, but the next block creates the same
-		// output commitment. Validation must now reject the output conflict.
-		chain
-			.process_block(&mut secp, block(5), Options::SKIP_POW, HashSet::new())
-			.unwrap();
+		// Commit the conflicting output while preflight still sees height 4.
+		let next = block(5);
+		std::thread::scope(|scope| {
+			let (ready, started) = mpsc::channel();
+			let (done, resume) = mpsc::channel();
+			let chain = &chain;
+			let request = &request;
+			let reader = scope.spawn(move || {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				global::set_local_nrd_enabled(false);
+				let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+				SNAPSHOT_PAUSE.set(Some((ready, resume)));
+				chain.test_mempool_accept(request, &[], &secp).unwrap()
+			});
+			started.recv_timeout(Duration::from_secs(5)).unwrap();
+			chain
+				.process_block(&mut secp, next, Options::SKIP_POW, HashSet::new())
+				.unwrap();
+			assert_eq!(chain.head().unwrap().height, 5);
+			let _ = done.send(());
+			assert_eq!(reader.join().unwrap(), advanced);
+		});
 		let conflict = chain.test_mempool_accept(&request, &[], &secp).unwrap();
 		assert!(conflict.transactions[0]
 			.failures
@@ -9819,7 +9962,7 @@ impl Chain {
 	) -> Result<mwc_core::libtx::coinbase_binding::CoinbaseBindingContext, Error> {
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
-		txhashset::extending_readonly(
+		txhashset::extending_with_rollback(
 			self.store.get_context_id(),
 			&mut header_pmmr,
 			&mut txhashset,

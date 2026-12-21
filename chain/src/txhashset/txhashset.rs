@@ -738,6 +738,73 @@ impl<'tx> TxHashSetTrees<'tx> {
 		ReadonlyPMMR::at(&self.rproof_backend, header.output_mmr_size)
 	}
 
+	/// Reconstruct archive membership without rewinding any persisted tree or index.
+	pub(crate) fn archive_bitmap_in_batch(
+		self,
+		header: &BlockHeader,
+		batch: &Batch<'_>,
+	) -> Result<BitmapAccumulator, Error> {
+		let context_id = batch.get_context_id();
+		self.output_backend
+			.check_rewind_in_batch(header.output_mmr_size)?;
+		self.rproof_backend
+			.check_rewind_in_batch(header.output_mmr_size)?;
+		self.kernel_backend
+			.check_rewind_in_batch(header.kernel_mmr_size)?;
+		let size = header.output_mmr_count()?;
+		let mut unspent = Bitmap::new();
+		let mut include = |idx: u64| -> Result<(), Error> {
+			if idx < size {
+				unspent.add(u32::try_from(idx).map_err(|_| {
+					Error::DataOverflow(format!("archive bitmap leaf index {}", idx))
+				})?);
+			}
+			Ok(())
+		};
+		for idx in self.output_backend.leaf_idx_iter(0)? {
+			include(idx?)?;
+		}
+
+		// Restore only outputs present at the archive height. An output created
+		// and spent after the archive is outside its leaf range.
+		let mut trees = self;
+		let view = Extension::new_in_batch(context_id, &mut trees, batch.head()?)?;
+		let mut headers = view.rewind_headers(header, batch)?;
+		headers.push(header.clone());
+		for pair in headers.windows(2) {
+			let current = &pair[0];
+			let previous = &pair[1];
+			let block =
+				crate::checked_block_for_header(context_id, current, "archive bitmap", |hash| {
+					batch.get_block(hash)
+				})?;
+			if current
+				.output_mmr_count()?
+				.checked_sub(previous.output_mmr_count()?)
+				!= Some(block.outputs().len() as u64)
+				|| current
+					.kernel_mmr_count()?
+					.checked_sub(previous.kernel_mmr_count()?)
+					!= Some(block.kernels().len() as u64)
+			{
+				return Err(Error::InvalidMMRSize);
+			}
+			let plan = view.prepare_authenticated_rewind_block(block, previous.clone(), batch)?;
+			for spent in plan.spent_outputs {
+				let pos0 = spent
+					.position
+					.pos
+					.checked_sub(1)
+					.ok_or(Error::InvalidMMRSize)?;
+				include(pmmr::pmmr_leaf_to_insertion_index(pos0).ok_or(Error::InvalidMMRSize)?)?;
+			}
+		}
+
+		let mut bitmap = BitmapAccumulator::new(context_id);
+		bitmap.init(unspent.iter().map(|idx| Ok(u64::from(idx))), size)?;
+		Ok(bitmap)
+	}
+
 	/// Convenience function to query the db for a header by its hash.
 	pub fn get_block_header(&self, hash: &Hash) -> Result<BlockHeader, Error> {
 		Ok(self.commit_index.get_block_header(&hash)?)
@@ -1928,7 +1995,7 @@ impl<'tx> TxHashSetTrees<'tx> {
 }
 
 /// Run a temporary body extension. Dropping the batch rolls back all tables.
-pub fn extending_readonly<F, T>(
+pub fn extending_with_rollback<F, T>(
 	_context_id: u32,
 	_handle: &mut HeaderPMMR<'static>,
 	trees: &mut TxHashSet,
@@ -1939,7 +2006,20 @@ where
 {
 	let batch = trees.commit_index.batch_write()?;
 	batch.check_body_ready()?;
-	Ok(run_extension(&batch, trees, batch.head()?, inner)?.0)
+	Ok(run_extension(&batch, &trees.commit_index, batch.head()?, inner)?.0)
+}
+
+/// Read the committed body with a private header overlay for following its fork.
+pub(crate) fn with_body_snapshot<F, T>(store: &Arc<ChainStateStore>, inner: F) -> Result<T, Error>
+where
+	F: FnOnce(&mut HeaderExtension<'_>, &Extension<'_>, &Batch<'_>) -> Result<T, Error>,
+{
+	let batch = store.batch_read()?;
+	batch.check_body_ready()?;
+	let (value, _) = run_extension(&batch, store, batch.head()?, |ext, batch| {
+		inner(ext.header_extension, ext.extension, batch)
+	})?;
+	Ok(value)
 }
 
 /// Read both the output and rangeproof through one MVCC snapshot.
@@ -1984,7 +2064,7 @@ where
 
 fn run_extension<F, T>(
 	batch: &Batch<'_>,
-	trees: &TxHashSet,
+	store: &Arc<ChainStateStore>,
 	head: Tip,
 	inner: F,
 ) -> Result<(T, bool), Error>
@@ -1994,7 +2074,7 @@ where
 	let mut h = PMMRBackend::temporary_headers(&batch.db)?;
 	let n = h.unpruned_size()?;
 	let mut headers = HeaderExtension::new_in_batch(PMMR::at(&mut h, n), batch.header_head()?);
-	let mut scoped = TxHashSetTrees::from_batch(batch, trees.commit_index.clone())?;
+	let mut scoped = TxHashSetTrees::from_batch(batch, store.clone())?;
 	let mut body = Extension::new_in_batch(batch.get_context_id(), &mut scoped, head)?;
 	let mut pair = ExtensionPair {
 		header_extension: &mut headers,
@@ -2034,7 +2114,7 @@ where
 	F: FnOnce(&mut ExtensionPair<'_>, &Batch<'_>) -> Result<T, Error>,
 {
 	let child = batch.child()?;
-	let (value, rollback) = run_extension(&child, trees, head, inner)?;
+	let (value, rollback) = run_extension(&child, &trees.commit_index, head, inner)?;
 	if !rollback {
 		child.commit()?;
 	}
@@ -3214,7 +3294,7 @@ impl<'a> Extension<'a> {
 		Ok(merkle_proof)
 	}
 
-	/// Build a new bitmap accumulator for the provided output PMMR. Expected call for Segmenter only.
+	/// Build a bitmap accumulator for the current extension's output PMMR.
 	pub fn build_bitmap_accumulator_in_batch(&self) -> Result<BitmapAccumulator, Error> {
 		let pmmr = self.output_pmmr.readonly_pmmr();
 		let nbits = pmmr::n_leaves(pmmr.unpruned_size())?;
@@ -3223,27 +3303,17 @@ impl<'a> Extension<'a> {
 		Ok(bitmap_accumulator)
 	}
 
-	/// Rewinds the MMRs to the provided block's last output and kernel positions.
-	/// All blocks and spent-position metadata are authenticated before mutation.
-	pub fn rewind(
-		&mut self,
+	fn rewind_headers(
+		&self,
 		header: &BlockHeader,
 		batch: &Batch<'_>,
-		mut progress: Option<&mut dyn FnMut(u64, u64) -> Result<(), Error>>,
-	) -> Result<(), Error> {
+	) -> Result<Vec<BlockHeader>, Error> {
 		let header_hash = header.hash(self.context_id)?;
 		let head_hash = self.head.hash(self.context_id)?;
 		debug!(
-			"Rewind extension to {} at {} from {} at {}",
+			"Checking rewind ancestry to {} at {} from {} at {}",
 			header_hash, header.height, head_hash, self.head.height
 		);
-
-		// We need to build bitmaps of added and removed output positions
-		// so we can correctly rewind all operations applied to the output MMR
-		// after the position we are rewinding to (these operations will be
-		// undone during rewind).
-		// Rewound output pos will be removed from the MMR.
-		// Rewound input (spent) pos will be added back to the MMR.
 		let head_header = batch.get_block_header(&head_hash)?;
 		let loaded_head_hash = head_header.hash(self.context_id)?;
 		if loaded_head_hash != head_hash {
@@ -3302,6 +3372,18 @@ impl<'a> Extension<'a> {
 			)));
 		}
 
+		Ok(rewind_headers)
+	}
+
+	/// Rewinds the MMRs to the provided block's last output and kernel positions.
+	/// All blocks and spent-position metadata are authenticated before mutation.
+	pub fn rewind(
+		&mut self,
+		header: &BlockHeader,
+		batch: &Batch<'_>,
+		mut progress: Option<&mut dyn FnMut(u64, u64) -> Result<(), Error>>,
+	) -> Result<(), Error> {
+		let rewind_headers = self.rewind_headers(header, batch)?;
 		let rewind_total = u64::try_from(rewind_headers.len()).map_err(|_| {
 			Error::DataOverflow(format!(
 				"Extension::rewind, rewind_headers.len={}",
@@ -8988,7 +9070,7 @@ mod coinbase_binding_tests {
 		let mut binding = None;
 		for _ in 0..2 {
 			binding = Some(
-				extending_readonly(context_id, &mut f.headers, &mut f.trees, |pair, batch| {
+				extending_with_rollback(context_id, &mut f.headers, &mut f.trees, |pair, batch| {
 					// Normal mining rewinds even when already at the parent.
 					pair.extension.rewind(&parent, batch, None)?;
 					pair.extension.coinbase_binding_for_template(

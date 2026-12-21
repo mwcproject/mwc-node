@@ -2426,6 +2426,99 @@ fn longer_fork() {
 // on the target. Block 5 spends the coinbase created inside the batch at 2.
 // Undoing 5 must restore the coinbase, and undoing 2 must remove it again.
 #[test]
+fn archive_bitmap_matches_rewind_across_spends() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &[42; 32], false).unwrap();
+	let pb = ProofBuilder::new(&secp, &kc).unwrap();
+	let dir = mwc_crates::tempfile::tempdir().unwrap();
+	let chain = init_chain(
+		&secp,
+		dir.path().to_str().unwrap(),
+		global::get_genesis_block(&secp, 0).unwrap(),
+	);
+
+	// The two archive heights are 10 and 20. Spend outputs before, across,
+	// and entirely after those boundaries.
+	for height in 1..=30 {
+		let mut txs = Vec::new();
+		if let Some(input) = match height {
+			8 => Some(2),
+			15 => Some(3),
+			28 => Some(14),
+			29 => Some(23),
+			_ => None,
+		} {
+			txs.push(
+				build::transaction(
+					0,
+					&mut secp,
+					KernelFeatures::Plain {
+						fee: 20_000u32.try_into().unwrap(),
+					},
+					&[
+						build::feature_input(
+							consensus::MWC_FIRST_GROUP_REWARD,
+							OutputFeatures::Coinbase,
+							ExtKeychain::derive_key_id(1, input, 0, 0, 0).unwrap(),
+						),
+						build::height_tagged_output(
+							consensus::MWC_FIRST_GROUP_REWARD - 20_000,
+							ExtKeychain::derive_key_id(3, 0, 0, input, 0).unwrap(),
+							1,
+						),
+					],
+					&kc,
+					&pb,
+				)
+				.unwrap(),
+			);
+		}
+		let parent = chain.head_header().unwrap();
+		let block = prepare_block_tx(&mut secp, &kc, &parent, &chain, height, &txs);
+		process_block(&mut secp, &chain, &block);
+	}
+
+	let store = chain.get_store_for_tests();
+	let hash = chain.get_header_by_height(28).unwrap().hash(0).unwrap();
+	let batch = store.batch_write().unwrap();
+	let spent = batch.get_spent_index(&hash).unwrap();
+	let mut corrupt = spent.clone();
+	corrupt[0].position.height -= 1;
+	batch.save_spent_index(&hash, &corrupt).unwrap();
+	batch.commit().unwrap();
+	assert!(matches!(
+		chain.segmenter(PibdArchive::Current),
+		Err(mwc_chain::Error::InvalidPersistedChainState(_))
+	));
+	let batch = store.batch_write().unwrap();
+	batch.save_spent_index(&hash, &spent).unwrap();
+	batch.commit().unwrap();
+
+	for (archive, height) in [(PibdArchive::Current, 10), (PibdArchive::Legacy, 20)] {
+		let header = chain.get_header_by_height(height).unwrap();
+		let expected = mwc_chain::txhashset::extending_with_rollback(
+			0,
+			&mut chain.get_header_pmmr_for_test().write(),
+			&mut chain.get_txhashset_for_test().write(),
+			|ext, batch| {
+				ext.extension.rewind(&header, batch, None)?;
+				ext.extension.build_bitmap_accumulator_in_batch()?.root()
+			},
+		)
+		.unwrap();
+		let segmenter = chain.segmenter(archive).unwrap();
+		assert_eq!(segmenter.header(), &header);
+		assert_eq!(segmenter.bitmap_root().unwrap(), expected);
+		assert_eq!(
+			segmenter.headers_root().unwrap(),
+			chain.header_hashes_root(&header).unwrap()
+		);
+	}
+}
+
+#[test]
 fn block_series_rewinds_an_in_batch_spend() {
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
