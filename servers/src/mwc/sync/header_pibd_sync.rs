@@ -16,7 +16,7 @@
 use super::sync_utils::TestPeerStatus;
 use crate::mwc::sync::header_pibd_hashes_sync::HeadersPibdHashSyncSnapshot;
 use crate::mwc::sync::sync_utils::{self, SyncRequestResponses, SyncResponse};
-use mwc_chain::pibd_params::PibdParams;
+use mwc_chain::pibd_params::{PibdParams, MAX_PIBD_REQUESTS_PER_TASK};
 use mwc_chain::txhashset::HeaderHashesDesegmenter;
 use mwc_chain::types::HEADERS_PER_BATCH;
 use mwc_chain::{pipe, Chain, Error, NodeSyncStatus, Options, SyncStatus};
@@ -31,9 +31,10 @@ use mwc_p2p::RequestType;
 use mwc_p2p::{Capabilities, Peer, PeerAddr, Peers};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BATCH_SIZE: usize = HEADERS_PER_BATCH as usize;
+const MAX_BATCHES_PER_COMMIT: usize = 16;
 
 struct HeaderPibdTask {
 	hash: Hash,
@@ -47,8 +48,8 @@ struct HeaderPibdTask {
 struct HeaderPibdTaskRequest {
 	peer: PeerAddr,
 	supplier: Weak<Peer>,
-	// Keep the start only for latency samples; the deadline is fixed at send.
-	sent_at: Instant,
+	// Starts at send time. Only new contiguous headers count as progress.
+	last_progress_at: Instant,
 	expires_at: Instant,
 	// Contiguous headers received for this task, in height order.
 	headers: Vec<BlockHeader>,
@@ -61,6 +62,22 @@ impl HeaderPibdTask {
 			.is_some_and(|request| request.headers.len() == BATCH_SIZE)
 	}
 
+	fn can_request(
+		&self,
+		now: Instant,
+		candidate: &PeerAddr,
+		latency: Duration,
+		front: bool,
+	) -> bool {
+		!self.is_ready()
+			&& self.requests.len() < MAX_PIBD_REQUESTS_PER_TASK
+			&& self.requests.iter().all(|r| {
+				&r.peer != candidate
+					&& (front || r.headers.is_empty())
+					&& now.duration_since(r.last_progress_at) > latency
+			})
+	}
+
 	fn assign(&mut self, peer: &Arc<Peer>, now: Instant) -> Result<(), Error> {
 		let expires_at = now
 			.checked_add(peer.get_request_timeout(RequestType::Run))
@@ -68,7 +85,7 @@ impl HeaderPibdTask {
 		self.requests.push(HeaderPibdTaskRequest {
 			peer: peer.get_info().addr.clone(),
 			supplier: Arc::downgrade(peer),
-			sent_at: now,
+			last_progress_at: now,
 			expires_at,
 			headers: Vec::new(),
 		});
@@ -132,6 +149,7 @@ impl HeaderPibdTask {
 				"Oversized checkpoint response".into(),
 			));
 		}
+		let buffered = request.headers.len();
 		if request.headers.is_empty() {
 			request.headers.reserve_exact(BATCH_SIZE);
 		}
@@ -152,6 +170,9 @@ impl HeaderPibdTask {
 			} else {
 				request.headers.push(header.clone());
 			}
+		}
+		if request.headers.len() > buffered {
+			request.last_progress_at = Instant::now().min(request.expires_at);
 		}
 		if request.headers.len() == BATCH_SIZE {
 			let mut prev = self.hash;
@@ -224,6 +245,20 @@ impl HeaderPibdDownload {
 		self.root == *hashes.get_headers_root_hash() && self.target == hashes.get_target_height()
 	}
 
+	fn ready_headers(&self) -> Result<Vec<BlockHeader>, Error> {
+		let count = self
+			.tasks
+			.iter()
+			.take(MAX_BATCHES_PER_COMMIT)
+			.take_while(|task| task.is_ready())
+			.count();
+		let mut headers = Vec::with_capacity(count * BATCH_SIZE);
+		for task in self.tasks.iter().take(count) {
+			headers.extend_from_slice(task.applicable_headers(0, self.target)?);
+		}
+		Ok(headers)
+	}
+
 	fn expire_tasks(&mut self, now: Instant, task_limit: usize) -> Result<(), Error> {
 		for task in self.tasks.iter_mut().take(task_limit) {
 			if task.is_ready() {
@@ -240,8 +275,10 @@ impl HeaderPibdDownload {
 				}
 				request
 					.expires_at
-					.checked_duration_since(request.sent_at)
-					.ok_or_else(|| Error::Other("Checkpoint deadline precedes send time".into()))?;
+					.checked_duration_since(request.last_progress_at)
+					.ok_or_else(|| {
+						Error::Other("Checkpoint deadline precedes request progress".into())
+					})?;
 				if let Some(supplier) = request.supplier.upgrade() {
 					// It is 'Run' because it is Headers sync, and it is part of Run workflow.
 					supplier.record_response_timeout(RequestType::Run);
@@ -425,7 +462,7 @@ impl HeaderPibdSync {
 	) -> Result<SyncResponse, Error> {
 		let Some(_work) = self.work_lock.try_lock() else {
 			return Ok(SyncResponse::new(
-				SyncRequestResponses::HasMoreHeadersToApply,
+				SyncRequestResponses::Syncing,
 				Capabilities::HEADER_HIST,
 				"Applying checkpoint headers".into(),
 			));
@@ -468,12 +505,14 @@ impl HeaderPibdSync {
 			self.apply_ready_tasks()?;
 			let pending_target = {
 				let download = self.download.lock();
-				download
-					.as_ref()
-					.filter(|download| !download.tasks.is_empty())
-					.map(|download| download.target)
+				download.as_ref().and_then(|download| {
+					download
+						.tasks
+						.front()
+						.map(|task| (download.target, task.is_ready()))
+				})
 			};
-			if let Some(target) = pending_target {
+			if let Some((target, more_ready)) = pending_target {
 				let current_height = self.chain.header_head()?.height.min(target);
 				sync_state.update_status(SyncStatus::HeaderSync {
 					start_height: current_height,
@@ -482,7 +521,9 @@ impl HeaderPibdSync {
 				})?;
 				let peer_count = self.send_requests(peers)?;
 				return Ok(SyncResponse::new(
-					if peer_count == 0 {
+					if more_ready {
+						SyncRequestResponses::HasMoreToApply
+					} else if peer_count == 0 {
 						SyncRequestResponses::WaitingForPeers
 					} else {
 						SyncRequestResponses::Syncing
@@ -530,53 +571,60 @@ impl HeaderPibdSync {
 		Ok(handled)
 	}
 
-	// Called with work_lock held. Pop only after the chain commits this task.
+	// Called with work_lock held. Release the queue while the chain validates and commits.
 	fn apply_ready_tasks(&self) -> Result<(), Error> {
-		loop {
-			let headers = {
-				let download = self.download.lock();
-				let Some(download) = download.as_ref() else {
-					return Ok(());
-				};
-				let Some(task) = download.tasks.front().filter(|task| task.is_ready()) else {
-					return Ok(());
-				};
-				task.applicable_headers(0, download.target)?.to_vec()
+		let headers = {
+			let download = self.download.lock();
+			let Some(download) = download.as_ref() else {
+				return Ok(());
 			};
-			let result = self.chain.sync_block_headers(&headers, Options::NONE);
-			let mut download = self.download.lock();
-			let download = download
-				.as_mut()
-				.ok_or_else(|| Error::Other("Header download missing during application".into()))?;
-			match result {
-				Ok(_) => {
-					download.tasks.pop_front().ok_or_else(|| {
-						Error::Other("Checkpoint task missing during application".into())
-					})?;
-				}
-				Err(err) if err.is_bad_data() => {
-					let task = download.tasks.front_mut().ok_or_else(|| {
-						Error::Other("Checkpoint task missing during application".into())
-					})?;
-					let request = task.requests.first().ok_or_else(|| {
-						Error::Other("Complete checkpoint task has no request".into())
-					})?;
-					if let Some(supplier) = request.supplier.upgrade() {
-						// Chain validation is independent of the elected checkpoints.
-						supplier.report_event(mwc_p2p::EventType::Error(format!(
-							"Invalid checkpoint headers at {}: {}",
-							task.height, err
-						)));
-					}
-					task.requests.clear();
-					return Ok(());
-				}
-				Err(err) => return Err(err),
+			download.ready_headers()?
+		};
+		if headers.is_empty() {
+			return Ok(());
+		}
+		let (committed, result) = match self.chain.sync_block_headers(&headers, Options::NONE) {
+			Ok(_) => (headers.len().div_ceil(BATCH_SIZE), Ok(())),
+			Err(err) if headers.len() > BATCH_SIZE && err.is_bad_data() => {
+				// The group rolled back. Replay in order to identify the failing supplier.
+				let mut committed = 0;
+				let result = headers.chunks(BATCH_SIZE).try_for_each(|batch| {
+					self.chain.sync_block_headers(batch, Options::NONE)?;
+					committed += 1;
+					Ok(())
+				});
+				(committed, result)
 			}
+			Err(err) => (0, Err(err)),
+		};
+		let mut download = self.download.lock();
+		let download = download
+			.as_mut()
+			.ok_or_else(|| Error::Other("Header download missing during application".into()))?;
+		download.tasks.drain(..committed);
+		match result {
+			Ok(()) => Ok(()),
+			Err(err) if err.is_bad_data() => {
+				let task = download.tasks.front_mut().ok_or_else(|| {
+					Error::Other("Checkpoint task missing during application".into())
+				})?;
+				let request = task.requests.first().ok_or_else(|| {
+					Error::Other("Complete checkpoint task has no request".into())
+				})?;
+				if let Some(supplier) = request.supplier.upgrade() {
+					supplier.report_event(mwc_p2p::EventType::Error(format!(
+						"Invalid checkpoint headers at {}: {}",
+						task.height, err
+					)));
+				}
+				task.requests.clear();
+				Ok(())
+			}
+			Err(err) => Err(err),
 		}
 	}
 
-	// Called with work_lock held. Fill the window before assigning redundant requests.
+	// Called with work_lock held. Only the front batch gets backups before the window fills.
 	fn send_requests(&self, peers: &Arc<Peers>) -> Result<usize, Error> {
 		let mut sends = Vec::new();
 		let peer_count;
@@ -602,25 +650,32 @@ impl HeaderPibdSync {
 			// at the head until a complete response or timeout supplies a sample.
 			let latencies: Vec<_> = candidates
 				.iter()
-				.map(|peer| {
-					peer.tracker()
-						.read()
-						.get_average_latency(RequestType::Run)
-						.map(|latency| latency.as_millis().max(1))
-				})
+				.map(|peer| peer.tracker().read().get_average_latency(RequestType::Run))
 				.collect();
-			let best_latency = latencies.iter().flatten().copied().min().unwrap_or(1);
+			let best_latency_ms = latencies
+				.iter()
+				.flatten()
+				.map(Duration::as_millis)
+				.min()
+				.unwrap_or(1)
+				.max(1);
 			let last_index = download.tasks.len().saturating_sub(1);
+			let max_per_peer = self.pibd_params.get_segments_request_per_peer();
 			let mut candidates: Vec<_> = candidates
 				.iter()
 				.zip(latencies)
 				.map(|(peer, latency)| {
-					let first_index = usize::try_from(
-						(latency.unwrap_or(best_latency) / best_latency).saturating_sub(1),
+					let ratio = latency.map_or(1, |d| d.as_millis() / best_latency_ms);
+					let first_index = usize::try_from(ratio.saturating_sub(1))
+						.unwrap_or(usize::MAX)
+						.min(last_index);
+					let limit = sync_utils::peer_request_limit(latency, max_per_peer);
+					(
+						peer,
+						first_index,
+						latency.unwrap_or(Duration::from_secs(1)),
+						limit,
 					)
-					.unwrap_or(usize::MAX)
-					.min(last_index);
-					(peer, first_index)
 				})
 				.collect();
 			let mut counts: HashMap<PeerAddr, usize> = HashMap::new();
@@ -635,34 +690,48 @@ impl HeaderPibdSync {
 					*counts.entry(request.peer.clone()).or_default() += 1;
 				}
 			}
-			let per_peer = self.pibd_params.get_segments_request_per_peer();
 			let Some(max_first_index) = candidates
 				.iter()
-				.filter(|(peer, _)| {
-					counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer
+				.filter(|(peer, _, _, limit)| {
+					counts.get(&peer.get_info().addr).copied().unwrap_or(0) < *limit
 				})
-				.map(|(_, first_index)| *first_index)
+				.map(|(_, first_index, ..)| *first_index)
 				.max()
 			else {
 				// No peer has capacity, so there is no task to assign this pass.
 				return Ok(peer_count);
 			};
-			// Break ties randomly among peers with the fewest outstanding requests.
+			// Randomize peers with equal priority.
 			candidates.shuffle(&mut mwc_crates::rand::rng());
+			if let Some(front) = download.tasks.front_mut() {
+				if let Some(&(peer, ..)) = candidates
+					.iter()
+					.filter(|(peer, _, latency, limit)| {
+						let addr = &peer.get_info().addr;
+						counts.get(addr).copied().unwrap_or(0) < *limit
+							&& front.can_request(now, addr, *latency, true)
+					})
+					.min_by_key(|(_, _, latency, _)| *latency)
+				{
+					front.assign(peer, now)?;
+					*counts.entry(peer.get_info().addr.clone()).or_default() += 1;
+					sends.push((0, peer.clone(), front.hash));
+				}
+			}
 			// Ready buffers also occupy this window, so a stalled first task
 			// cannot cause unbounded accumulation of later responses.
 			for (index, task) in download.tasks.iter_mut().take(task_limit).enumerate() {
 				if !task.requests.is_empty() {
 					continue;
 				}
-				let Some((peer, _)) = candidates
+				let Some((peer, ..)) = candidates
 					.iter()
-					.filter(|(_, first_index)| index >= *first_index)
-					.filter_map(|(peer, _)| {
+					.filter(|(_, first_index, ..)| index >= *first_index)
+					.filter_map(|(peer, _, latency, limit)| {
 						let count = counts.get(&peer.get_info().addr).copied().unwrap_or(0);
-						(count < per_peer).then_some((*peer, count))
+						(count < *limit).then_some((*peer, count, *latency))
 					})
-					.min_by_key(|(_, count)| *count)
+					.min_by_key(|(_, count, latency)| (*count, *latency))
 				else {
 					// Beyond the slowest available peer's starting index, all peers
 					// are eligible. A failed selection means their capacity is full.
@@ -676,24 +745,25 @@ impl HeaderPibdSync {
 				sends.push((index, peer.clone(), task.hash));
 			}
 
-			// Fill each peer's remaining slots, preferring fewer suppliers then lower heights.
+			// Prefer batches with fewer suppliers, then lower heights.
 			if download
 				.tasks
 				.iter()
 				.take(task_limit)
 				.all(|task| !task.requests.is_empty())
 			{
-				for (peer, _) in candidates {
+				for (peer, _, latency, limit) in candidates {
 					let addr = &peer.get_info().addr;
 					let count = counts.entry(addr.clone()).or_default();
-					while *count < per_peer {
+					while *count < limit {
 						let Some((index, task)) = download
 							.tasks
 							.iter_mut()
 							.take(task_limit)
 							.enumerate()
-							.filter(|(_, task)| !task.is_ready())
-							.filter(|(_, task)| !task.requests.iter().any(|r| &r.peer == addr))
+							.filter(|(index, task)| {
+								task.can_request(now, addr, latency, *index == 0)
+							})
 							.min_by_key(|(_, task)| task.requests.len())
 						else {
 							break;
@@ -751,7 +821,6 @@ mod tests {
 		types::{Direction, PeerInfo, PeerLiveInfo},
 		DummyAdapter,
 	};
-	use std::time::Duration;
 
 	fn addr(id: u8) -> PeerAddr {
 		PeerAddr::Ip(([127, 0, 0, id], 3414).into())
@@ -798,7 +867,7 @@ mod tests {
 		task.requests = vec![HeaderPibdTaskRequest {
 			peer,
 			supplier: Arc::downgrade(&supplier),
-			sent_at: now,
+			last_progress_at: now,
 			expires_at: now + timeout,
 			headers: Vec::with_capacity(BATCH_SIZE),
 		}];
@@ -906,6 +975,7 @@ mod tests {
 					.receive_headers(&addr(1), &headers[..received], 480, 0)
 					.unwrap();
 			}
+			let before_gap = download.tasks[0].requests[0].last_progress_at;
 			let offset = received + 32;
 			assert!(download
 				.receive_headers(
@@ -917,7 +987,7 @@ mod tests {
 				.unwrap());
 			let request = &download.tasks[0].requests[0];
 			assert_eq!(request.headers, headers[..received]);
-			assert_eq!(request.sent_at, now);
+			assert_eq!(request.last_progress_at, before_gap);
 			assert_eq!(request.expires_at, now + timeout);
 			download.expire_tasks(now + timeout, 1).unwrap();
 			assert!(download.tasks[0].requests.is_empty());
@@ -954,7 +1024,7 @@ mod tests {
 				.unwrap());
 			let request = &download.tasks[0].requests[0];
 			assert!(request.headers.is_empty());
-			assert_eq!(request.sent_at, retried_at);
+			assert_eq!(request.last_progress_at, retried_at);
 			assert_eq!(request.expires_at, retried_at + timeout);
 		}
 		assert_eq!(
@@ -1123,7 +1193,7 @@ mod tests {
 				} else {
 					let request = &task.requests[0];
 					assert_eq!(request.peer, addr(1));
-					assert_eq!(request.sent_at, now);
+					assert_eq!(request.last_progress_at, now);
 					assert_eq!(request.expires_at, now + timeout);
 					assert_eq!(request.headers.len(), 1);
 					assert_eq!(request.headers[0].height, task.height + 1);
@@ -1337,6 +1407,16 @@ mod tests {
 			}
 		}
 
+		fn age_requests(&self, elapsed: Duration) {
+			let mut state = self.sync.download.lock();
+			for task in &mut state.as_mut().unwrap().tasks {
+				for request in &mut task.requests {
+					request.last_progress_at -= elapsed;
+					request.expires_at -= elapsed;
+				}
+			}
+		}
+
 		fn peer(&self, id: u8, target: u64) -> mwc_crates::crossbeam::channel::Receiver<Msg> {
 			let info = PeerInfo {
 				capabilities: Capabilities::HEADERS_HASH | Capabilities::HEADER_HIST,
@@ -1357,6 +1437,22 @@ mod tests {
 			self.peers.add_connected(Arc::new(peer)).unwrap();
 			receiver
 		}
+
+		fn peer_with_latency(
+			&self,
+			id: u8,
+			target: u64,
+			millis: u64,
+		) -> mwc_crates::crossbeam::channel::Receiver<Msg> {
+			let receiver = self.peer(id, target);
+			self.peers
+				.get_connected_peer(&addr(id))
+				.unwrap()
+				.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(millis));
+			receiver
+		}
 	}
 
 	impl Drop for HeaderSyncFixture {
@@ -1371,40 +1467,24 @@ mod tests {
 
 	// Connect peers with matching, missing, or different archive commitments and schedule.
 	// Only eligible agreed peers receive tasks, within the buffer and per-peer limits.
-	// Repeated scheduling sends nothing extra; expiry frees one request allowance.
+	// A timeout can reduce the allowance while other requests are in flight.
 	#[test]
 	fn scheduler_uses_agreed_peers_and_existing_limits_without_duplicate_sends() {
-		let f = HeaderSyncFixture::new();
+		let mut f = HeaderSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 		let target = 51200;
-		let first = f.peer(1, target);
-		let second = f.peer(2, target);
+		let first = f.peer_with_latency(1, target, 400);
+		let second = f.peer_with_latency(2, target, 8000);
 		let uncommitted = f.peer(3, target);
 		let other_height = f.peer(4, target + global::txhashset_archive_interval(0));
 		let mut download =
 			HeaderPibdDownload::new(&vec![hash(1); 101], hash(42), target, 0).unwrap();
 		download.agreed_peers = [addr(1), addr(2), addr(4)].into_iter().collect();
-		f.peers
-			.get_connected_peer(&addr(1))
-			.unwrap()
-			.tracker()
-			.write()
-			.add_latency_duration(RequestType::Run, Duration::from_millis(200));
-		f.peers
-			.get_connected_peer(&addr(2))
-			.unwrap()
-			.tracker()
-			.write()
-			.add_latency_duration(RequestType::Run, Duration::from_secs(12));
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
 		assert_eq!(f.sync.send_requests(&f.peers).unwrap(), 2);
-		let n1 = first.try_iter().count();
-		let n2 = second.try_iter().count();
-		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
-		let window = f.sync.pibd_params.get_headers_buffer_len();
-		let expected = per_peer.min(window) + per_peer.min(window.saturating_sub(59));
-		assert_eq!(n1 + n2, expected);
-		assert!(n1 <= per_peer && n2 <= per_peer);
+		assert_eq!(first.try_iter().count(), 4);
+		assert_eq!(second.try_iter().count(), 3);
 		assert_eq!(uncommitted.try_iter().count(), 0);
 		assert_eq!(other_height.try_iter().count(), 0);
 		{
@@ -1414,11 +1494,11 @@ mod tests {
 					continue;
 				};
 				if request.peer == addr(2) {
-					assert!(index >= 59);
+					assert!(index >= 19);
 				}
 				let supplier = f.peers.get_connected_peer(&request.peer).unwrap();
 				assert_eq!(
-					request.expires_at - request.sent_at,
+					request.expires_at - request.last_progress_at,
 					supplier.get_request_timeout(RequestType::Run)
 				);
 			}
@@ -1435,15 +1515,11 @@ mod tests {
 			request.expires_at = Instant::now();
 		}
 		f.sync.send_requests(&f.peers).unwrap();
-		// At 15.1 s and 12 s both peers can start at task 0. The first peer
-		// has one free slot. The second can fill any unused capacity.
-		assert_eq!(first.try_iter().count(), 1);
-		assert_eq!(n2 + second.try_iter().count(), per_peer);
-		{
-			let state = f.sync.download.lock();
-			let retry = &state.as_ref().unwrap().tasks[0].requests[0];
-			assert!(retry.headers.is_empty());
-		}
+		// Both peers now have three live requests and a limit of three.
+		assert!(first.is_empty() && second.is_empty());
+		assert!(f.sync.download.lock().as_ref().unwrap().tasks[0]
+			.requests
+			.is_empty());
 
 		// Completing the next batch frees a peer slot while the front is still missing.
 		{
@@ -1454,7 +1530,12 @@ mod tests {
 		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(first.try_iter().count(), 1);
 		assert_eq!(second.try_iter().count(), 0);
-		assert!(f.sync.download.lock().as_ref().unwrap().tasks[1].is_ready());
+		{
+			let state = f.sync.download.lock();
+			let tasks = &state.as_ref().unwrap().tasks;
+			assert!(tasks[0].requests[0].headers.is_empty());
+			assert!(tasks[1].is_ready());
+		}
 
 		// A stalled front task plus ready later tasks fill the memory window.
 		let window = f.sync.pibd_params.get_headers_buffer_len();
@@ -1466,7 +1547,7 @@ mod tests {
 				suppliers.push(assign(
 					task,
 					addr(1),
-					Instant::now(),
+					Instant::now() - Duration::from_secs(16),
 					Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 				));
 				if task.height > 0 {
@@ -1496,8 +1577,130 @@ mod tests {
 	}
 
 	#[test]
-	fn peers_fill_their_quota_with_distinct_incomplete_batches() {
-		for (peer_count, batches) in [(10, 10), (8, 3), (15, 1)] {
+	fn front_batch_gets_one_delayed_backup_before_the_window_fills() {
+		let f = HeaderSyncFixture::new();
+		let target = HEADERS_PER_BATCH as u64 * 100;
+		let mut download =
+			HeaderPibdDownload::new(&vec![hash(1); 101], hash(42), target, 0).unwrap();
+		let mut receivers = Vec::new();
+		for id in 1..=4 {
+			receivers.push(f.peer_with_latency(id, target, u64::from(id) * 10));
+			download.agreed_peers.insert(addr(id));
+		}
+		*f.sync.download.lock() = Some(download);
+		let _work = f.sync.work_lock.lock();
+		f.sync.send_requests(&f.peers).unwrap();
+		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
+		for receiver in &receivers {
+			assert_eq!(receiver.try_iter().count(), per_peer);
+		}
+		{
+			let mut state = f.sync.download.lock();
+			let tasks = &mut state.as_mut().unwrap().tasks;
+			// After the first round all four peers are eligible at every height.
+			for (task, id) in tasks.iter().take(4 * per_peer).zip((1..=4).cycle()) {
+				assert_eq!(task.requests[0].peer, addr(id));
+			}
+			assert!(tasks.iter().all(|task| task.requests.len() <= 1));
+			assert!(tasks.back().unwrap().requests.is_empty());
+			tasks[0].requests[0].last_progress_at -= Duration::from_millis(2500);
+			for task in tasks.iter_mut().skip(1).take(3) {
+				task.requests[0].headers = dummy_headers(task.height, task.hash);
+			}
+		}
+		f.sync.send_requests(&f.peers).unwrap();
+		{
+			let mut state = f.sync.download.lock();
+			let tasks = &mut state.as_mut().unwrap().tasks;
+			assert_eq!(tasks[0].requests.len(), 2);
+			assert_eq!(tasks[0].requests[1].peer, addr(2));
+			assert!(tasks.iter().skip(1).all(|task| task.requests.len() <= 1));
+			let latest = tasks[0].requests[1].last_progress_at;
+			let latency = Duration::from_millis(30);
+			tasks[0].requests.swap(0, 1);
+			assert!(!tasks[0].can_request(latest + latency, &addr(3), latency, true));
+			assert!(tasks[0].can_request(
+				latest + Duration::from_millis(31),
+				&addr(3),
+				latency,
+				true
+			));
+			tasks[0].requests.truncate(1);
+			tasks[0].requests[0].headers = dummy_headers(0, hash(1));
+		}
+		f.sync.send_requests(&f.peers).unwrap();
+		let state = f.sync.download.lock();
+		let tasks = &state.as_ref().unwrap().tasks;
+		assert!(tasks[0].is_ready());
+		assert_eq!(tasks[0].requests.len(), 1);
+		assert_eq!(tasks[4].requests.len(), 1);
+	}
+
+	#[test]
+	fn fast_candidate_can_cover_a_slow_peer_before_its_timeout() {
+		let f = HeaderSyncFixture::new();
+		let target = global::txhashset_archive_interval(0);
+		let headers = dummy_headers(0, hash(1));
+		let mut download = download_for(&headers, target);
+		let slow_messages = f.peer(1, target);
+		let fast_messages = f.peer(2, target);
+		let unmeasured_messages = f.peer(3, target);
+		download.agreed_peers = [addr(1), addr(2), addr(3)].into_iter().collect();
+		let slow = f.peers.get_connected_peer(&addr(1)).unwrap();
+		slow.record_response_timeout(RequestType::Run);
+		let fast = f.peers.get_connected_peer(&addr(2)).unwrap();
+		fast.tracker()
+			.write()
+			.add_latency_duration(RequestType::Run, Duration::from_millis(200));
+		download.tasks[0]
+			.assign(&slow, Instant::now() - Duration::from_secs(1))
+			.unwrap();
+		*f.sync.download.lock() = Some(download);
+		let _work = f.sync.work_lock.lock();
+		f.sync.send_requests(&f.peers).unwrap();
+		assert!(slow_messages.is_empty());
+		assert_eq!(fast_messages.len(), 1);
+		f.age_requests(Duration::from_millis(400));
+		f.sync.send_requests(&f.peers).unwrap();
+		assert!(unmeasured_messages.is_empty());
+		f.age_requests(Duration::from_secs(1));
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(unmeasured_messages.len(), 1);
+		let mut state = f.sync.download.lock();
+		let download = state.as_mut().unwrap();
+		assert_eq!(download.tasks[0].requests.len(), 3);
+		assert!(download.receive_headers(&addr(2), &headers, 0, 0).unwrap());
+		assert!(download.tasks[0].is_ready());
+		assert_eq!(download.tasks[0].requests[0].peer, addr(2));
+	}
+
+	#[test]
+	fn only_a_stalled_front_batch_gets_a_backup_after_partial_delivery() {
+		let headers = dummy_headers(0, hash(1));
+		let mut download = download_for(&headers, 512);
+		let task = &mut download.tasks[0];
+		let sent = Instant::now() - Duration::from_secs(5);
+		let _peer = assign(task, addr(1), sent, Duration::from_secs(30));
+		let candidate = addr(2);
+		let latency = Duration::from_millis(200);
+		task.receive(0, &headers[..192], 320, 512, 0).unwrap();
+		let progress = task.requests[0].last_progress_at;
+		assert!(progress > sent);
+		assert!(!task.can_request(progress + latency, &candidate, latency, true));
+		task.receive(0, &headers[..192], 320, 512, 0).unwrap();
+		assert_eq!(task.requests[0].last_progress_at, progress);
+		let stalled = progress + latency + Duration::from_millis(1);
+		assert!(!task.can_request(stalled, &candidate, latency, false));
+		assert!(task.can_request(stalled, &candidate, latency, true));
+		assert!(!task.can_request(stalled, &addr(1), latency, true));
+		assert_eq!(task.requests[0].expires_at, sent + Duration::from_secs(30));
+		task.receive(0, &headers[192..], 0, 512, 0).unwrap();
+		assert!(!task.can_request(stalled + latency, &candidate, latency, true));
+	}
+
+	#[test]
+	fn header_requests_respect_peer_and_batch_limits() {
+		for (peer_count, batches) in [(2, 10), (10, 10), (8, 3), (15, 1)] {
 			let mut f = HeaderSyncFixture::new();
 			f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 			let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
@@ -1510,28 +1713,35 @@ mod tests {
 			let receivers: Vec<_> = (1..=peer_count)
 				.map(|id| {
 					download.agreed_peers.insert(addr(id));
-					f.peer(id, target)
+					f.peer_with_latency(id, target, 50)
 				})
 				.collect();
 			*f.sync.download.lock() = Some(download);
 			let _work = f.sync.work_lock.lock();
-			f.sync.send_requests(&f.peers).unwrap();
-			for receiver in &receivers {
-				assert_eq!(receiver.try_iter().count(), per_peer.min(batches));
+			for round in 1..=4 {
+				f.sync.send_requests(&f.peers).unwrap();
+				let mut sent = 0;
+				for receiver in &receivers {
+					assert!(receiver.len() <= per_peer.min(batches));
+					sent += receiver.len();
+				}
+				assert_eq!(
+					sent,
+					(receivers.len() * per_peer.min(batches)).min(round.min(3) * batches)
+				);
+				f.age_requests(Duration::from_millis(200));
 			}
-			f.sync.send_requests(&f.peers).unwrap();
-			assert!(receivers.iter().all(|receiver| receiver.is_empty()));
 			let download = f.sync.download.lock();
 			for task in &download.as_ref().unwrap().tasks {
 				let suppliers: HashSet<_> = task.requests.iter().map(|r| &r.peer).collect();
-				assert!(!suppliers.is_empty());
+				assert!((1..=3).contains(&suppliers.len()));
 				assert_eq!(suppliers.len(), task.requests.len());
 			}
 		}
 	}
 
 	#[test]
-	fn expired_supplier_retries_without_losing_another_suppliers_progress() {
+	fn expired_supplier_is_not_retried_while_another_supplier_is_delivering() {
 		let f = HeaderSyncFixture::new();
 		let target = global::txhashset_archive_interval(0);
 		let headers = dummy_headers(0, hash(1));
@@ -1539,11 +1749,17 @@ mod tests {
 		let second = f.peer(2, target);
 		let mut download = download_for(&headers, target);
 		download.agreed_peers = [addr(1), addr(2)].into_iter().collect();
+		for id in [1, 2] {
+			let peer = f.peers.get_connected_peer(&addr(id)).unwrap();
+			peer.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(100));
+			download.tasks[0]
+				.assign(&peer, Instant::now() - Duration::from_secs(2))
+				.unwrap();
+		}
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
-		f.sync.send_requests(&f.peers).unwrap();
-		assert_eq!(first.try_iter().count(), 1);
-		assert_eq!(second.try_iter().count(), 1);
 		{
 			let mut state = f.sync.download.lock();
 			let download = state.as_mut().unwrap();
@@ -1561,20 +1777,22 @@ mod tests {
 				.find(|r| r.peer == addr(2))
 				.unwrap();
 			assert!(second.headers.is_empty());
-			second.expires_at = second.sent_at;
+			second.expires_at = second.last_progress_at;
 		}
 		f.sync.send_requests(&f.peers).unwrap();
 		assert_eq!(first.try_iter().count(), 0);
-		assert_eq!(second.try_iter().count(), 1);
+		assert_eq!(second.try_iter().count(), 0);
 
 		let mut state = f.sync.download.lock();
 		let download = state.as_mut().unwrap();
-		assert_eq!(download.tasks[0].requests.len(), 2);
+		assert_eq!(download.tasks[0].requests.len(), 1);
 		assert_eq!(download.tasks[0].requests[0].headers, headers[..32]);
-		assert!(download.receive_headers(&addr(2), &headers, 0, 0).unwrap());
+		assert!(download
+			.receive_headers(&addr(1), &headers[32..], 0, 0)
+			.unwrap());
 		// A late, even malformed, losing response must be ignored before validation.
 		assert!(!download
-			.receive_headers(&addr(1), &headers, u64::MAX, 0)
+			.receive_headers(&addr(2), &headers, u64::MAX, 0)
 			.unwrap());
 		download
 			.expire_tasks(Instant::now() + Duration::from_secs(60), 1)
@@ -1582,7 +1800,7 @@ mod tests {
 		let task = &download.tasks[0];
 		assert!(task.is_ready());
 		assert_eq!(task.requests.len(), 1);
-		assert_eq!(task.requests[0].peer, addr(2));
+		assert_eq!(task.requests[0].peer, addr(1));
 		assert_eq!(task.requests[0].headers, headers);
 	}
 
@@ -1613,8 +1831,9 @@ mod tests {
 	}
 
 	#[test]
-	fn timed_out_peer_starts_at_the_last_task_then_uses_spare_slots_from_the_front() {
-		let f = HeaderSyncFixture::new();
+	fn timed_out_peer_starts_at_the_last_task_and_has_three_slots_including_backups() {
+		let mut f = HeaderSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
 		let task_count = per_peer + 1;
 		let interval = global::txhashset_archive_interval(0);
@@ -1626,7 +1845,7 @@ mod tests {
 		for _ in 0..7 {
 			fast.tracker()
 				.write()
-				.add_latency_duration(RequestType::Run, Duration::from_millis(1));
+				.add_latency_duration(RequestType::Run, Duration::from_millis(50));
 			slow.tracker()
 				.write()
 				.add_latency_duration(RequestType::Run, Duration::from_millis(1));
@@ -1639,7 +1858,7 @@ mod tests {
 		download.tasks[0].requests = vec![HeaderPibdTaskRequest {
 			peer: addr(2),
 			supplier: Arc::downgrade(&slow),
-			sent_at: now - Duration::from_millis(timeout_ms),
+			last_progress_at: now - Duration::from_millis(timeout_ms),
 			expires_at: now,
 			headers: Vec::new(),
 		}];
@@ -1652,57 +1871,123 @@ mod tests {
 			Some(Duration::from_millis((timeout_ms + 6) / 7))
 		);
 		assert_eq!(fast_messages.try_iter().count(), per_peer);
-		assert_eq!(slow_messages.try_iter().count(), per_peer);
+		assert_eq!(slow_messages.try_iter().count(), 1);
+		{
+			let mut state = f.sync.download.lock();
+			let tasks = &mut state.as_mut().unwrap().tasks;
+			assert_eq!(tasks.back().unwrap().requests[0].peer, addr(2));
+			for task in tasks.iter_mut().take(per_peer) {
+				task.requests[0].last_progress_at -= Duration::from_secs(5);
+			}
+		}
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(slow_messages.try_iter().count(), 2);
+		{
+			let mut state = f.sync.download.lock();
+			let last = state.as_mut().unwrap().tasks.back_mut().unwrap();
+			last.requests[0].headers = dummy_headers(last.height, last.hash);
+		}
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(slow_messages.try_iter().count(), 1);
 		let state = f.sync.download.lock();
 		let tasks = &state.as_ref().unwrap().tasks;
-		for task in tasks.iter().take(per_peer - 1) {
-			assert_eq!(task.requests[0].peer, addr(1));
-			assert_eq!(task.requests[1].peer, addr(2));
+		assert_eq!(tasks[0].requests[0].peer, addr(1));
+		assert_eq!(tasks[0].requests[1].peer, addr(2));
+		assert_eq!(tasks[1].requests[1].peer, addr(2));
+		assert_eq!(tasks[2].requests[1].peer, addr(2));
+		assert!(tasks.iter().skip(3).all(|task| task.requests.len() == 1));
+	}
+
+	#[test]
+	fn header_queue_rounds_up_per_peer_and_respects_the_pibd_limit() {
+		let mut f = HeaderSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(3));
+		let target = HEADERS_PER_BATCH as u64 * 100;
+		let mut download =
+			HeaderPibdDownload::new(&vec![hash(1); 101], hash(42), target, 0).unwrap();
+		let cases = [
+			(1, 25, 6),
+			(2, 399, 5),
+			(3, 400, 4),
+			(4, 799, 4),
+			(5, 800, 3),
+			(6, 1200, 3),
+		];
+		let receivers = cases.map(|(id, millis, expected)| {
+			download.agreed_peers.insert(addr(id));
+			(f.peer_with_latency(id, target, millis), expected)
+		});
+		*f.sync.download.lock() = Some(download);
+		let _work = f.sync.work_lock.lock();
+		f.sync.send_requests(&f.peers).unwrap();
+		f.sync.send_requests(&f.peers).unwrap();
+		for (receiver, expected) in receivers {
+			assert_eq!(receiver.len(), expected);
 		}
-		assert_eq!(tasks[per_peer - 1].requests.len(), 1);
-		assert_eq!(tasks.back().unwrap().requests[0].peer, addr(2));
+	}
+
+	#[test]
+	fn slow_peer_keeps_two_requests_in_flight_until_the_next_refill() {
+		let mut f = HeaderSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
+		let interval = global::txhashset_archive_interval(0);
+		let target = HEADERS_PER_BATCH as u64 * 4 / interval * interval;
+		let messages = f.peer_with_latency(1, target, 1200);
+		let headers = dummy_headers(0, hash(1));
+		let end = headers.last().unwrap().hash(0).unwrap();
+		let mut download =
+			HeaderPibdDownload::new(&[hash(1), end, hash(3), hash(4)], hash(42), target, 0)
+				.unwrap();
+		download.agreed_peers.insert(addr(1));
+		*f.sync.download.lock() = Some(download);
+		let _work = f.sync.work_lock.lock();
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(messages.try_iter().count(), 3);
+		{
+			let mut state = f.sync.download.lock();
+			let download = state.as_mut().unwrap();
+			assert!(download.receive_headers(&addr(1), &headers, 0, 0).unwrap());
+			assert!(download.tasks[0].is_ready());
+			for task in download.tasks.iter().skip(1).take(2) {
+				assert!(!task.is_ready());
+				assert_eq!(task.requests[0].peer, addr(1));
+			}
+			assert!(download.tasks[3].requests.is_empty());
+		}
+		f.sync.send_requests(&f.peers).unwrap();
+		assert_eq!(messages.try_iter().count(), 1);
 	}
 
 	#[test]
 	fn scheduler_starts_slower_peers_at_their_latency_ratio_index() {
-		let f = HeaderSyncFixture::new();
+		let mut f = HeaderSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 		let target = HEADERS_PER_BATCH as u64 * 100;
-		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
-		let slow_index = per_peer + 2;
-		let fast = f.peer(1, target);
-		let slow = f.peer(2, target);
-		for (id, millis) in [(1, 100), (2, (slow_index as u64 + 1) * 100)] {
-			f.peers
-				.get_connected_peer(&addr(id))
-				.unwrap()
-				.tracker()
-				.write()
-				.add_latency_duration(RequestType::Run, Duration::from_millis(millis));
-		}
+		let fast = f.peer_with_latency(1, target, 200);
+		let slow = f.peer_with_latency(2, target, 1800);
 		let mut download =
 			HeaderPibdDownload::new(&vec![hash(1); 101], hash(42), target, 0).unwrap();
 		download.agreed_peers = [addr(1), addr(2)].into_iter().collect();
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
 		f.sync.send_requests(&f.peers).unwrap();
-		assert_eq!(fast.try_iter().count(), per_peer);
-		assert_eq!(slow.try_iter().count(), per_peer);
+		assert_eq!(fast.try_iter().count(), 6);
+		assert_eq!(slow.try_iter().count(), 3);
 		let state = f.sync.download.lock();
 		let tasks = &state.as_ref().unwrap().tasks;
 		assert!(tasks
 			.iter()
-			.take(per_peer)
+			.take(6)
 			.all(|task| task.requests[0].peer == addr(1)));
 		assert!(tasks
 			.iter()
-			.skip(per_peer)
+			.skip(6)
 			.take(2)
 			.all(|task| task.requests.is_empty()));
-		assert!(tasks
-			.iter()
-			.skip(slow_index)
-			.take(per_peer)
-			.all(|task| task.requests[0].peer == addr(2)));
+		assert_eq!(tasks[0].requests.len(), 1);
+		assert_eq!(tasks[8].requests[0].peer, addr(2));
+		assert_eq!(tasks[9].requests[0].peer, addr(2));
+		assert_eq!(tasks[10].requests[0].peer, addr(2));
 	}
 
 	// Supply enough agreed peers to fill the header buffer while many more tasks remain.
@@ -1720,12 +2005,18 @@ mod tests {
 			.map(|id| {
 				let id = u8::try_from(id).unwrap();
 				download.agreed_peers.insert(addr(id));
-				f.peer(id, target)
+				f.peer_with_latency(id, target, 50)
 			})
 			.collect();
 		*f.sync.download.lock() = Some(download);
 		let _work = f.sync.work_lock.lock();
 		assert_eq!(f.sync.send_requests(&f.peers).unwrap(), receivers.len());
+		assert_eq!(
+			receivers.iter().map(|rx| rx.len()).sum::<usize>(),
+			task_limit
+		);
+		f.age_requests(Duration::from_secs(2));
+		f.sync.send_requests(&f.peers).unwrap();
 		let requests: Vec<_> = receivers
 			.iter()
 			.map(|receiver| receiver.try_iter().count())
@@ -1772,7 +2063,7 @@ mod tests {
 			*f.sync.download.lock() = Some(download);
 			let _work = f.sync.work_lock.lock();
 			assert_eq!(f.sync.send_requests(&f.peers).unwrap(), 1);
-			let expected_sends = if expired { per_peer } else { 0 };
+			let expected_sends = if expired { per_peer.min(3) } else { 0 };
 			assert_eq!(receiver.try_iter().count(), expected_sends);
 			let state = f.sync.download.lock();
 			let state = state.as_ref().unwrap();
@@ -1820,7 +2111,7 @@ mod tests {
 				download.tasks[0].requests = vec![HeaderPibdTaskRequest {
 					peer: addr(1),
 					supplier: Arc::downgrade(&supplier),
-					sent_at: now,
+					last_progress_at: now,
 					expires_at: now
 						+ Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64),
 					headers: Vec::new(),
@@ -1943,7 +2234,7 @@ mod tests {
 		let now = Instant::now();
 		let mut download = download_for(&headers, 512);
 		let supplier = assign(&mut download.tasks[0], addr(1), now, Duration::ZERO);
-		download.tasks[0].requests[0].sent_at = now + Duration::from_secs(1);
+		download.tasks[0].requests[0].last_progress_at = now + Duration::from_secs(1);
 		*f.sync.download.lock() = Some(download);
 		for _ in 0..7 {
 			assert!(matches!(
@@ -2187,8 +2478,8 @@ mod tests {
 		second.try_iter().for_each(drop);
 
 		let mut agreed = snapshot.agreed_peers;
-		// Discover peers both on the first completion pass and on later passes.
-		for (id, response_root) in [(3, root), (4, root), (5, hash(99))] {
+		// A new peer can join without duplicating the batch already being delivered.
+		for (id, response_root) in [(3, hash(99)), (4, root), (5, root)] {
 			let receiver = f.peer(id, target);
 			assert!(hashes.request_pre(best_height).unwrap().is_none());
 			let response = hashes
@@ -2220,10 +2511,8 @@ mod tests {
 			let download = f.sync.download.lock();
 			let download = download.as_ref().unwrap();
 			assert_eq!(download.agreed_peers, agreed);
-			assert_eq!(
-				receiver.try_iter().count(),
-				usize::from(response_root == root)
-			);
+			assert!(receiver.is_empty());
+			assert_eq!(download.tasks[0].requests.len(), 1);
 			let request = &download.tasks[0].requests[0];
 			assert_eq!(request.headers, headers[..32]);
 			assert_eq!(request.peer, assigned_peer);
@@ -2514,6 +2803,99 @@ mod tests {
 				}
 			);
 		}
+	}
+
+	fn ready_download(f: &HeaderSyncFixture, headers: &[BlockHeader]) -> HeaderPibdDownload {
+		let context_id = f.sync.chain.get_context_id();
+		let target = headers.len() as u64;
+		let mut download = download_for(headers, target);
+		for (i, (task, batch)) in download
+			.tasks
+			.iter_mut()
+			.zip(headers.chunks(BATCH_SIZE))
+			.enumerate()
+		{
+			let supplier = assign(
+				task,
+				addr(i as u8 + 1),
+				Instant::now(),
+				Duration::from_secs(30),
+			);
+			f.peers.add_connected(supplier).unwrap();
+			let mut wire = batch.to_vec();
+			while wire.len() < BATCH_SIZE {
+				let mut padding = BlockHeader::default(context_id);
+				padding.height = task.height + wire.len() as u64 + 1;
+				wire.push(padding);
+			}
+			task.receive(0, &wire, 0, target, context_id).unwrap();
+		}
+		download
+	}
+
+	#[test]
+	fn ready_headers_stop_at_a_gap_and_at_the_commit_limit() {
+		let f = HeaderSyncFixture::with_context(971_204);
+		let limit = MAX_BATCHES_PER_COMMIT * BATCH_SIZE;
+		let target = limit as u64 + 1;
+		let headers = mine_headers(f.sync.chain.genesis(), target);
+		let mut download = ready_download(&f, &headers);
+		let missing = std::mem::take(&mut download.tasks[2].requests);
+		assert_eq!(download.ready_headers().unwrap(), headers[..1024]);
+		download.tasks[2].requests = missing;
+		assert_eq!(download.ready_headers().unwrap(), headers[..limit]);
+		let checkpoints: Vec<_> = download.tasks.iter().map(|task| task.hash).collect();
+		let hashes = checkpoint_hashes(&checkpoints, target);
+		download.root = *hashes.get_headers_root_hash();
+		let snapshot = HeadersPibdHashSyncSnapshot {
+			agreed_peers: HashSet::new(),
+			target_archive_height: target,
+			pibd_headers_are_loaded: false,
+			headers_hash_desegmenter: Some(Arc::new(RecursiveRwLock::new(hashes))),
+		};
+		*f.sync.download.lock() = Some(download);
+		let state = NodeSyncStatus::new(false);
+		let request = || {
+			f.sync
+				.request(&f.peers, &state, &snapshot, target)
+				.unwrap()
+				.response
+		};
+		{
+			let _work = f.sync.work_lock.lock();
+			assert_eq!(request(), SyncRequestResponses::Syncing);
+		}
+		assert_eq!(request(), SyncRequestResponses::HasMoreToApply);
+		assert_eq!(f.sync.chain.header_head().unwrap().height, limit as u64);
+		assert_eq!(f.sync.download.lock().as_ref().unwrap().tasks.len(), 1);
+		assert_eq!(request(), SyncRequestResponses::HeadersPibdReady);
+		assert_eq!(f.sync.chain.header_head().unwrap().height, target);
+		assert!(f.sync.download.lock().as_ref().unwrap().tasks.is_empty());
+	}
+
+	#[test]
+	fn rejected_group_commits_valid_prefix_and_only_fines_bad_supplier() {
+		let f = HeaderSyncFixture::with_context(971_205);
+		let mut headers = mine_headers(f.sync.chain.genesis(), 513);
+		headers[512].timestamp = headers[511].timestamp;
+		*f.sync.download.lock() = Some(ready_download(&f, &headers));
+		f.sync.apply_ready_tasks().unwrap();
+		assert_eq!(f.sync.chain.header_head().unwrap().height, 512);
+		let state = f.sync.download.lock();
+		let tasks = &state.as_ref().unwrap().tasks;
+		assert_eq!(tasks.len(), 1);
+		assert_eq!(tasks[0].height, 512);
+		assert!(tasks[0].requests.is_empty());
+		drop(state);
+		for id in [1, 2] {
+			f.peers
+				.get_connected_peer(&addr(id))
+				.unwrap()
+				.report_event(mwc_p2p::EventType::Error("later error".into()));
+		}
+		f.peers.apply_tracker_cleanup();
+		assert!(!f.peers.is_banned(&addr(1)).unwrap());
+		assert!(f.peers.is_banned(&addr(2)).unwrap());
 	}
 
 	// Complete the second range before the first, with invalid padding above target 513.

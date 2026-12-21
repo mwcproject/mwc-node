@@ -72,6 +72,14 @@ pub trait Backend<T: PMMRable> {
 	/// Consensus context used for PMMR hash serialization.
 	fn get_context_id(&self) -> u32;
 
+	/// Optional read-only view shared by workers for one validation pass.
+	fn validation_view(&self) -> Result<Option<Self>, Error>
+	where
+		Self: Sized,
+	{
+		Ok(None)
+	}
+
 	/// Append a leaf and the hashes of the leaf and its new ancestors.
 	fn append(&mut self, data: &T, hashes: &[Hash]) -> Result<(), Error>;
 

@@ -456,7 +456,8 @@ where
 	}
 
 	/// Walks the MMR and validates parent hashes and stored leaf data hashes.
-	pub fn validate(&self) -> Result<(), Error>
+	/// Workers report batches of completed positions, including compacted nodes.
+	pub fn validate(&self, progress: impl Fn(u64) + Sync) -> Result<(), Error>
 	where
 		T::E: PMMRIndexHashable,
 	{
@@ -490,6 +491,9 @@ where
 				"PMMR::validate, num_cpus returned zero".to_string(),
 			));
 		}
+		let snapshot = self.backend.validation_view()?;
+		let backend = snapshot.as_ref().unwrap_or(self.backend);
+		let view = &ReadonlyPMMR::<T, B>::at(backend, self.size);
 		let validation_result = crossbeam::thread::scope(|s| {
 			let mut handles = Vec::with_capacity(num_cores_usize);
 			for thr_idx in 0..num_cores {
@@ -509,14 +513,20 @@ where
 					))
 				})? / num_cores;
 
+				let progress = &progress;
 				let handle = s.builder().spawn(move |_| {
+					let mut reported = idx1;
 					for n in idx1..idx2 {
+						if n - reported == 4096 {
+							progress(n - reported);
+							reported = n;
+						}
 						let height = bintree_postorder_height(n);
 						if height > 0 {
-							let hash = match self.get_hash(n)? {
+							let hash = match view.get_hash(n)? {
 								Some(hash) => hash,
 								None => {
-									if self.backend.is_compacted(n)? {
+									if backend.is_compacted(n)? {
 										continue;
 									}
 									return Err(Error::DataCorruption(format!(
@@ -531,8 +541,8 @@ where
 							})?;
 							// using get_from_file here for the children (they may have been "removed")
 							match (
-								self.get_from_file(left_pos)?,
-								self.get_from_file(right_pos)?,
+								view.get_from_file(left_pos)?,
+								view.get_from_file(right_pos)?,
 							) {
 								(Some(left_child_hs), Some(right_child_hs)) => {
 									// hash the two child nodes together with parent_pos and compare
@@ -553,8 +563,8 @@ where
 									}
 								}
 								(None, None) => {
-									if !self.backend.is_compacted(left_pos)?
-										|| !self.backend.is_compacted(right_pos)?
+									if !backend.is_compacted(left_pos)?
+										|| !backend.is_compacted(right_pos)?
 									{
 										return Err(Error::DataCorruption(format!(
 											"Invalid MMR, parent at {} has two unexpectedly missing children.",
@@ -570,8 +580,8 @@ where
 								}
 							}
 						} else {
-							let stored_hash = self.get_from_file(n)?;
-							let stored_data = self.get_data_from_file(n)?;
+							let stored_hash = view.get_from_file(n)?;
+							let stored_data = view.get_data_from_file(n)?;
 							match (stored_hash, stored_data) {
 								(Some(hash), Some(data)) => {
 									let index =
@@ -590,7 +600,7 @@ where
 									}
 								}
 								(None, None) => {
-									if !self.backend.is_compacted(n)? {
+									if !backend.is_compacted(n)? {
 										return Err(Error::DataCorruption(format!(
 											"Invalid MMR, missing non-compacted leaf hash and data at {}.",
 											n + 1
@@ -611,6 +621,9 @@ where
 								}
 							}
 						}
+					}
+					if idx2 > reported {
+						progress(idx2 - reported);
 					}
 					Ok(())
 				});

@@ -643,7 +643,7 @@ fn validate_rejects_parent_with_one_missing_child() {
 	backend.hashes = vec![Some(left), None, Some(parent)];
 	let pmmr = PMMR::at(&mut backend, 3);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(_)) => {}
 		other => panic!("expected validation rejection, got {:?}", other),
 	}
@@ -658,7 +658,7 @@ fn validate_rejects_incomplete_mmr_size_boundary() {
 			.resize(size as usize, Some(Hash::from_vec(&[1])));
 		let pmmr = PMMR::at(&mut backend, size);
 
-		match pmmr.validate() {
+		match pmmr.validate(|_| {}) {
 			Err(pmmr::Error::DataCorruption(msg)) => {
 				assert!(
 					msg.contains("incomplete subtree boundary"),
@@ -679,7 +679,7 @@ fn validate_rejects_missing_internal_parent_hash() {
 	backend.hashes = vec![Some(left), Some(right), None];
 	let pmmr = PMMR::at(&mut backend, 3);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(msg)) => {
 			assert!(
 				msg.contains("missing parent hash")
@@ -699,7 +699,7 @@ fn validate_rejects_missing_leaf_peak_hash() {
 	backend.hashes = vec![None];
 	let pmmr = PMMR::at(&mut backend, 1);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(msg)) => {
 			assert!(
 				msg.contains("missing peak hash"),
@@ -720,7 +720,7 @@ fn validate_rejects_missing_rightmost_leaf_peak_hash() {
 	backend.hashes = vec![Some(left), Some(right), Some(parent), None];
 	let pmmr = PMMR::at(&mut backend, 4);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(msg)) => {
 			assert!(
 				msg.contains("missing peak hash"),
@@ -744,7 +744,7 @@ fn validate_rejects_parent_with_two_unexpected_missing_children() {
 	backend.hashes = vec![None, None, Some(parent)];
 	let pmmr = PMMR::at(&mut backend, 3);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(_)) => {}
 		other => panic!("expected validation rejection, got {:?}", other),
 	}
@@ -758,13 +758,13 @@ fn validate_rejects_leaf_data_hash_mismatch() {
 		let mut pmmr = PMMR::new(&mut backend);
 		pmmr.push(&elems[0]).unwrap();
 		pmmr.push(&elems[1]).unwrap();
-		pmmr.validate().unwrap();
+		pmmr.validate(|_| {}).unwrap();
 	}
 
 	backend.data.as_mut().unwrap()[1] = Some(TestElem([9, 9, 9, 9]));
 	let pmmr = PMMR::at(&mut backend, 3);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(msg)) => {
 			assert!(
 				msg.contains("data hash does not match stored hash"),
@@ -786,13 +786,13 @@ fn validate_rejects_missing_non_compacted_leaf_data() {
 	{
 		let mut pmmr = PMMR::new(&mut backend);
 		pmmr.push(&elem).unwrap();
-		pmmr.validate().unwrap();
+		pmmr.validate(|_| {}).unwrap();
 	}
 
 	backend.data.as_mut().unwrap()[0] = None;
 	let pmmr = PMMR::at(&mut backend, 1);
 
-	match pmmr.validate() {
+	match pmmr.validate(|_| {}) {
 		Err(pmmr::Error::DataCorruption(msg)) => {
 			assert!(
 				msg.contains("missing leaf data for hash"),
@@ -805,13 +805,38 @@ fn validate_rejects_missing_non_compacted_leaf_data() {
 }
 
 #[test]
+fn validation_progress_counts_every_position_once() {
+	use std::sync::atomic::{AtomicU64, Ordering};
+
+	let mut backend = VecBackend::new(0);
+	let mut pmmr = PMMR::new(&mut backend);
+	for i in 0..32_769u32 {
+		pmmr.push(&TestElem([0, 0, 0, i])).unwrap();
+	}
+	let completed = AtomicU64::new(0);
+	pmmr.validate(|delta| {
+		assert!((1..=4096).contains(&delta));
+		completed.fetch_add(delta, Ordering::Relaxed);
+	})
+	.unwrap();
+	assert_eq!(completed.into_inner(), pmmr.unpruned_size());
+}
+
+#[test]
 fn validate_allows_compacted_leaves() {
+	use std::sync::atomic::{AtomicU64, Ordering};
+
 	let mut backend = VecBackend::<TestElem>::new_hash_only(0);
 	let mut pmmr = PMMR::new(&mut backend);
 
 	pmmr.push_pruned_subtree(Hash::from_vec(&[1]), 2).unwrap();
 
-	pmmr.validate().unwrap();
+	let completed = AtomicU64::new(0);
+	pmmr.validate(|delta| {
+		completed.fetch_add(delta, Ordering::Relaxed);
+	})
+	.unwrap();
+	assert_eq!(completed.into_inner(), 3);
 }
 
 #[test]

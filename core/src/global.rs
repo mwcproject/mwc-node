@@ -77,7 +77,7 @@ pub const AUTOMATED_TESTING_CUT_THROUGH_HORIZON: u32 = 70;
 pub const USER_TESTING_CUT_THROUGH_HORIZON: u32 = 70;
 
 /// Testing state sync threshold in blocks
-pub const TESTING_STATE_SYNC_THRESHOLD: u32 = 20;
+pub const TESTING_STATE_SYNC_THRESHOLD: u32 = 40;
 
 /// Testing initial graph weight
 pub const TESTING_INITIAL_GRAPH_WEIGHT: u32 = 1;

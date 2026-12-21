@@ -2537,9 +2537,6 @@ fn longer_fork() {
 	clean_output_dir(".mwc4");
 }
 
-// Build blocks individually on the source, then commit heights 2–6 together
-// on the target. Block 5 spends the coinbase created inside the batch at 2.
-// Undoing 5 must restore the coinbase, and undoing 2 must remove it again.
 #[test]
 fn archive_bitmap_matches_rewind_across_spends() {
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
@@ -2554,17 +2551,23 @@ fn archive_bitmap_matches_rewind_across_spends() {
 		global::get_genesis_block(&secp, 0).unwrap(),
 	);
 
-	// The two archive heights are 10 and 20. Spend outputs before, across,
-	// and entirely after those boundaries.
-	for height in 1..=30 {
+	let current = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL;
+	let tip = current + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
+	let legacy = tip - u64::from(global::state_sync_threshold(0, PibdArchive::Legacy));
+	assert!(current < legacy);
+
+	// (spend height, coinbase height) before, across, and after the two snapshots.
+	let cross_legacy = tip - 2;
+	let spends = [
+		(current - 2, 2),
+		(current + 5, 3),
+		(cross_legacy, current + 4),
+		(tip - 1, legacy + 3),
+	];
+	for height in 1..=tip {
 		let mut txs = Vec::new();
-		if let Some(input) = match height {
-			8 => Some(2),
-			15 => Some(3),
-			28 => Some(14),
-			29 => Some(23),
-			_ => None,
-		} {
+		if let Some(&(_, input)) = spends.iter().find(|(spend, _)| *spend == height) {
+			let input = u32::try_from(input).unwrap();
 			txs.push(
 				build::transaction(
 					0,
@@ -2596,7 +2599,11 @@ fn archive_bitmap_matches_rewind_across_spends() {
 	}
 
 	let store = chain.get_store_for_tests();
-	let hash = chain.get_header_by_height(28).unwrap().hash(0).unwrap();
+	let hash = chain
+		.get_header_by_height(cross_legacy)
+		.unwrap()
+		.hash(0)
+		.unwrap();
 	let batch = store.batch_write().unwrap();
 	let spent = batch.get_spent_index(&hash).unwrap();
 	let mut corrupt = spent.clone();
@@ -2611,7 +2618,10 @@ fn archive_bitmap_matches_rewind_across_spends() {
 	batch.save_spent_index(&hash, &spent).unwrap();
 	batch.commit().unwrap();
 
-	for (archive, height) in [(PibdArchive::Current, 10), (PibdArchive::Legacy, 20)] {
+	for (archive, height) in [
+		(PibdArchive::Current, current),
+		(PibdArchive::Legacy, legacy),
+	] {
 		let header = chain.get_header_by_height(height).unwrap();
 		let expected = mwc_chain::txhashset::extending_with_rollback(
 			0,

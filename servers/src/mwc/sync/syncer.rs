@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time;
 
-const SYNC_LOOP_INTERVAL_MS: u64 = 200;
+pub(super) const SYNC_LOOP_INTERVAL_MS: u64 = 200;
 
 pub fn run_sync(
 	sync_state: Arc<NodeSyncStatus>,
@@ -191,9 +191,9 @@ impl SyncRunner {
 				SyncRequestResponses::Syncing
 				| SyncRequestResponses::WaitingForHeaders
 				| SyncRequestResponses::WaitingForHeadersHash => {}
-				SyncRequestResponses::HasMoreHeadersToApply => {
-					debug!("Has more headers to apply, will continue soon");
-					sleep_time = SYNC_LOOP_INTERVAL_MS;
+				SyncRequestResponses::HasMoreToApply => {
+					// The scheduler refilled peer slots and another group is ready.
+					sleep_time = 0;
 				}
 				SyncRequestResponses::SyncDone => {
 					// Report the current tip on each completed outer pass. The polling

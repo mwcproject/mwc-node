@@ -15,6 +15,7 @@
 // sync_utils contain banch of shared between mutiple sync modules routines
 // Normally we would put that into the base class, but rust doesn't support that.
 
+use super::syncer::SYNC_LOOP_INTERVAL_MS;
 use mwc_chain::Error;
 use mwc_core::global::PibdArchive;
 use mwc_p2p::{Capabilities, Peer, Peers};
@@ -22,6 +23,13 @@ use std::cmp;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+// Allow four sync intervals of work plus two requests to cover refills.
+pub(super) fn peer_request_limit(latency: Option<Duration>, max_per_peer: usize) -> usize {
+	let latency_ms = latency.unwrap_or(Duration::from_secs(1)).as_millis().max(1);
+	let limit = (4 * u128::from(SYNC_LOOP_INTERVAL_MS)).div_ceil(latency_ms) + 2;
+	limit.min(max_per_peer as u128) as usize
+}
 
 // current height back to 0 decreasing in powers of 2
 pub fn get_locator_heights(height: u64) -> Vec<u64> {
@@ -47,7 +55,7 @@ pub enum SyncRequestResponses {
 	WaitingForHeadersHash,
 	HeadersPibdReady,
 	HeadersReady,
-	HasMoreHeadersToApply,
+	HasMoreToApply,
 	WaitingForHeaders,
 	StatePibdReady,
 	SyncDone,
@@ -184,8 +192,16 @@ pub fn get_qualify_peers(
 
 #[cfg(test)]
 mod tests {
-	use super::{CachedResponse, QuorumSelection};
+	use super::{peer_request_limit, CachedResponse, QuorumSelection};
 	use std::time::Duration;
+
+	#[test]
+	fn peer_limit_handles_unknown_and_zero_latency_and_honors_the_cap() {
+		assert_eq!(peer_request_limit(None, 8), 3);
+		assert_eq!(peer_request_limit(None, 2), 2);
+		assert_eq!(peer_request_limit(Some(Duration::ZERO), 8), 8);
+		assert_eq!(peer_request_limit(Some(Duration::MAX), 8), 3);
+	}
 
 	#[test]
 	fn cached_response_returns_error_for_oversized_timeout() {

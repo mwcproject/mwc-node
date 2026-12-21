@@ -402,6 +402,66 @@ fn push_consecutive_pruned_leaf_subtrees_reads_stored_sibling_hash() {
 }
 
 #[test]
+fn validation_uses_each_trees_pending_prune_bits_and_shared_utxos() {
+	use mwc_store::pmmr::{PMMRBackend, Tree};
+
+	let (data_dir, elems) = setup("validation_bitmaps");
+	{
+		let store = mwc_store::ChainStore::new(0, &data_dir).unwrap();
+		let tx = store.batch_write().unwrap();
+		let mut outputs = PMMRBackend::from_batch(&tx, Tree::Output).unwrap();
+		let mut proofs = PMMRBackend::from_batch(&tx, Tree::RangeProof).unwrap();
+		let size = load_in_batch(0, &elems[..4], &mut outputs);
+		load_in_batch(0, &elems[..4], &mut proofs);
+		let kernel = PMMRBackend::<PMMRTestElem>::from_batch(&tx, Tree::Kernel).unwrap();
+		assert!(kernel.validation_view().unwrap().is_none());
+		let before = proofs.validation_view().unwrap().unwrap();
+		outputs.remove(0).unwrap();
+		outputs.remove(1).unwrap();
+		assert_eq!(before.get_data(0).unwrap(), Some(elems[0]));
+		assert_eq!(
+			proofs
+				.validation_view()
+				.unwrap()
+				.unwrap()
+				.get_data(0)
+				.unwrap(),
+			None
+		);
+
+		outputs
+			.check_compact_in_batch(size, &Bitmap::new())
+			.unwrap();
+		assert!(outputs
+			.validation_view()
+			.unwrap()
+			.unwrap()
+			.is_compacted(0)
+			.unwrap());
+		assert!(!proofs
+			.validation_view()
+			.unwrap()
+			.unwrap()
+			.is_compacted(0)
+			.unwrap());
+		proofs.check_compact_in_batch(size, &Bitmap::new()).unwrap();
+		for backend in [&mut outputs, &mut proofs] {
+			PMMR::at(backend, size).validate(|_| {}).unwrap();
+		}
+
+		// A live leaf cannot be missing, even under a compacted parent.
+		outputs.rewind(size, &Bitmap::of(&[1])).unwrap();
+		for backend in [&mut outputs, &mut proofs] {
+			assert!(matches!(
+				PMMR::at(backend, size).validate(|_| {}),
+				Err(pmmr::Error::DataCorruption(_))
+			));
+		}
+	}
+	teardown(data_dir);
+}
+
+#[test]
 fn pmmr_compact_leaf_sibling() {
 	let (data_dir, elems) = setup("compact_leaf_sibling");
 

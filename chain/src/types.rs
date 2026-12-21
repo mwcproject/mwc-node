@@ -135,34 +135,45 @@ pub enum TxHashsetStateValidationStage {
 	ValidateSizes,
 	/// Validating the txhashset kernel sums.
 	ValidateKernelSums,
+	/// Checking the header chain and kernel boundaries before the inclusion rules.
+	ValidateKernelHeaders,
+	/// Mapping output positions to block heights before indexing unspent outputs.
+	MapOutputHeights,
 }
 
 impl TxHashsetStateValidationStage {
 	/// Stable status name for API consumers.
 	pub fn api_name(self) -> &'static str {
 		match self {
+			TxHashsetStateValidationStage::ValidateKernelHeaders => "validate_kernel_headers",
 			TxHashsetStateValidationStage::Rewind => "rewind",
 			TxHashsetStateValidationStage::ValidateMmrs => "validate_mmrs",
 			TxHashsetStateValidationStage::ValidateRoots => "validate_roots",
 			TxHashsetStateValidationStage::ValidateSizes => "validate_sizes",
 			TxHashsetStateValidationStage::ValidateKernelSums => "validate_kernel_sums",
+			TxHashsetStateValidationStage::MapOutputHeights => "map_output_heights",
 		}
 	}
 
 	/// Human-readable label for local status displays.
 	pub fn display_name(self) -> &'static str {
 		match self {
+			TxHashsetStateValidationStage::ValidateKernelHeaders => "Checking kernel boundaries",
 			TxHashsetStateValidationStage::Rewind => "writeable rewind",
 			TxHashsetStateValidationStage::ValidateMmrs => "MMR validation",
 			TxHashsetStateValidationStage::ValidateRoots => "root validation",
 			TxHashsetStateValidationStage::ValidateSizes => "size validation",
 			TxHashsetStateValidationStage::ValidateKernelSums => "kernel sums",
+			TxHashsetStateValidationStage::MapOutputHeights => "Mapping output heights",
 		}
 	}
 
 	/// Unit name used by status displays for the progress counters.
 	pub fn progress_unit(self) -> &'static str {
 		match self {
+			TxHashsetStateValidationStage::ValidateKernelHeaders
+			| TxHashsetStateValidationStage::MapOutputHeights => "headers",
+			TxHashsetStateValidationStage::ValidateMmrs => "nodes",
 			TxHashsetStateValidationStage::Rewind => "blocks",
 			TxHashsetStateValidationStage::ValidateKernelSums => "commitments",
 			_ => "steps",
@@ -234,7 +245,7 @@ pub enum SyncStatus {
 		/// kernels in total
 		kernels_total: u64,
 	},
-	/// Validating txhashset state before full rangeproof and kernel checks.
+	/// Checking txhashset state or preparing the position indexes.
 	TxHashsetStateValidation {
 		/// current validation sub-stage
 		stage: TxHashsetStateValidationStage,
@@ -365,6 +376,18 @@ impl SyncStatus {
 		}
 	}
 
+	fn is_index_build(&self) -> bool {
+		matches!(
+			self,
+			Self::TxHashsetOutputPosIndexBuild { .. }
+				| Self::TxHashsetKernelPosIndexBuild { .. }
+				| Self::TxHashsetStateValidation {
+					stage: TxHashsetStateValidationStage::MapOutputHeights,
+					..
+				}
+		)
+	}
+
 	/// Whether the node is in a long txhashset/header PMMR validation phase.
 	pub fn is_txhashset_validation(&self) -> bool {
 		matches!(
@@ -434,16 +457,8 @@ impl NodeSyncStatus {
 			// A running node follows new work in the background until it loses peers.
 			SyncStatus::BodySync { .. } => *current != SyncStatus::NoSync,
 			// Archive startup can build local indexes before peer discovery begins.
-			SyncStatus::TxHashsetOutputPosIndexBuild { .. }
-			| SyncStatus::TxHashsetKernelPosIndexBuild { .. }
-				if self.archive_mode =>
-			{
-				matches!(
-					*current,
-					SyncStatus::Initial
-						| SyncStatus::TxHashsetOutputPosIndexBuild { .. }
-						| SyncStatus::TxHashsetKernelPosIndexBuild { .. }
-				)
+			status if self.archive_mode && status.is_index_build() => {
+				*current == SyncStatus::Initial || current.is_index_build()
 			}
 			_ => !self.is_state_ready(),
 		};
@@ -662,6 +677,18 @@ mod sync_progress_tests {
 	#[test]
 	fn archive_startup_can_build_indexes_but_reset_still_skips_pibd() {
 		let state = NodeSyncStatus::new(true);
+		let mapping = SyncStatus::TxHashsetStateValidation {
+			stage: super::TxHashsetStateValidationStage::MapOutputHeights,
+			current: 1,
+			total: 2,
+		};
+		state.update_status(mapping).unwrap();
+		state
+			.update_status(SyncStatus::TxHashsetOutputPosIndexBuild {
+				outputs: 0,
+				outputs_total: 1,
+			})
+			.unwrap();
 		let index = SyncStatus::TxHashsetKernelPosIndexBuild {
 			kernels: 0,
 			kernels_total: 1,
@@ -673,6 +700,7 @@ mod sync_progress_tests {
 		state.reset().unwrap();
 		assert!(state.is_state_ready());
 		assert!(state.update_status(index).is_err());
+		assert!(state.update_status(mapping).is_err());
 		assert!(state
 			.update_status(SyncStatus::HeaderSync {
 				start_height: 0,

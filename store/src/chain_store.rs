@@ -227,6 +227,14 @@ impl<'a> ChainBatch<'a> {
 		self.bitmap_cache.bit(self, table, index)
 	}
 
+	pub(crate) fn bitmap_snapshot(
+		&self,
+		table: Table,
+		end: u64,
+	) -> Result<crate::bitmap::Snapshot, Error> {
+		self.bitmap_cache.snapshot(self, table, end)
+	}
+
 	pub(crate) fn set_bit(&self, table: Table, index: u64, value: bool) -> Result<(), Error> {
 		self.writer()?;
 		self.bitmap_cache.set_bit(self, table, index, value)

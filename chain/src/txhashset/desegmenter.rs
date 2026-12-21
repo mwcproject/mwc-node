@@ -531,6 +531,7 @@ impl Desegmenter {
 		// Validate full kernel history. Check the kernel MMR root for every block
 		// header, then use each header's kernel-MMR boundary to enforce contextual
 		// HeightLocked and NRD rules over the full history.
+		let mut kernel_sizes = Vec::new();
 		{
 			info!("desegmenter validation: validating kernel history");
 			self.validate_kernel_history_parallel(
@@ -549,13 +550,21 @@ impl Desegmenter {
 				"kernel position rules",
 				|v| &mut v.kernel_pos_index,
 				|| {
-					txhashset.verify_kernel_pos_index(
+					let heights = usize::try_from(self.archive_header.height)
+						.ok()
+						.and_then(|height| height.checked_add(1))
+						.ok_or_else(|| Error::DataOverflow("PIBD header count".into()))?;
+					kernel_sizes.try_reserve_exact(heights).map_err(|e| {
+						Error::Other(format!("Unable to reserve PIBD kernel sizes: {}", e))
+					})?;
+					txhashset.verify_kernel_pos_index_with_sizes(
 						&self.genesis,
 						&self.archive_header,
 						&headers,
 						&batch,
 						Some(status.clone()),
 						Some(stop_state.clone()),
+						|size| kernel_sizes.push(size),
 					)?;
 					if stop_state.is_stopped() {
 						return Err(Error::Stopped);
@@ -607,15 +616,21 @@ impl Desegmenter {
 
 				let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 
-				// Validate the extension, generating the utxo_sum and kernel_sum.
-				// Full validation, including rangeproofs and kernel signature verification.
-				let sums = extension.validate_in_batch(
+				// Kernel sums yield checked excesses in PMMR order. Keep the index
+				// in the same batch as the archive head until all validation succeeds.
+				batch.clear_kernel_pos_index()?;
+				let mut kernel_pos = txhashset::kernel_pos_lookup(kernel_sizes);
+				let sums = extension.validate_with_kernel_check(
 					&self.genesis,
 					false,
 					Some(status.clone()),
 					&self.archive_header,
 					Some(stop_state.clone()),
 					&secp,
+					move |pos, excess| {
+						batch.save_kernel_pos(excess, kernel_pos(pos)?)?;
+						Ok(())
+					},
 				)?;
 
 				if stop_state.is_stopped() {
@@ -642,7 +657,14 @@ impl Desegmenter {
 		// The archive has no full block. The first successor establishes BODY_TAIL.
 		batch.delete_body_tail()?;
 
-		txhashset.init_kernel_pos_index(&batch, Some(status.clone()), Some(stop_state.clone()))?;
+		let count = batch.kernel_pos_count()?;
+		let expected = self.archive_header.kernel_mmr_count()?;
+		if count != expected {
+			return Err(Error::TxHashSetErr(format!(
+				"PIBD built {} kernel positions, expected {}",
+				count, expected
+			)));
+		}
 
 		// Rebuild our output_pos index in the db based on fresh UTXO set.
 		txhashset.init_output_pos_index(&batch, Some(status.clone()), Some(stop_state.clone()))?;

@@ -655,9 +655,14 @@ impl HeadersPibdHashSync {
 				}
 			}
 		}
+		let max_per_peer = self.pibd_params.get_segments_request_per_peer();
 		let suppliers: Vec<_> = headers_hash_peers
 			.iter()
 			.filter(|peer| self.agrees_on_headers_root(&peer.get_info().addr, headers_root_hash))
+			.map(|peer| {
+				let latency = peer.tracker().read().get_average_latency(RequestType::Sync);
+				(peer, sync_utils::peer_request_limit(latency, max_per_peer))
+			})
 			.collect();
 		let needs_supplier = self
 			.tasks
@@ -681,7 +686,6 @@ impl HeadersPibdHashSync {
 		}
 
 		let request_limit = self.pibd_params.get_segments_requests_limit();
-		let per_peer = self.pibd_params.get_segments_request_per_peer();
 		let mut counts = HashMap::<PeerAddr, usize>::new();
 		let mut pending = 0;
 		for request in self.tasks.iter().filter_map(|task| task.request.as_ref()) {
@@ -696,11 +700,11 @@ impl HeadersPibdHashSync {
 			if task.request.is_some() || task.received.is_some() {
 				continue;
 			}
-			let Some(peer) = suppliers
+			let Some(&(peer, per_peer)) = suppliers
 				.iter()
-				.filter(|peer| {
+				.filter(|(peer, limit)| {
 					peer.is_connected()
-						&& counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer
+						&& counts.get(&peer.get_info().addr).copied().unwrap_or(0) < *limit
 				})
 				.choose(&mut rng)
 			else {
@@ -1255,7 +1259,8 @@ mod task_tests {
 		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
 		let n1 = first_messages.try_iter().count();
 		let n2 = second_messages.try_iter().count();
-		assert!(n1 <= per_peer && n2 <= per_peer && n1 + n2 > 0);
+		assert_eq!(n1, per_peer.min(6));
+		assert_eq!(n2, per_peer.min(3));
 		assert!(n1 + n2 <= f.sync.pibd_params.get_segments_requests_limit());
 		assert!(f.sync.tasks.len() <= f.sync.pibd_params.get_headers_hash_buffer_len());
 		assert_eq!(other_messages.try_iter().count(), 0);
@@ -1278,20 +1283,20 @@ mod task_tests {
 			first_messages.try_iter().count() + second_messages.try_iter().count(),
 			0
 		);
-		let id = f.sync.tasks[0].id;
-		let supplier = f.sync.tasks[0]
-			.request
-			.as_ref()
-			.unwrap()
-			.supplier
-			.upgrade()
+		let index = f
+			.sync
+			.tasks
+			.iter()
+			.position(|task| task.request.as_ref().is_some_and(|r| r.peer == second))
 			.unwrap();
+		let id = f.sync.tasks[index].id;
+		let supplier = f.peers.get_connected_peer(&second).unwrap();
 		let previous_latency = supplier
 			.tracker()
 			.read()
 			.get_average_latency(RequestType::Sync)
 			.unwrap();
-		f.sync.tasks[0].request.as_mut().unwrap().expires_at = Instant::now();
+		f.sync.tasks[index].request.as_mut().unwrap().expires_at = Instant::now();
 		f.schedule();
 		let timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
 		assert_eq!(
@@ -1301,8 +1306,8 @@ mod task_tests {
 				.get_average_latency(RequestType::Sync),
 			Some((previous_latency + timeout) / 2)
 		);
-		assert_eq!(f.sync.tasks[0].id, id);
-		assert!(f.sync.tasks[0].request.is_some());
+		assert_eq!(f.sync.tasks[index].id, id);
+		assert!(f.sync.tasks[index].request.is_some());
 		assert_eq!(
 			first_messages.try_iter().count() + second_messages.try_iter().count(),
 			1

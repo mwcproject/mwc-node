@@ -388,9 +388,14 @@ fn next_block(
 #[test]
 fn pibd_archive_requests_select_the_matching_snapshot() {
 	let mut f = CompactBlockFixture::new(1_934_121);
-	// At test height 30 the preferred snapshot is at 10 and the legacy one
-	// at 20. Genesis is empty. Each following block adds one kernel.
-	while f.chain.head().unwrap().height < 30 {
+	let current = global::txhashset_archive_interval(f.context);
+	let threshold = global::state_sync_threshold(f.context, PibdArchive::Current);
+	let tip = current + u64::from(threshold);
+	let legacy = PibdArchive::Legacy.height(f.context, tip);
+	assert!(current < legacy);
+
+	// Genesis is empty. Each following block adds one kernel.
+	while f.chain.head().unwrap().height < tip {
 		let block = f.block(&[]);
 		f.chain
 			.process_block(&mut f.secp, block, Options::NONE, HashSet::new())
@@ -401,9 +406,9 @@ fn pibd_archive_requests_select_the_matching_snapshot() {
 	// segment must use the snapshot identified by the requested block hash.
 	let id = SegmentIdentifier::new(5, 0);
 	for (height, expected) in [
-		(10, PibdArchive::Current),
-		(20, PibdArchive::Legacy),
-		(10, PibdArchive::Current),
+		(current, PibdArchive::Current),
+		(legacy, PibdArchive::Legacy),
+		(current, PibdArchive::Current),
 	] {
 		let (archive, header) = f.adapter.txhashset_archive_header(height).unwrap();
 		assert_eq!(archive, expected);
@@ -423,12 +428,13 @@ fn pibd_archive_requests_select_the_matching_snapshot() {
 
 	// Advertise the closest snapshot on a mismatch. At the midpoint prefer
 	// the current one, and handle the full range of peer-supplied heights.
+	let midpoint = current.midpoint(legacy);
 	for (requested, expected, height) in [
-		(0, PibdArchive::Current, 10),
-		(14, PibdArchive::Current, 10),
-		(15, PibdArchive::Current, 10),
-		(16, PibdArchive::Legacy, 20),
-		(u64::MAX, PibdArchive::Legacy, 20),
+		(0, PibdArchive::Current, current),
+		(midpoint - 1, PibdArchive::Current, current),
+		(midpoint, PibdArchive::Current, current),
+		(midpoint + 1, PibdArchive::Legacy, legacy),
+		(u64::MAX, PibdArchive::Legacy, legacy),
 	] {
 		let (archive, header) = f.adapter.txhashset_archive_header(requested).unwrap();
 		assert_eq!((archive, header.height), (expected, height));
@@ -436,7 +442,7 @@ fn pibd_archive_requests_select_the_matching_snapshot() {
 	// A hash-only request gives us no height to compare.
 	assert!(matches!(
 		f.adapter.get_kernel_segment(Hash::default(), id),
-		Err(mwc_chain::Error::SegmenterHeaderMismatch(_, 10))
+		Err(mwc_chain::Error::SegmenterHeaderMismatch(_, height)) if height == current
 	));
 }
 
@@ -1950,7 +1956,12 @@ fn reorg_bodies_relay_only_when_the_new_branch_wins_by_work() {
 		.update(target.height, target.total_difficulty);
 	let headers: Vec<_> = fork.iter().map(|block| block.header.clone()).collect();
 	let messages = f.request_missing_bodies(&headers);
-	let limit = f.chain.get_pibd_params().get_blocks_request_per_peer();
+	// Without a latency sample PeerSync starts with three slots, subject to the CPU cap.
+	let limit = f
+		.chain
+		.get_pibd_params()
+		.get_blocks_request_per_peer()
+		.min(3);
 	for batch in fork.chunks(limit) {
 		assert_eq!(f.chain.head().unwrap(), old_head);
 		assert_messages(&messages, &vec![Type::GetBlock; batch.len()]);

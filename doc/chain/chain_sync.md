@@ -155,9 +155,13 @@ peers that agreed with that root.
 
 Batches must match the requested range and checkpoint boundaries, contain
 consecutive heights, and have valid previous-header links. Responses can arrive
-out of order, but the downloader applies the next contiguous batch. Applying
-the headers runs chain validation, including proof of work, difficulty and
-header rules. Peer agreement and checkpoint proofs do not replace those checks.
+out of order. The downloader commits up to 16 consecutive ready batches
+(8,192 headers) in one transaction, stopping at the first gap or the archive
+target. It then refills peer requests without waiting for a full group.
+Chain validation checks proof of work, difficulty and header rules. If a
+group fails with invalid data, the transaction rolls back and the downloader
+retries the batches in order to identify the failing supplier. Later batches
+stay buffered.
 
 Header-checkpoint roots and the snapshot's output-bitmap root are separate
 commitments. An agreed header-hash root does not establish that a later state
@@ -218,11 +222,16 @@ The bitmap is reconstructed first because it determines the required output
 and rangeproof segments. Pruned regions can be represented by authenticated
 hashes rather than spent output data. Kernels are retained as history.
 
-Requests are distributed across eligible suppliers. The downloader bounds
-outstanding work and buffered responses, retries expired requests and applies
-authenticated data in the required order. Responses must match active segment
-tasks, the current archive header and the supplier's bitmap-root endorsement.
-Responses for obsolete snapshot sessions are discarded.
+The downloader requests distinct segments first. When all unfinished segments
+in the window have a supplier, spare slots can request the earliest gaps from
+other suppliers. Each request has its own timeout. The first valid response
+wins and releases all requests for that segment. Later copies are ignored.
+
+Peer readers check the segment proof against the active snapshot and refill
+requests for queued segments. The sync thread applies up to 16 segments per
+transaction in order within each stream. It refills the window and continues
+immediately when another batch is ready. Buffered responses occupy window
+space and no longer count against the active request limit.
 
 Buffer sizes and request limits adapt to available memory, CPU count and
 network observations. These are implementation parameters in
@@ -240,11 +249,15 @@ Receiving all segments is only the start of final state validation. The node:
 2. Checks the kernel history against the headers, including historical kernel
    roots and contextual kernel-position rules.
 3. Validates the MMR structure, sizes and output/rangeproof consistency.
+   For each prunable tree, workers share a read-only copy of the UTXO and
+   pruning bitmaps from the validation transaction, including pending changes.
+   The node releases these copies when the tree check finishes.
 4. Checks aggregate output and kernel commitments with the accumulated kernel
-   offset and expected issuance. This is more than comparing UTXO commitments
-   to a supply number.
+   offset and expected issuance. The same pass builds the kernel position
+   index using the kernel MMR sizes checked in the header history.
 5. Verifies unspent-output rangeproofs and kernel signatures.
-6. Installs the validated state and rebuilds output and kernel indexes.
+6. Builds the output position index and commits the validated state, indexes
+   and archive head together.
 
 The archive header becomes the body tip, but its full block body and the older
 block bodies have not been downloaded. The retained-body boundary begins when
@@ -431,14 +444,20 @@ tip and connection count. See [API access and authentication](../api/api.md).
 | `header_sync` | Downloading and applying headers. |
 | `txhashset_pibd` | Discovering/downloading the snapshot segments. |
 | `validating_kernels_history`, `txhashset_kernels_pos_validation` | Checking kernel history and contextual position rules. |
-| `txhashset_state_validation` | Checking state structure, roots, sizes, leaf sets and commitment sums; `sync_info.stage` identifies the substage. |
+| `txhashset_state_validation` | Checking state structure, roots, sizes, leaf sets and commitment sums. During PIBD, `sync_info.stage` of `validate_kernel_sums` includes kernel indexing. |
 | `txhashset_rangeproofs_validation`, `txhashset_kernels_validation` | Verifying rangeproofs or kernel signatures. |
-| `txhashset_output_pos_index_build`, `txhashset_kernel_pos_index_build` | Building the lookup indexes needed to use the imported or recovered state. |
+| `txhashset_output_pos_index_build` | Building the output position index. |
 | `body_sync` | Downloading and applying full blocks on the selected header chain. |
 | `no_sync` | Normal operation, including following small tip changes. |
 | `shutdown` | Stopping the node. |
 
-Progress values are local to each stage. Segment counts are not byte counts,
+The terminal shows nine sync steps. A separate `txhashset_kernel_pos_index_build`
+status can still appear for index repair or a recent NRD index rebuild.
+Progress values are local to each stage. Under `txhashset_state_validation`,
+`current` and `total` count headers for `validate_kernel_headers` (step 4) and
+`map_output_heights` (step 8). For `validate_mmrs` (step 5), they count positions
+across the output, rangeproof and kernel trees, including compacted positions.
+Segment counts are not byte counts,
 and download completion does not mean cryptographic validation or index
 building has finished. Startup can also display validation stages.
 

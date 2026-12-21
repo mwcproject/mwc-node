@@ -26,8 +26,10 @@ use super::call_on_name_or_log;
 use crate::tui::constants::VIEW_BASIC_STATUS;
 use crate::tui::types::TUIStatusListener;
 
-use mwc_chain::SyncStatus;
+use mwc_chain::{SyncStatus, TxHashsetStateValidationStage as Stage};
 use mwc_servers::ServerStats;
+
+const SYNC_STEPS: u8 = 9;
 
 pub struct TUIStatusView;
 
@@ -50,7 +52,7 @@ impl TUIStatusView {
 				// total number of leaves required by archive header
 				total_blocks,
 			} => Cow::Owned(format!(
-				"Sync step 1/10: Downloading headers hashes - {}/{}",
+				"Sync step 1/{SYNC_STEPS}: Downloading header hashes - {}/{}",
 				completed_blocks, total_blocks
 			)),
 			SyncStatus::HeaderSync {
@@ -62,20 +64,23 @@ impl TUIStatusView {
 					current_height.saturating_sub(start_height),
 					target_height.saturating_sub(start_height),
 				);
-				Cow::Owned(format!("Sync step 1/10: Downloading headers: {}%", percent))
+				Cow::Owned(format!(
+					"Sync step 1/{SYNC_STEPS}: Downloading headers: {}%",
+					percent
+				))
 			}
 			SyncStatus::TxHashsetPibd {
 				recieved_segments,
 				total_segments,
 			} => {
 				if recieved_segments == 0 && total_segments == 100 {
-					Cow::Owned(
-						"Sync step 2/10: Selecting peers, waiting for PIBD root hash".to_string(),
-					)
+					Cow::Owned(format!(
+						"Sync step 2/{SYNC_STEPS}: Selecting peers, waiting for PIBD root hash"
+					))
 				} else {
 					let percent = Self::percent(recieved_segments as u64, total_segments as u64);
 					Cow::Owned(format!(
-						"Sync step 2/10: Downloading Tx state (PIBD) - {} / {} segments - {}%",
+						"Sync step 2/{SYNC_STEPS}: Downloading Tx state (PIBD) - {} / {} segments - {}%",
 						recieved_segments, total_segments, percent
 					))
 				}
@@ -86,7 +91,7 @@ impl TUIStatusView {
 			} => {
 				let percent = Self::percent(headers, headers_total);
 				Cow::Owned(format!(
-					"Sync step 3/10: Validating kernels history - {}%",
+					"Sync step 3/{SYNC_STEPS}: Validating kernel history - {}%",
 					percent
 				))
 			}
@@ -96,7 +101,7 @@ impl TUIStatusView {
 			} => {
 				let percent = Self::percent(kernel_pos, kernel_pos_total);
 				Cow::Owned(format!(
-					"Sync step 4/10: Validation kernel position - {}%",
+					"Sync step 4/{SYNC_STEPS}: Checking kernel inclusion rules - {}%",
 					percent
 				))
 			}
@@ -106,7 +111,7 @@ impl TUIStatusView {
 			} => {
 				let percent = Self::percent(outputs, outputs_total);
 				Cow::Owned(format!(
-					"Sync step 8/10: Building output position index - {}%",
+					"Sync step 8/{SYNC_STEPS}: Building output position index - {}%",
 					percent
 				))
 			}
@@ -115,26 +120,40 @@ impl TUIStatusView {
 				kernels_total,
 			} => {
 				let percent = Self::percent(kernels, kernels_total);
-				Cow::Owned(format!(
-					"Sync step 9/10: Building kernel position index - {}%",
-					percent
-				))
+				Cow::Owned(format!("Building kernel position index - {}%", percent))
 			}
 			SyncStatus::TxHashsetStateValidation {
 				stage,
-				current: _,
-				total: _,
-			} => Cow::Owned(format!(
-				"Sync step 5/10: Validating chain state - {}",
-				stage.display_name(),
-			)),
+				current,
+				total,
+			} => {
+				let (step, label) = match stage {
+					Stage::ValidateKernelHeaders => (4, stage.display_name()),
+					Stage::MapOutputHeights => (8, stage.display_name()),
+					Stage::Rewind => (5, "Rewinding chain state"),
+					Stage::ValidateMmrs => (5, "Validating MMRs"),
+					Stage::ValidateKernelSums => (5, "Validating kernel sums and indexing kernels"),
+					Stage::ValidateRoots | Stage::ValidateSizes => {
+						return Cow::Owned(format!(
+							"Sync step 5/{SYNC_STEPS}: Validating chain state - {} ({}/{})",
+							stage.display_name(),
+							current.saturating_add(1),
+							total
+						));
+					}
+				};
+				Cow::Owned(format!(
+					"Sync step {step}/{SYNC_STEPS}: {label} - {}%",
+					Self::percent(current, total)
+				))
+			}
 			SyncStatus::TxHashsetRangeProofsValidation {
 				rproofs,
 				rproofs_total,
 			} => {
 				let r_percent = Self::percent(rproofs, rproofs_total);
 				Cow::Owned(format!(
-					"Sync step 6/10: Validating chain state - range proofs: {}%",
+					"Sync step 6/{SYNC_STEPS}: Validating chain state - range proofs: {}%",
 					r_percent
 				))
 			}
@@ -144,7 +163,7 @@ impl TUIStatusView {
 			} => {
 				let k_percent = Self::percent(kernels, kernels_total);
 				Cow::Owned(format!(
-					"Sync step 7/10: Validating chain state - kernels: {}%",
+					"Sync step 7/{SYNC_STEPS}: Validating chain state - kernels: {}%",
 					k_percent
 				))
 			}
@@ -157,7 +176,10 @@ impl TUIStatusView {
 					current_height.saturating_sub(archive_height),
 					highest_height.saturating_sub(archive_height),
 				);
-				Cow::Owned(format!("Sync step 10/10: Downloading blocks: {}%", percent))
+				Cow::Owned(format!(
+					"Sync step {SYNC_STEPS}/{SYNC_STEPS}: Downloading blocks: {}%",
+					percent
+				))
 			}
 			SyncStatus::Shutdown => Cow::Borrowed("Shutting down, closing connections"),
 		}
@@ -391,7 +413,7 @@ fn test_status_validating_kernels_history_has_sync_step() {
 		headers_total: 1000,
 	});
 	assert!(
-		basic_status.contains("Sync step 3/10: Validating kernels history"),
+		basic_status.contains("Sync step 3/9: Validating kernel history"),
 		"{}",
 		basic_status
 	);
@@ -406,7 +428,7 @@ fn test_status_txhashset_output_pos_index_build_has_sync_step() {
 			outputs_total: 100,
 		});
 	assert!(
-		basic_status.contains("Sync step 8/10: Building output position index"),
+		basic_status.contains("Sync step 8/9: Building output position index"),
 		"{}",
 		basic_status
 	);
@@ -414,14 +436,14 @@ fn test_status_txhashset_output_pos_index_build_has_sync_step() {
 }
 
 #[test]
-fn test_status_txhashset_kernel_pos_index_build_has_sync_step() {
+fn test_kernel_index_repair_is_not_a_separate_sync_step() {
 	let basic_status =
 		TUIStatusView::update_sync_status(SyncStatus::TxHashsetKernelPosIndexBuild {
 			kernels: 50,
 			kernels_total: 100,
 		});
 	assert!(
-		basic_status.contains("Sync step 9/10: Building kernel position index"),
+		basic_status.starts_with("Building kernel position index"),
 		"{}",
 		basic_status
 	);
@@ -436,21 +458,45 @@ fn test_status_txhashset_state_validation_has_sync_step() {
 		total: 4,
 	});
 	assert!(
-		basic_status.contains("Sync step 5/10: Validating chain state"),
+		basic_status.contains("Sync step 5/9: Validating kernel sums and indexing kernels"),
 		"{}",
 		basic_status
 	);
-	assert!(basic_status.contains("kernel sums"), "{}", basic_status);
+	assert!(basic_status.ends_with("75%"), "{}", basic_status);
 }
 
 #[test]
-fn test_status_txhashset_state_validation_displays_running_step_from_one() {
-	let basic_status = TUIStatusView::update_sync_status(SyncStatus::TxHashsetStateValidation {
-		stage: mwc_chain::TxHashsetStateValidationStage::ValidateMmrs,
-		current: 0,
-		total: 4,
-	});
-	assert!(basic_status.contains("MMR validation"), "{}", basic_status);
+fn test_validation_progress_uses_the_current_scan() {
+	for (stage, step) in [
+		(Stage::ValidateKernelHeaders, 4),
+		(Stage::Rewind, 5),
+		(Stage::ValidateMmrs, 5),
+		(Stage::MapOutputHeights, 8),
+	] {
+		for (current, percent) in [(0, 0), (1, 25), (4, 100)] {
+			let message = TUIStatusView::update_sync_status(SyncStatus::TxHashsetStateValidation {
+				stage,
+				current,
+				total: 4,
+			});
+			assert!(
+				message.starts_with(&format!("Sync step {step}/9:")),
+				"{message}"
+			);
+			assert!(message.ends_with(&format!("{percent}%")), "{message}");
+		}
+	}
+	for (stage, current) in [(Stage::ValidateRoots, 1), (Stage::ValidateSizes, 2)] {
+		let message = TUIStatusView::update_sync_status(SyncStatus::TxHashsetStateValidation {
+			stage,
+			current,
+			total: 4,
+		});
+		assert!(
+			message.ends_with(&format!("({}/4)", current + 1)),
+			"{message}"
+		);
+	}
 }
 
 #[test]
@@ -469,12 +515,23 @@ fn test_download_progress_starts_at_zero_for_fresh_and_resumed_nodes() {
 					highest_height: start + 100,
 				},
 			] {
-				assert!(
-					TUIStatusView::update_sync_status(status).ends_with(&format!("{}%", completed))
-				);
+				let message = TUIStatusView::update_sync_status(status);
+				assert!(message.ends_with(&format!("{}%", completed)));
+				if matches!(status, SyncStatus::BodySync { .. }) {
+					assert!(message.starts_with("Sync step 9/9: Downloading blocks"));
+				}
 			}
 		}
 	}
+}
+
+#[test]
+fn test_header_hash_progress_shows_counts_only() {
+	let message = TUIStatusView::update_sync_status(SyncStatus::HeaderHashSync {
+		completed_blocks: 2,
+		total_blocks: 5,
+	});
+	assert_eq!(message, "Sync step 1/9: Downloading header hashes - 2/5");
 }
 
 #[test]

@@ -15,7 +15,7 @@
 //! PMMR storage keyed by logical positions. A mutable view always borrows
 //! its caller's transaction. The header overlay is used only to evaluate a
 //! body fork without modifying the selected header chain.
-use crate::{ChainBatch, ChainStore, Table};
+use crate::{bitmap::Snapshot, ChainBatch, ChainStore, Table};
 use mwc_core::core::hash::Hash;
 use mwc_core::core::pmmr::{self, Backend, Error};
 use mwc_core::ser::{DBReadable, DBWriteable, PMMRable};
@@ -64,6 +64,11 @@ impl Tree {
 enum Source<'a> {
 	Committed(ChainStore),
 	Scoped(&'a ChainBatch<'a>),
+	Validation {
+		tx: &'a ChainBatch<'a>,
+		utxos: Snapshot,
+		pruned: Snapshot,
+	},
 }
 struct Overlay<E> {
 	hashes: BTreeMap<u64, Hash>,
@@ -112,7 +117,7 @@ impl<'a, T: PMMRable> PMMRBackend<'a, T> {
 	}
 	fn read<R>(&self, f: impl FnOnce(&ChainBatch<'_>) -> Result<R, Error>) -> Result<R, Error> {
 		match &self.source {
-			Source::Scoped(tx) => f(tx),
+			Source::Scoped(tx) | Source::Validation { tx, .. } => f(tx),
 			Source::Committed(s) => f(&s.batch_read()?),
 		}
 	}
@@ -166,7 +171,17 @@ impl<'a, T: PMMRable> PMMRBackend<'a, T> {
 		if self.tree.tables().2.is_none() || !pmmr::is_leaf(pos) {
 			return Ok(true);
 		}
-		Ok(tx.bit(Table::UTXO, Self::ordinal(pos)?)?)
+		let index = Self::ordinal(pos)?;
+		if let Source::Validation { utxos, .. } = &self.source {
+			return Ok(utxos.bit(index)?);
+		}
+		Ok(tx.bit(Table::UTXO, index)?)
+	}
+	fn pruned(&self, tx: &ChainBatch<'_>, table: Table, pos: u64) -> Result<bool, Error> {
+		if let Source::Validation { pruned, .. } = &self.source {
+			return Ok(pruned.bit(pos)?);
+		}
+		Ok(tx.bit(table, pos)?)
 	}
 	fn compacted(&self, tx: &ChainBatch<'_>, mut pos: u64) -> Result<bool, Error> {
 		let Some(table) = self.tree.tables().2 else {
@@ -175,7 +190,7 @@ impl<'a, T: PMMRable> PMMRBackend<'a, T> {
 		let size = self.read_unpruned_size(tx)?;
 		while pos < size {
 			pos = pmmr::family(pos)?.0;
-			if pos < size && tx.bit(table, pos)? {
+			if pos < size && self.pruned(tx, table, pos)? {
 				return Ok(true);
 			}
 		}
@@ -221,7 +236,7 @@ impl<'a, T: PMMRable> PMMRBackend<'a, T> {
 				return Ok(Some(e));
 			}
 			if let Some(t) = prune {
-				if !self.live(tx, pos)? && (tx.bit(t, pos)? || self.compacted(tx, pos)?) {
+				if !self.live(tx, pos)? && (self.pruned(tx, t, pos)? || self.compacted(tx, pos)?) {
 					return Ok(None);
 				}
 			}
@@ -318,9 +333,26 @@ where
 {
 	fn get_context_id(&self) -> u32 {
 		match &self.source {
-			Source::Scoped(tx) => tx.get_context_id(),
+			Source::Scoped(tx) | Source::Validation { tx, .. } => tx.get_context_id(),
 			Source::Committed(s) => s.get_context_id(),
 		}
+	}
+	fn validation_view(&self) -> Result<Option<Self>, Error> {
+		let (Source::Scoped(tx), Some(prune)) = (&self.source, self.tree.tables().2) else {
+			return Ok(None);
+		};
+		let size = self.read_unpruned_size(tx)?;
+		Ok(Some(Self {
+			source: Source::Validation {
+				tx,
+				utxos: tx.bitmap_snapshot(Table::UTXO, pmmr::n_leaves(size)?)?,
+				pruned: tx.bitmap_snapshot(prune, size)?,
+			},
+			tree: self.tree,
+			size: Some(size),
+			overlay: None,
+			_type: PhantomData,
+		}))
 	}
 	fn append(&mut self, data: &T, hashes: &[Hash]) -> Result<(), Error> {
 		let pos = self.unpruned_size()?;

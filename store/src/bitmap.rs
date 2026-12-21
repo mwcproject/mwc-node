@@ -24,6 +24,18 @@ struct Chunk {
 	dirty: bool,
 }
 
+pub(crate) struct Snapshot(Vec<u8>);
+
+impl Snapshot {
+	pub(crate) fn bit(&self, index: u64) -> Result<bool, Error> {
+		let byte = usize::try_from(index / 8)
+			.ok()
+			.and_then(|i| self.0.get(i))
+			.ok_or_else(|| Error::DataOverflow(format!("bitmap position {index}")))?;
+		Ok(byte & (0x80 >> (index % 8)) != 0)
+	}
+}
+
 /// Cache per batch, keyed by logical bitmap table and chunk index.
 /// The batch selects the physical table name for its entire lifetime.
 #[derive(Default)]
@@ -96,6 +108,42 @@ impl Chunks {
 		})
 	}
 
+	// Copy through the cache so uncommitted changes in this batch are included.
+	fn packed_bytes(
+		&self,
+		batch: &ChainBatch<'_>,
+		t: Table,
+		from: u64,
+		end: u64,
+	) -> Result<Vec<u8>, Error> {
+		let mut bytes = Vec::new();
+		if from < end {
+			let chunks = from / BITS..end.div_ceil(BITS);
+			let len = usize::try_from(chunks.end - chunks.start)
+				.ok()
+				.and_then(|n| n.checked_mul(BYTES))
+				.ok_or_else(|| Error::DataOverflow("bitmap length".into()))?;
+			bytes
+				.try_reserve_exact(len)
+				.map_err(|e| Error::OtherErr(format!("Unable to allocate {t:?} bitmap: {e}")))?;
+			for index in chunks {
+				self.with_chunk(batch, t, index, |c| {
+					bytes.extend_from_slice(c.bits.as_slice())
+				})?;
+			}
+		}
+		Ok(bytes)
+	}
+
+	pub(crate) fn snapshot(
+		&self,
+		batch: &ChainBatch<'_>,
+		t: Table,
+		end: u64,
+	) -> Result<Snapshot, Error> {
+		Ok(Snapshot(self.packed_bytes(batch, t, 0, end)?))
+	}
+
 	// An iterator can outlive the temporary read transaction of a committed
 	// handle. Snapshot packed bytes, never a u64 for every live output.
 	pub(crate) fn set_indices(
@@ -105,14 +153,7 @@ impl Chunks {
 		from: u64,
 		end: u64,
 	) -> Result<impl Iterator<Item = u64> + use<>, Error> {
-		let mut bytes = Vec::new();
-		if from < end {
-			for index in from / BITS..=(end - 1) / BITS {
-				self.with_chunk(batch, t, index, |c| {
-					bytes.extend_from_slice(c.bits.as_slice())
-				})?;
-			}
-		}
+		let bytes = self.packed_bytes(batch, t, from, end)?;
 		let base = from / BITS * BITS;
 		Ok(bytes
 			.into_iter()
@@ -182,6 +223,28 @@ mod tests {
 	use super::{BITS, BYTES};
 	use crate::{ChainStore, Table};
 	use mwc_crates::tempfile::tempdir;
+
+	#[test]
+	fn snapshot_includes_dirty_chunks_and_is_stable_across_edits() {
+		let dir = tempdir().unwrap();
+		let store = ChainStore::new(0, dir.path().to_str().unwrap()).unwrap();
+		let tx = store.batch_write().unwrap();
+		tx.set_bit(Table::UTXO, 7, true).unwrap();
+		tx.set_bit(Table::UTXO, 8, true).unwrap();
+		tx.commit().unwrap();
+
+		let tx = store.batch_write().unwrap();
+		tx.set_bit(Table::UTXO, 7, false).unwrap();
+		tx.set_bit(Table::UTXO, BITS - 1, true).unwrap();
+		tx.set_bit(Table::UTXO, BITS, true).unwrap();
+		let bits = tx.bitmap_snapshot(Table::UTXO, BITS + 1).unwrap();
+		tx.set_bit(Table::UTXO, BITS, false).unwrap();
+		assert!(!bits.bit(7).unwrap());
+		for i in [8, BITS - 1, BITS] {
+			assert!(bits.bit(i).unwrap());
+		}
+		assert!(!tx.bit(Table::UTXO, BITS).unwrap());
+	}
 
 	// Shrink a million-bit bitmap to 100 clear bits. After commit, chunk 0
 	// must still exist with all bits clear and all 122 trailing chunks gone.

@@ -154,6 +154,27 @@ fn sync_status_to_api(sync_status: SyncStatus) -> (String, Option<serde_json::Va
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use mwc_chain::TxHashsetStateValidationStage as Stage;
+
+	#[test]
+	fn state_validation_reports_the_current_scan_and_its_counters() {
+		for (stage, name) in [
+			(Stage::ValidateKernelHeaders, "validate_kernel_headers"),
+			(Stage::ValidateMmrs, "validate_mmrs"),
+			(Stage::MapOutputHeights, "map_output_heights"),
+		] {
+			let (status, info) = sync_status_to_api(SyncStatus::TxHashsetStateValidation {
+				stage,
+				current: 12,
+				total: 34,
+			});
+			assert_eq!(status, "txhashset_state_validation");
+			assert_eq!(
+				info,
+				Some(json!({"stage": name, "current": 12, "total": 34}))
+			);
+		}
+	}
 
 	#[test]
 	fn sync_status_to_api_maps_active_progress_states() {

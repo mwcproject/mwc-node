@@ -17,7 +17,7 @@
 use super::sync_utils::TestPeerStatus;
 use crate::mwc::sync::sync_utils;
 use crate::mwc::sync::sync_utils::{SyncRequestResponses, SyncResponse};
-use mwc_chain::pibd_params::PibdParams;
+use mwc_chain::pibd_params::{PibdParams, MAX_PIBD_REQUESTS_PER_TASK};
 use mwc_chain::txhashset::{BitmapChunk, Desegmenter, StateSegment, ValidatedStateSegment};
 use mwc_chain::{self, pibd_params};
 use mwc_chain::{Chain, NodeSyncStatus, SyncStatus};
@@ -27,8 +27,7 @@ use mwc_core::core::{OutputIdentifier, Segment, SegmentTypeIdentifier, TxKernel}
 use mwc_core::global::PibdArchive;
 use mwc_crates::log::{error, info, warn};
 use mwc_crates::parking_lot::{Mutex, RecursiveRwLock, RecursiveRwLockReadGuard};
-use mwc_crates::rand;
-use mwc_crates::rand::prelude::IteratorRandom;
+use mwc_crates::rand::seq::SliceRandom;
 use mwc_crates::secp::pedersen::RangeProof;
 use mwc_p2p::PeerAddr;
 use mwc_p2p::RequestType;
@@ -82,11 +81,10 @@ pub struct StateSync {
 	// Session-long peer commitments. Retain these across disconnect/reconnect so
 	// the peer remains tied to its advertised root and can be banned on failure.
 	responded_root_hash: RecursiveRwLock<HashMap<PeerAddr, (Hash, Instant)>>, // Lock 2
-	// Serialize application and request planning. Lock before tasks, with the
-	// session pinned; storage writes release tasks so proof checks can proceed.
+	// Serialize application and layout planning. Lock before tasks with the session pinned.
 	apply_lock: Mutex<()>,
-	// Unanswered requests and buffered responses. The writer temporarily owns
-	// a ready batch while apply_lock prevents refilling its slots.
+	// Readers can refill existing tasks while a batch is being written.
+	// Only the planner adds new tasks after the committed cursors advance.
 	tasks: Mutex<VecDeque<StateTask>>,
 	// Ignore late segments for a completed session until it is cleared.
 	is_complete: AtomicBool,
@@ -95,8 +93,43 @@ pub struct StateSync {
 
 struct StateTask {
 	id: SegmentTypeIdentifier,
-	request: Option<StateTaskRequest>,
+	requests: Vec<StateTaskRequest>,
 	received: Option<ReceivedSegment>,
+}
+
+impl StateTask {
+	// The task lock covers both sending and registration.
+	fn send_request(&mut self, peer: &Arc<Peer>, archive: Hash) -> Result<bool, mwc_chain::Error> {
+		let sent_at = Instant::now();
+		let expires_at = sent_at
+			.checked_add(peer.get_request_timeout(RequestType::Sync))
+			.ok_or_else(|| mwc_chain::Error::Other("Snapshot request deadline overflow".into()))?;
+		let id = self.id.identifier;
+		let result = match self.id.segment_type {
+			SegmentType::Bitmap => peer.send_bitmap_segment_request(archive, id),
+			SegmentType::Output => peer.send_output_segment_request(archive, id),
+			SegmentType::RangeProof => peer.send_rangeproof_segment_request(archive, id),
+			SegmentType::Kernel => peer.send_kernel_segment_request(archive, id),
+		};
+		if let Err(error) = result {
+			let message = format!(
+				"Failed to request snapshot segment {:?} from {}: {}",
+				self.id,
+				peer.get_info().addr,
+				error
+			);
+			info!("{}", message);
+			peer.report_event(mwc_p2p::EventType::NoResponse(message));
+			return Ok(false);
+		}
+		self.requests.push(StateTaskRequest {
+			peer: peer.get_info().addr.clone(),
+			supplier: Arc::downgrade(peer),
+			sent_at,
+			expires_at,
+		});
+		Ok(true)
+	}
 }
 
 struct StateTaskRequest {
@@ -144,13 +177,7 @@ impl StateSync {
 	pub(super) fn clear_peer_requests(&self, peer: &PeerAddr) {
 		self.requested_root_hash.write().remove(peer);
 		for task in self.tasks.lock().iter_mut() {
-			if task
-				.request
-				.as_ref()
-				.is_some_and(|request| request.peer == *peer)
-			{
-				task.request = None;
-			}
+			task.requests.retain(|request| request.peer != *peer);
 		}
 	}
 
@@ -659,39 +686,18 @@ impl StateSync {
 			}
 		}
 
-		if root_hash_peers.is_empty() {
-			if other_hashes > 0 {
-				// No peers committed to the selected root remain available while
-				// alternatives exist, so treat the selected root's supporters as bad.
-				// This ban is intentionally conservative: rotating out those peers
-				// lets peer management connect replacements, which may form a more
-				// robust quorum for the next PIBD attempt.
-				self.ban_this_session(&session.root_hash, in_peers);
-				return Ok(SyncResponse::new(
-					SyncRequestResponses::Syncing,
-					Capabilities::PIBD_HIST,
-					"Banning this PIBD session. Seems like that was a fraud".into(),
-				));
-			} else {
-				let pending = self
-					.tasks
-					.lock()
-					.iter()
-					.filter(|task| task.request.is_some())
-					.count();
-				return Ok(SyncResponse::new(
-					if pending == 0 {
-						SyncRequestResponses::WaitingForPeers
-					} else {
-						SyncRequestResponses::Syncing
-					},
-					Capabilities::PIBD_HIST,
-					format!(
-						"Waiting for snapshot suppliers; {} requests pending",
-						pending
-					),
-				));
-			}
+		if root_hash_peers.is_empty() && other_hashes > 0 {
+			// No peers committed to the selected root remain available while
+			// alternatives exist, so treat the selected root's supporters as bad.
+			// This ban is intentionally conservative: rotating out those peers
+			// lets peer management connect replacements, which may form a more
+			// robust quorum for the next PIBD attempt.
+			self.ban_this_session(&session.root_hash, in_peers);
+			return Ok(SyncResponse::new(
+				SyncRequestResponses::Syncing,
+				Capabilities::PIBD_HIST,
+				"Banning this PIBD session. Seems like that was a fraud".into(),
+			));
 		}
 
 		self.send_requests(&root_hash_peers, &session, in_peers)
@@ -861,10 +867,12 @@ impl StateSync {
 			while index < tasks_queue.len() && tasks.len() < MAX_SEGMENTS_PER_BATCH {
 				let task = &tasks_queue[index];
 				let kind = &task.id.segment_type;
+				if blocked.contains(kind) {
+					index += 1;
+					continue;
+				}
 				if task.received.is_none() {
 					blocked.push(kind.clone());
-				}
-				if blocked.contains(kind) {
 					index += 1;
 					continue;
 				}
@@ -968,29 +976,27 @@ impl StateSync {
 		}
 		match result {
 			Ok(segment) => {
-				task.request = None;
+				let suppliers: Vec<_> = task
+					.requests
+					.drain(..)
+					.filter_map(|r| r.supplier.upgrade())
+					.collect();
 				sender.report_event(mwc_p2p::EventType::Success);
 				task.received = Some(ReceivedSegment {
 					segment,
 					peer: peer.clone(),
 					supplier: Arc::downgrade(sender),
 				});
+				// Reuse the freed slots without waiting for storage or the next sync tick.
+				self.assign_requests(&mut tasks_queue, &suppliers, *archive_header_hash)?;
 			}
 			Err(error) => {
-				if task
-					.request
-					.as_ref()
-					.is_some_and(|request| request.peer == *peer)
-				{
-					task.request = None;
-				}
+				task.requests.retain(|r| r.peer != *peer);
 				let message = format!("Invalid snapshot segment {:?} from {}: {}", id, peer, error);
 				info!("{}", message);
 				sender.report_event(mwc_p2p::EventType::Error(message));
 			}
 		}
-		// The existing sync loop applies and refills on its next tick. Peer
-		// readers can immediately receive the next response while storage runs.
 		Ok(())
 	}
 
@@ -1052,119 +1058,18 @@ impl StateSync {
 			self.ban_this_session(&session.root_hash, peers);
 			return Err(error);
 		}
-		let per_peer = self.pibd_params.get_segments_request_per_peer();
-		let mut counts = HashMap::<PeerAddr, usize>::new();
-		for request in tasks_queue.iter().filter_map(|task| task.request.as_ref()) {
-			*counts.entry(request.peer.clone()).or_default() += 1;
-		}
-		// Use the same zero-based latency offset as checkpoint headers. Unknown
-		// suppliers can start at the head until a response or timeout gives a sample.
-		let latencies: Vec<_> = suppliers
-			.iter()
-			.filter(|peer| peer.is_connected())
-			.map(|peer| {
-				(
-					peer,
-					peer.tracker()
-						.read()
-						.get_average_latency(RequestType::Sync)
-						.map(|latency| latency.as_millis().max(1)),
-				)
-			})
-			.collect();
-		let best_latency = latencies
-			.iter()
-			.filter_map(|(_, latency)| *latency)
-			.min()
-			.unwrap_or(1);
-		let last_index = tasks_queue.len().saturating_sub(1);
-		let candidates: Vec<_> = latencies
-			.into_iter()
-			.map(|(peer, latency)| {
-				let first_index = usize::try_from(
-					(latency.unwrap_or(best_latency) / best_latency).saturating_sub(1),
-				)
-				.unwrap_or(usize::MAX)
-				.min(last_index);
-				(peer, first_index)
-			})
-			.collect();
-		let max_first_index = candidates
-			.iter()
-			.filter(|(peer, _)| counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer)
-			.map(|(_, first_index)| *first_index)
-			.max();
-		// No available peer means there is no reason to scan the task queue.
-		if let Some(max_first_index) = max_first_index {
-			let mut rng = rand::rng();
-			for (index, task) in tasks_queue.iter_mut().enumerate() {
-				if task.request.is_some() || task.received.is_some() {
-					continue;
-				}
-				let Some(peer) = candidates
-					.iter()
-					.filter(|(peer, first_index)| {
-						index >= *first_index
-							&& peer.is_connected()
-							&& counts.get(&peer.get_info().addr).copied().unwrap_or(0) < per_peer
-					})
-					.map(|(peer, _)| *peer)
-					.choose(&mut rng)
-				else {
-					// Later tasks can admit slower suppliers only before this index.
-					if index >= max_first_index {
-						break;
-					}
-					continue;
-				};
-				let sent_at = Instant::now();
-				let timeout = peer.get_request_timeout(RequestType::Sync);
-				let expires_at = sent_at.checked_add(timeout).ok_or_else(|| {
-					mwc_chain::Error::Other("Snapshot request deadline overflow".into())
-				})?;
-				task.request = Some(StateTaskRequest {
-					peer: peer.get_info().addr.clone(),
-					supplier: Arc::downgrade(peer),
-					sent_at,
-					expires_at,
-				});
-				// Registration and sending share the task lock, so even an immediate
-				// response cannot arrive before its request is visible.
-				let result = match task.id.segment_type {
-					SegmentType::Bitmap => {
-						peer.send_bitmap_segment_request(session.archive_hash, task.id.identifier)
-					}
-					SegmentType::Output => {
-						peer.send_output_segment_request(session.archive_hash, task.id.identifier)
-					}
-					SegmentType::RangeProof => peer
-						.send_rangeproof_segment_request(session.archive_hash, task.id.identifier),
-					SegmentType::Kernel => {
-						peer.send_kernel_segment_request(session.archive_hash, task.id.identifier)
-					}
-				};
-				match result {
-					Ok(()) => *counts.entry(peer.get_info().addr.clone()).or_default() += 1,
-					Err(error) => {
-						task.request = None;
-						let message = format!(
-							"Failed to request snapshot segment {:?} from {}: {}",
-							task.id,
-							peer.get_info().addr,
-							error
-						);
-						info!("{}", message);
-						peer.report_event(mwc_p2p::EventType::NoResponse(message));
-					}
-				}
-			}
-		}
-		let pending = tasks_queue
-			.iter()
-			.filter(|task| task.request.is_some())
-			.count();
+		let pending = self.assign_requests(&mut tasks_queue, suppliers, session.archive_hash)?;
+		// Only the first remaining segment of each stream can advance its cursor.
+		let more_ready = SEGMENT_TYPES.iter().any(|kind| {
+			tasks_queue
+				.iter()
+				.find(|task| task.id.segment_type == *kind)
+				.is_some_and(|task| task.received.is_some())
+		});
 		Ok(SyncResponse::new(
-			if pending == 0 && suppliers.is_empty() {
+			if more_ready {
+				SyncRequestResponses::HasMoreToApply
+			} else if pending == 0 && suppliers.is_empty() {
 				SyncRequestResponses::WaitingForPeers
 			} else {
 				SyncRequestResponses::Syncing
@@ -1178,26 +1083,131 @@ impl StateSync {
 		))
 	}
 
+	fn assign_requests(
+		&self,
+		tasks_queue: &mut VecDeque<StateTask>,
+		suppliers: &[Arc<Peer>],
+		archive_hash: Hash,
+	) -> Result<usize, mwc_chain::Error> {
+		let max_per_peer = self.pibd_params.get_segments_request_per_peer();
+		let limit = self.pibd_params.get_segments_requests_limit();
+		let mut counts = HashMap::<PeerAddr, usize>::new();
+		let mut pending = 0;
+		for request in tasks_queue.iter().flat_map(|task| &task.requests) {
+			*counts.entry(request.peer.clone()).or_default() += 1;
+			pending += 1;
+		}
+		if pending >= limit || suppliers.is_empty() {
+			return Ok(pending);
+		}
+		// Use the same zero-based latency offset as checkpoint headers. Unknown
+		// suppliers can start at the head until a response or timeout gives a sample.
+		let latencies: Vec<_> = suppliers
+			.iter()
+			.filter(|peer| peer.is_connected())
+			.map(|peer| {
+				(
+					peer,
+					peer.tracker().read().get_average_latency(RequestType::Sync),
+				)
+			})
+			.collect();
+		let best_latency = latencies
+			.iter()
+			.filter_map(|(_, latency)| latency.map(|d| d.as_millis()))
+			.min()
+			.unwrap_or(1)
+			.max(1);
+		let last_index = tasks_queue.len().saturating_sub(1);
+		let mut candidates: Vec<_> = latencies
+			.into_iter()
+			.map(|(peer, latency)| {
+				let ratio = latency.map_or(1, |d| d.as_millis() / best_latency);
+				let first_index = usize::try_from(ratio.saturating_sub(1))
+					.unwrap_or(usize::MAX)
+					.min(last_index);
+				let per_peer = sync_utils::peer_request_limit(latency, max_per_peer);
+				(peer, first_index, per_peer)
+			})
+			.collect();
+		candidates.shuffle(&mut mwc_crates::rand::rng());
+		for (index, task) in tasks_queue.iter_mut().enumerate() {
+			if pending >= limit {
+				break;
+			}
+			if task.received.is_some() || !task.requests.is_empty() {
+				continue;
+			}
+			let Some((peer, _)) = candidates
+				.iter()
+				.filter(|(_, start, _)| index >= *start)
+				.filter_map(|(peer, _, per_peer)| {
+					let count = counts.get(&peer.get_info().addr).copied().unwrap_or(0);
+					(count < *per_peer).then_some((*peer, count))
+				})
+				.min_by_key(|(_, count)| *count)
+			else {
+				continue;
+			};
+			let count = counts.entry(peer.get_info().addr.clone()).or_default();
+			if task.send_request(peer, archive_hash)? {
+				*count += 1;
+				pending += 1;
+			} else {
+				*count = max_per_peer;
+			}
+		}
+
+		// Use spare slots for the earliest gaps once every segment has a supplier.
+		if pending < limit
+			&& tasks_queue
+				.iter()
+				.all(|task| task.received.is_some() || !task.requests.is_empty())
+		{
+			for (peer, _, per_peer) in candidates {
+				let addr = &peer.get_info().addr;
+				let count = counts.entry(addr.clone()).or_default();
+				while pending < limit && *count < per_peer {
+					let Some(task) = tasks_queue
+						.iter_mut()
+						.filter(|task| task.received.is_none())
+						.filter(|task| task.requests.len() < MAX_PIBD_REQUESTS_PER_TASK)
+						.filter(|task| !task.requests.iter().any(|r| r.peer == *addr))
+						.min_by_key(|task| task.requests.len())
+					else {
+						break;
+					};
+					if !task.send_request(peer, archive_hash)? {
+						break;
+					}
+					*count += 1;
+					pending += 1;
+				}
+			}
+		}
+		Ok(pending)
+	}
+
 	// Callers hold the task mutex so expiration stays atomic with response receipt.
 	fn expire_requests(tasks: &mut VecDeque<StateTask>, now: Instant) {
 		for task in tasks.iter_mut() {
-			if let Some(request) = &task.request {
+			task.requests.retain(|request| {
 				if !sync_utils::request_peer_is_connected(&request.supplier) {
-					task.request = None;
-					continue;
+					return false;
 				}
-				if now >= request.expires_at {
-					if let Some(supplier) = request.supplier.upgrade() {
-						supplier.record_response_timeout(RequestType::Sync);
-						supplier.report_event(mwc_p2p::EventType::NoResponse(format!(
-							"Snapshot segment {:?} timed out after {:?}",
-							task.id,
-							now.saturating_duration_since(request.sent_at)
-						)));
-					}
-					task.request = None;
+				if now < request.expires_at {
+					return true;
 				}
-			}
+				if let Some(supplier) = request.supplier.upgrade() {
+					supplier.record_response_timeout(RequestType::Sync);
+					supplier.report_event(mwc_p2p::EventType::NoResponse(format!(
+						"Snapshot segment {:?} timed out after {:?}",
+						task.id,
+						now.saturating_duration_since(request.sent_at)
+					)));
+				}
+				false
+			});
 		}
 	}
 
@@ -1207,7 +1217,7 @@ impl StateSync {
 		desegmenter: &Desegmenter,
 		params: &PibdParams,
 	) -> Result<(), mwc_chain::Error> {
-		let limit = params.get_segments_requests_limit();
+		let limit = params.get_segments_buffer_len();
 		if tasks.len() >= limit {
 			return Ok(()); // A smaller limit stops refilling; existing tasks finish normally.
 		}
@@ -1218,16 +1228,12 @@ impl StateSync {
 				.iter()
 				.filter(|task| &task.id.segment_type == kind)
 				.count();
-			let window = if *kind == SegmentType::Bitmap {
-				params.get_bitmaps_buffer_len()
+			let count = if *kind == SegmentType::Bitmap {
+				available.min(params.get_bitmaps_buffer_len().saturating_sub(queued))
 			} else {
-				params.get_segments_buffer_len()
+				available
 			};
-			next.push(
-				desegmenter
-					.next_segments(kind, queued, available.min(window.saturating_sub(queued)))?
-					.into_iter(),
-			);
+			next.push(desegmenter.next_segments(kind, queued, count)?.into_iter());
 		}
 		// Interleave independent streams so a missing segment of one type cannot
 		// consume the entire window and prevent another type from progressing.
@@ -1240,7 +1246,7 @@ impl StateSync {
 				if let Some(id) = stream.next() {
 					tasks.push_back(StateTask {
 						id,
-						request: None,
+						requests: Vec::new(),
 						received: None,
 					});
 					added = true;
@@ -1413,7 +1419,8 @@ mod task_tests {
 				.unwrap()
 				.bitmap_root()
 				.unwrap();
-			let sync = StateSync::new(chain);
+			let mut sync = StateSync::new(chain);
+			sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 			*sync.target_archive_hash.write() = genesis.hash(0).unwrap();
 			*sync.desegmenter.write() =
 				Some(Arc::new(sync.chain.init_desegmenter(0, root).unwrap()));
@@ -1528,7 +1535,7 @@ mod task_tests {
 			.tasks
 			.lock()
 			.iter()
-			.all(|task| task.request.is_none()));
+			.all(|task| task.requests.is_empty()));
 		assert_eq!(
 			f.sync.responded_root_hash.read()[&peer.get_info().addr],
 			commitment
@@ -1554,7 +1561,7 @@ mod task_tests {
 			.tasks
 			.lock()
 			.iter()
-			.all(|task| task.request.is_none()));
+			.all(|task| task.requests.is_empty()));
 		f.peers.apply_tracker_cleanup();
 		assert!(!f.peers.is_banned(&peer.get_info().addr).unwrap());
 		assert_eq!(
@@ -1619,6 +1626,173 @@ mod task_tests {
 	}
 
 	#[test]
+	fn segment_response_refills_existing_tasks_while_the_writer_is_busy() {
+		let mut f = StateSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(1));
+		let (peer, messages) = f.peer(1);
+		let session = f.sync.live_desegmenter().unwrap();
+		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
+		f.poll();
+		let id = f.sync.tasks.lock()[0].id.identifier;
+		f.sync
+			.receive_bitmap_segment(
+				&peer,
+				&session.archive_hash,
+				segmenter.bitmap_segment(id).unwrap(),
+			)
+			.unwrap();
+		f.poll();
+		assert_eq!(messages.try_iter().count(), 3); // bitmap, output and range proof
+		let proof_id = {
+			let tasks = f.sync.tasks.lock();
+			assert_eq!(tasks[1].id.segment_type, SegmentType::RangeProof);
+			assert!(tasks[2].requests.is_empty());
+			tasks[1].id.identifier
+		};
+		{
+			let _applying = f.sync.apply_lock.lock();
+			f.sync
+				.receive_rangeproof_segment(
+					&peer,
+					&session.archive_hash,
+					segmenter.rangeproof_segment(proof_id).unwrap(),
+				)
+				.unwrap();
+			assert_eq!(messages.try_iter().count(), 1);
+			let tasks = f.sync.tasks.lock();
+			assert!(tasks[1].received.is_some());
+			assert_eq!(tasks[2].requests[0].peer, peer.get_info().addr);
+		}
+		// A missing output does not block an independent proof batch.
+		let response = f
+			.sync
+			.send_requests(&[peer.clone()], &session, &f.peers)
+			.unwrap();
+		assert_eq!(response.response, SyncRequestResponses::HasMoreToApply);
+		f.poll();
+		let response = f.sync.send_requests(&[peer], &session, &f.peers).unwrap();
+		assert_eq!(response.response, SyncRequestResponses::Syncing);
+	}
+
+	#[test]
+	fn segment_timeout_and_reconnect_only_release_the_affected_supplier() {
+		let f = StateSyncFixture::new();
+		let (a, a_messages) = f.peer(1);
+		let (b, b_messages) = f.peer(2);
+		f.poll();
+		let a_addr = &a.get_info().addr;
+		let b_addr = &b.get_info().addr;
+		{
+			let mut tasks = f.sync.tasks.lock();
+			let now = Instant::now();
+			tasks[0]
+				.requests
+				.iter_mut()
+				.find(|r| &r.peer == a_addr)
+				.unwrap()
+				.expires_at = now;
+			StateSync::expire_requests(&mut tasks, now);
+			assert_eq!(tasks[0].requests.len(), 1);
+			assert_eq!(&tasks[0].requests[0].peer, b_addr);
+		}
+		f.poll();
+		assert_eq!(a_messages.try_iter().count(), 2);
+		assert_eq!(b_messages.try_iter().count(), 1);
+		f.sync.clear_peer_requests(b_addr);
+		let tasks = f.sync.tasks.lock();
+		assert_eq!(tasks[0].requests.len(), 1);
+		assert_eq!(&tasks[0].requests[0].peer, a_addr);
+	}
+
+	#[test]
+	fn segment_window_prefers_distinct_tasks_and_bounds_all_requests() {
+		let mut f = StateSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(1));
+		let limit = f.sync.pibd_params.get_segments_requests_limit();
+		let window = f.sync.pibd_params.get_segments_buffer_len();
+		let per_peer = f.sync.pibd_params.get_segments_request_per_peer();
+		let (peers, _messages): (Vec<_>, Vec<_>) = (1..=limit.div_ceil(per_peer) + 1)
+			.map(|id| f.peer(id as u8))
+			.unzip();
+		let archive_hash = *f.sync.target_archive_hash.read();
+		let mut tasks: VecDeque<_> = (0..window)
+			.map(|idx| StateTask {
+				id: SegmentTypeIdentifier::new(
+					SegmentType::Kernel,
+					SegmentIdentifier::new(11, idx as u64),
+				),
+				requests: Vec::new(),
+				received: None,
+			})
+			.collect();
+		assert!(window > limit);
+		let assign = |tasks: &mut VecDeque<StateTask>| {
+			f.sync.assign_requests(tasks, &peers, archive_hash).unwrap()
+		};
+		assert_eq!(assign(&mut tasks), limit);
+		assert!(tasks
+			.iter()
+			.take(limit)
+			.all(|task| task.requests.len() == 1));
+		assert!(tasks
+			.iter()
+			.skip(limit)
+			.all(|task| task.requests.is_empty()));
+		// Only one more slot is available. Back up the earliest remaining gap.
+		tasks.truncate(limit - 1);
+		assert_eq!(assign(&mut tasks), limit);
+		assert_eq!(tasks[0].requests.len(), 2);
+		assert_ne!(tasks[0].requests[0].peer, tasks[0].requests[1].peer);
+		assert_eq!(assign(&mut tasks), limit);
+		assert_eq!(
+			tasks.iter().map(|task| task.requests.len()).sum::<usize>(),
+			limit
+		);
+
+		tasks.truncate(1);
+		assert_eq!(assign(&mut tasks), 3);
+		assert_eq!(assign(&mut tasks), 3);
+		let now = Instant::now();
+		tasks[0].requests[0].expires_at = now;
+		StateSync::expire_requests(&mut tasks, now);
+		assert_eq!(tasks[0].requests.len(), 2);
+		assert_eq!(assign(&mut tasks), 3);
+		let suppliers: HashSet<_> = tasks[0].requests.iter().map(|r| &r.peer).collect();
+		assert_eq!(suppliers.len(), 3);
+	}
+
+	#[test]
+	fn segment_backups_share_the_peers_latency_limit() {
+		let mut f = StateSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
+		let (fast, fast_messages) = f.peer(1);
+		let (slow, slow_messages) = f.peer(2);
+		fast.tracker().write().add_latency(200, RequestType::Sync);
+		slow.tracker().write().add_latency(1000, RequestType::Sync);
+		let archive = *f.sync.target_archive_hash.read();
+		let mut tasks: VecDeque<_> = (0..5)
+			.map(|idx| StateTask {
+				id: SegmentTypeIdentifier::new(
+					SegmentType::Kernel,
+					SegmentIdentifier::new(11, idx),
+				),
+				requests: Vec::new(),
+				received: None,
+			})
+			.collect();
+		let peers = [fast, slow];
+		// The slow peer gets the last segment and can back up only two others.
+		for _ in 0..2 {
+			assert_eq!(
+				f.sync.assign_requests(&mut tasks, &peers, archive).unwrap(),
+				8
+			);
+		}
+		assert_eq!(fast_messages.len(), 5);
+		assert_eq!(slow_messages.len(), 3);
+	}
+
+	#[test]
 	fn segments_apply_independently_and_duplicate_responses_are_ignored() {
 		let f = StateSyncFixture::new();
 		let (first, first_messages) = f.peer(1);
@@ -1631,18 +1805,13 @@ mod task_tests {
 		f.sync
 			.send_requests(&suppliers, &session, &f.peers)
 			.unwrap();
-		assert_eq!(
-			first_messages.try_iter().count() + second_messages.try_iter().count(),
-			1
-		);
+		assert_eq!(first_messages.try_iter().count(), 1);
+		assert_eq!(second_messages.try_iter().count(), 1);
 		let (bitmap_id, requested_peer) = {
 			let tasks_queue = f.sync.tasks.lock();
 			assert_eq!(tasks_queue.len(), 1);
 			let task = &tasks_queue[0];
-			(
-				task.id.identifier,
-				task.request.as_ref().unwrap().peer.clone(),
-			)
+			(task.id.identifier, task.requests[0].peer.clone())
 		};
 		let supplier = if first.get_info().addr == requested_peer {
 			&second
@@ -1652,24 +1821,29 @@ mod task_tests {
 		let segmenter = f.source.segmenter(PibdArchive::Current).unwrap();
 		let bitmap = segmenter.bitmap_segment(bitmap_id).unwrap();
 
-		// Another committed peer can fulfill the task. Responses only buffer;
-		// the next tick applies the bitmap and requests the other three streams.
+		// The backup wins. A late response from the first supplier is ignored.
 		f.sync
 			.receive_bitmap_segment(&supplier, &session.archive_hash, bitmap.clone())
 			.unwrap();
+		let late = f.peers.get_connected_peer(&requested_peer).unwrap();
 		f.sync
-			.receive_bitmap_segment(&supplier, &session.archive_hash, bitmap)
+			.receive_bitmap_segment(&late, &session.archive_hash, bitmap)
 			.unwrap();
+		{
+			let tasks = f.sync.tasks.lock();
+			assert!(tasks[0].requests.is_empty());
+			assert_eq!(
+				tasks[0].received.as_ref().unwrap().peer,
+				supplier.get_info().addr
+			);
+		}
 		assert_eq!(
 			first_messages.try_iter().count() + second_messages.try_iter().count(),
 			0
 		);
-		assert!(f.sync.tasks.lock()[0].received.is_some());
 		f.poll();
-		assert_eq!(
-			first_messages.try_iter().count() + second_messages.try_iter().count(),
-			3
-		);
+		assert_eq!(first_messages.try_iter().count(), 3);
+		assert_eq!(second_messages.try_iter().count(), 3);
 		let ids: Vec<_> = f
 			.sync
 			.tasks
@@ -1769,7 +1943,7 @@ mod task_tests {
 			first_messages.try_iter().count()
 				+ second_messages.try_iter().count()
 				+ third_messages.try_iter().count(),
-			4
+			10 // one bitmap and three stream requests per peer
 		);
 		let ids: Vec<_> = f
 			.sync
@@ -1853,7 +2027,7 @@ mod task_tests {
 						tasks_queue.len() == 2
 							&& tasks_queue
 								.iter()
-								.all(|task| task.received.is_some() && task.request.is_none())
+								.all(|task| task.received.is_some() && task.requests.is_empty())
 					})
 				});
 
@@ -1954,7 +2128,7 @@ mod task_tests {
 			let mut tasks_queue = f.sync.tasks.lock();
 			let task = &mut tasks_queue[2];
 			task.id.identifier = wrong_id;
-			task.request = None;
+			task.requests.clear();
 			task.received = Some(ReceivedSegment {
 				segment,
 				peer: peer.get_info().addr.clone(),
@@ -1970,12 +2144,12 @@ mod task_tests {
 			assert_eq!(tasks_queue.len(), 3);
 			for (index, (task, id)) in tasks_queue.iter().zip(&ids).take(2).enumerate() {
 				assert_eq!(&task.id, id);
-				assert_eq!(task.request.is_some(), index == 1);
+				assert_eq!(!task.requests.is_empty(), index == 1);
 				assert_eq!(task.received.is_some(), index == 0);
 			}
 			let restored = &tasks_queue[2];
 			assert_eq!(restored.id.identifier, wrong_id);
-			assert!(restored.request.is_none());
+			assert!(restored.requests.is_empty());
 			assert_eq!(
 				restored.received.as_ref().unwrap().peer,
 				peer.get_info().addr
@@ -2149,7 +2323,7 @@ mod task_tests {
 			.unwrap();
 		{
 			let mut tasks_queue = f.sync.tasks.lock();
-			tasks_queue[0].request = None;
+			tasks_queue[0].requests.clear();
 			tasks_queue[0].received = Some(ReceivedSegment {
 				segment,
 				peer: peer.get_info().addr.clone(),
@@ -2176,7 +2350,8 @@ mod task_tests {
 
 	#[test]
 	fn scheduler_reserves_front_tasks_for_fast_peers_and_scans_to_slower_peers() {
-		let f = StateSyncFixture::new();
+		let mut f = StateSyncFixture::new();
+		f.sync.pibd_params = Arc::new(PibdParams::with_cpu_count_for_test(4));
 		let (fast, fast_messages) = f.peer(1);
 		let (slow, slow_messages) = f.peer(2);
 		let (disconnected, disconnected_messages) = f.peer(3);
@@ -2196,7 +2371,7 @@ mod task_tests {
 			.add_latency_duration(RequestType::Sync, Duration::from_millis(1));
 		disconnected.stop();
 		let session = f.sync.live_desegmenter().unwrap();
-		let task_limit = f.sync.pibd_params.get_segments_requests_limit();
+		let task_limit = f.sync.pibd_params.get_segments_buffer_len();
 		assert!(task_limit > slow_index + per_peer);
 		// Preload an interleaved scheduling window; these tests only send requests.
 		*f.sync.tasks.lock() = (0..task_limit)
@@ -2205,7 +2380,7 @@ mod task_tests {
 					SEGMENT_TYPES[index % SEGMENT_TYPES.len()].clone(),
 					SegmentIdentifier::new(0, (index / SEGMENT_TYPES.len()) as u64),
 				),
-				request: None,
+				requests: Vec::new(),
 				received: None,
 			})
 			.collect();
@@ -2216,30 +2391,30 @@ mod task_tests {
 			.tasks
 			.lock()
 			.iter()
-			.all(|task| task.request.is_none()));
+			.all(|task| task.requests.is_empty()));
 		let suppliers = [fast.clone(), slow.clone(), disconnected];
 		f.sync
 			.send_requests(&suppliers, &session, &f.peers)
 			.unwrap();
 		assert_eq!(fast_messages.try_iter().count(), per_peer);
-		assert_eq!(slow_messages.try_iter().count(), per_peer);
+		assert_eq!(slow_messages.try_iter().count(), 3);
 		assert_eq!(disconnected_messages.try_iter().count(), 0);
 		let before: Vec<_> = {
 			let tasks_queue = f.sync.tasks.lock();
 			for (index, task) in tasks_queue.iter().enumerate() {
 				if index < per_peer {
-					assert_eq!(task.request.as_ref().unwrap().peer, fast.get_info().addr);
-				} else if (slow_index..slow_index + per_peer).contains(&index) {
-					assert_eq!(task.request.as_ref().unwrap().peer, slow.get_info().addr);
+					assert_eq!(task.requests[0].peer, fast.get_info().addr);
+				} else if (slow_index..slow_index + 3).contains(&index) {
+					assert_eq!(task.requests[0].peer, slow.get_info().addr);
 				} else {
-					assert!(task.request.is_none());
+					assert!(task.requests.is_empty());
 				}
 			}
 			tasks_queue
 				.iter()
 				.map(|task| {
-					task.request
-						.as_ref()
+					task.requests
+						.first()
 						.map(|request| (request.peer.clone(), request.expires_at))
 				})
 				.collect()
@@ -2258,8 +2433,8 @@ mod task_tests {
 			.lock()
 			.iter()
 			.map(|task| {
-				task.request
-					.as_ref()
+				task.requests
+					.first()
 					.map(|request| (request.peer.clone(), request.expires_at))
 			})
 			.collect();
@@ -2273,7 +2448,7 @@ mod task_tests {
 		}
 		{
 			let mut tasks_queue = f.sync.tasks.lock();
-			let request = tasks_queue[slow_index].request.as_mut().unwrap();
+			let request = &mut tasks_queue[slow_index].requests[0];
 			request.expires_at = request.sent_at;
 			let deadline = request.expires_at;
 			StateSync::expire_requests(&mut tasks_queue, deadline);
@@ -2289,8 +2464,8 @@ mod task_tests {
 				.lock()
 				.back()
 				.unwrap()
-				.request
-				.as_ref()
+				.requests
+				.first()
 				.unwrap()
 				.peer,
 			slow.get_info().addr,
@@ -2326,7 +2501,7 @@ mod task_tests {
 				.unwrap();
 			assert_eq!(messages.try_iter().count(), 1);
 			let mut tasks_queue = f.sync.tasks.lock();
-			let request = tasks_queue[0].request.take().unwrap();
+			let request = tasks_queue[0].requests.pop().unwrap();
 			assert_eq!(request.peer, peer.get_info().addr);
 			assert_eq!(request.expires_at - request.sent_at, timeout);
 		}
@@ -2344,19 +2519,19 @@ mod task_tests {
 			assert_eq!(messages.try_iter().count(), 1);
 			let mut tasks_queue = f.sync.tasks.lock();
 			assert_eq!(tasks_queue.len(), 1);
-			let deadline = tasks_queue[0].request.as_ref().unwrap().expires_at;
+			let deadline = tasks_queue[0].requests.first().unwrap().expires_at;
 
 			// A task remains assigned until its deadline. After expiration it stays
 			// in the job for retry, and another expiration pass must not fine twice.
 			StateSync::expire_requests(&mut tasks_queue, deadline - Duration::from_millis(1));
-			assert!(tasks_queue[0].request.is_some());
+			assert!(!tasks_queue[0].requests.is_empty());
 			f.peers
 				.elapse_no_response_merge_interval(&peer.get_info().addr);
 			StateSync::expire_requests(&mut tasks_queue, deadline);
 			f.peers
 				.elapse_no_response_merge_interval(&peer.get_info().addr);
 			StateSync::expire_requests(&mut tasks_queue, deadline);
-			assert!(tasks_queue[0].request.is_none());
+			assert!(tasks_queue[0].requests.is_empty());
 			drop(tasks_queue);
 			f.peers.apply_tracker_cleanup();
 			assert!(f.peers.get_banned_peers().is_empty());
@@ -2393,7 +2568,7 @@ mod task_tests {
 			)
 			.unwrap();
 		assert_eq!(f.sync.tasks.lock()[0].id.identifier, id);
-		assert!(f.sync.tasks.lock()[0].request.is_some());
+		assert!(!f.sync.tasks.lock()[0].requests.is_empty());
 
 		// Reset removes the job. Late responses for that session are ignored,
 		// without recreating tasks or counting as invalid responses from its peer.

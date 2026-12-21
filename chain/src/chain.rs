@@ -23,8 +23,8 @@ use crate::store;
 use crate::txhashset;
 use crate::txhashset::{Desegmenter, HeaderPMMR, Segmenter, TxHashSet, TxHashSetTrees};
 use crate::types::{
-	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, KernelPos, NodeSyncStatus, Options,
-	PibdResetMode, Tip, HEADERS_PER_BATCH,
+	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, NodeSyncStatus, Options, PibdResetMode,
+	Tip, HEADERS_PER_BATCH,
 };
 use crate::{
 	store::Batch,
@@ -4241,7 +4241,7 @@ fn setup_head(
 					stop_state.as_deref(),
 				)?;
 			}
-			let mut boundaries = kernel_sizes.into_iter().enumerate().peekable();
+			let mut kernel_pos = txhashset::kernel_pos_lookup(kernel_sizes);
 			let sums = extension.validate_with_kernel_check(
 				&genesis.header,
 				true,
@@ -4253,23 +4253,11 @@ fn setup_head(
 					if rebuild_kernel_index {
 						return Ok(());
 					}
-					while boundaries.peek().is_some_and(|(_, size)| *size < pos) {
-						boundaries.next();
-					}
-					let &(height, _) = boundaries.peek().ok_or_else(|| {
-						Error::InvalidPersistedChainState(format!(
-							"kernel position {} exceeds body HEAD",
-							pos
-						))
-					})?;
-					let expected = KernelPos {
-						pos,
-						height: height as u64,
-					};
+					let expected = kernel_pos(pos)?;
 					if !batch.kernel_pos_matches(excess, expected)? {
 						warn!(
 							"Invalid kernel index entry at position {} height {}, rebuilding",
-							pos, height
+							pos, expected.height
 						);
 						rebuild_kernel_index = true;
 					}
@@ -4569,6 +4557,15 @@ mod tests {
 		let hash = header.hash(0).unwrap();
 		let output = chain.get_block_for_header(&header).unwrap().outputs()[0].commitment();
 		let expected_pos = chain.store.get_output_pos_height(&output).unwrap().unwrap();
+		let kernel_index = |batch: &Batch<'_>| {
+			batch
+				.db
+				.rows(mwc_store::Table::KERNEL_POS, &[])
+				.unwrap()
+				.collect::<Result<Vec<_>, _>>()
+				.unwrap()
+		};
+		let expected_kernels = kernel_index(&chain.store.batch_read().unwrap());
 		let bitmap = txhashset::extending_with_rollback(
 			0,
 			&mut chain.header_pmmr.write(),
@@ -4636,6 +4633,29 @@ mod tests {
 		}
 		assert!(session.is_complete());
 		session.check_update_leaf_set_state().unwrap();
+
+		// Fail after the kernel sums pass. A retry must still see the original index.
+		let batch = chain.store.batch_write().unwrap();
+		let original_kernels = kernel_index(&batch);
+		batch
+			.save_output_pos_height(&output, CommitPos { pos: 0, height: 0 })
+			.unwrap();
+		batch.commit().unwrap();
+		let status = Arc::new(NodeSyncStatus::new(false));
+		assert!(session
+			.validate_complete_state(status.clone(), Arc::new(StopState::new()))
+			.is_err());
+		assert!(matches!(
+			status.get_status(),
+			crate::SyncStatus::TxHashsetOutputPosIndexBuild { .. }
+		));
+		let batch = chain.store.batch_write().unwrap();
+		assert_eq!(kernel_index(&batch), original_kernels);
+		assert!(batch.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		assert_eq!(batch.head().unwrap().height, 0);
+		batch.delete_output_pos_height(&output).unwrap();
+		batch.commit().unwrap();
+
 		let old = chain.store.batch_read().unwrap();
 		session
 			.validate_complete_state(
@@ -4646,10 +4666,12 @@ mod tests {
 		assert!(!session.is_current());
 		assert_eq!(old.head().unwrap().height, 0);
 		assert!(old.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
+		assert_eq!(kernel_index(&old), original_kernels);
 		let active = chain.store.batch_read().unwrap();
 		assert!(!active.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
 		assert!(!active.block_exists(&hash).unwrap());
 		assert_eq!(active.head().unwrap().last_block_h, hash);
+		assert_eq!(kernel_index(&active), expected_kernels);
 		assert_eq!(
 			active.kernel_pos_count().unwrap(),
 			header.kernel_mmr_count().unwrap()
@@ -6147,12 +6169,14 @@ mod tests {
 	#[test]
 	fn segmenter_snapshot_allows_block_commit_across_archive_boundary() {
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
-		let chain = mine_chain(dir.path().to_str().unwrap(), 31);
+		let archive_height = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL;
+		let boundary = u64::from(global::TESTING_STATE_SYNC_THRESHOLD) + archive_height;
+		let chain = mine_chain(dir.path().to_str().unwrap(), boundary + 1);
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let next = chain
 			.get_block_for_header(&chain.head_header().unwrap())
 			.unwrap();
-		let parent = chain.get_header_by_height(29).unwrap();
+		let parent = chain.get_header_by_height(boundary - 1).unwrap();
 		chain
 			.reset_chain_head(&secp, &parent, ChainHeadReset::Both)
 			.unwrap();
@@ -6178,10 +6202,13 @@ mod tests {
 			chain
 				.process_block(&mut secp, next, Options::SKIP_POW, HashSet::new())
 				.unwrap();
-			assert_eq!(chain.head().unwrap().height, 30);
+			assert_eq!(chain.head().unwrap().height, boundary);
 			let _ = done.send(());
 			let segmenter = reader.join().unwrap();
-			assert_eq!(segmenter.header(), &chain.get_header_by_height(10).unwrap());
+			assert_eq!(
+				segmenter.header(),
+				&chain.get_header_by_height(archive_height).unwrap()
+			);
 			assert!(segmenter.is_current());
 		});
 	}

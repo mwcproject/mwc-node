@@ -42,12 +42,15 @@ const HEADERS_BUFFER_LEN: [usize; 4] = [50, 100, 250, 400];
 const BITMAPS_BUFFER_LEN: [usize; 4] = [10, 20, 30, 40];
 
 // segment size are from around 30-40 kB. Then double for every level
-const SEGMENTS_BUFFER_LEN: [usize; 4] = [30, 40, 50, 60];
+const SEGMENTS_BUFFER_LEN: [usize; 4] = [40, 60, 80, 120];
 
 // One block can be up to 1.5Mb in size. We still need some to run the node
 const BLOCKS_BUFFER_LEN: [usize; 4] = [15, 50, 125, 250];
 
 const SEGMENTS_REQUEST_LIMIT: [usize; 4] = [20, 30, 40, 40];
+
+/// Maximum active requests for one PIBD header batch or state segment.
+pub const MAX_PIBD_REQUESTS_PER_TASK: usize = 3;
 
 /// How long the state sync should wait after requesting a segment from a peer before
 /// deciding the segment isn't going to arrive. The syncer will then re-request the segment

@@ -14,7 +14,9 @@
 
 //! Each peer supplies one header batch and its bodies before continuing on the same branch.
 
-use crate::mwc::sync::sync_utils::{get_locator_heights, SyncRequestResponses, SyncResponse};
+use crate::mwc::sync::sync_utils::{
+	get_locator_heights, peer_request_limit, SyncRequestResponses, SyncResponse,
+};
 use mwc_chain::{pibd_params, Chain, Error, NodeSyncStatus, Options, SyncStatus, Tip};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader};
@@ -483,7 +485,11 @@ impl PeerSync {
 		received: &HashSet<Hash>,
 	) -> Result<bool, Error> {
 		let info = peer.get_info();
-		let limit = self.chain.get_pibd_params().get_blocks_request_per_peer();
+		let latency = peer.tracker().read().get_average_latency(RequestType::Run);
+		let limit = peer_request_limit(
+			latency,
+			self.chain.get_pibd_params().get_blocks_request_per_peer(),
+		);
 		let mut pending = task
 			.blocks
 			.iter()
@@ -777,7 +783,7 @@ fn block_requests_respect_each_peers_queue_window_on_both_passes() {
 		blocks: VecDeque::new(),
 		delay_expired: None,
 	};
-	for height in 81..=83 {
+	for height in 81..=90 {
 		let mut header = BlockHeader::default(0);
 		header.height = height;
 		header.pow.proof.nonces[0] = height;
@@ -811,4 +817,22 @@ fn block_requests_respect_each_peers_queue_window_on_both_passes() {
 		.unwrap();
 	assert!(task.blocks[1].request.is_some());
 	assert_eq!(messages.len(), 3);
+
+	// Widen the window. The two outstanding requests still count against the peer's quota.
+	let cap = sync.chain.get_pibd_params().get_blocks_request_per_peer();
+	for (latency_ms, expected) in [(1200, 3), (200, 6), (1200, 6)] {
+		for _ in 0..7 {
+			peer.tracker()
+				.write()
+				.add_latency_duration(RequestType::Run, Duration::from_millis(latency_ms));
+		}
+		sync.request_blocks(&mut task, &peer, 9, &mut requested, &received)
+			.unwrap();
+		// A lower quota stops new sends without cancelling pending blocks.
+		assert_eq!(messages.len(), 1 + expected.min(cap));
+		assert_eq!(
+			task.blocks.iter().filter(|b| b.request.is_some()).count(),
+			expected.min(cap)
+		);
+	}
 }

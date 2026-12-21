@@ -55,6 +55,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -66,6 +67,26 @@ const INDEX_REBUILD_LOG_INTERVAL_SECS: u64 = 1;
 const PERSISTED_ANCESTRY_LOG_INTERVAL_SECS: u64 = 5;
 const KERNEL_SUM_PROGRESS_LOG_INTERVAL_SECS: u64 = 5;
 const OUTPUT_POS_VALIDATION_PROGRESS_LOG_INTERVAL_SECS: u64 = 5;
+
+fn validation_progress(
+	status: Option<&NodeSyncStatus>,
+	stage: TxHashsetStateValidationStage,
+	total: u64,
+) -> impl Fn(u64) -> Result<(), Error> + '_ {
+	let throttle = SyncStatusUpdateThrottle::new();
+	move |current| {
+		if let Some(status) = status {
+			if throttle.should_update(current == 0 || current == total) {
+				status.update_status(SyncStatus::TxHashsetStateValidation {
+					stage,
+					current: current.min(total),
+					total: total.max(1),
+				})?;
+			}
+		}
+		Ok(())
+	}
+}
 
 /// Authenticate cached spent-output positions against the persisted block body
 /// and the raw output/rangeproof PMMR data. The output and rangeproof roots do
@@ -380,6 +401,23 @@ fn read_leaves_in_order<T: Send>(
 			Err(e) => Some(Err(e)),
 		}
 	})
+}
+
+/// Resolve ascending, one-based PMMR positions against kernel sizes starting at genesis.
+pub(crate) fn kernel_pos_lookup(sizes: Vec<u64>) -> impl FnMut(u64) -> Result<KernelPos, Error> {
+	let mut boundaries = sizes.into_iter().enumerate().peekable();
+	move |pos| {
+		while boundaries.peek().is_some_and(|(_, size)| *size < pos) {
+			boundaries.next();
+		}
+		let &(height, _) = boundaries.peek().ok_or_else(|| {
+			Error::InvalidPersistedChainState(format!("kernel position {} exceeds body HEAD", pos))
+		})?;
+		Ok(KernelPos {
+			pos,
+			height: height as u64,
+		})
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -1443,6 +1481,27 @@ impl<'tx> TxHashSetTrees<'tx> {
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
+		self.verify_kernel_pos_index_with_sizes(
+			from_header,
+			to_header,
+			header_pmmr,
+			batch,
+			status,
+			stop_state,
+			|_| {},
+		)
+	}
+
+	pub(super) fn verify_kernel_pos_index_with_sizes(
+		&self,
+		from_header: &BlockHeader,
+		to_header: &BlockHeader,
+		header_pmmr: &HeaderPMMR<'_>,
+		batch: &Batch<'_>,
+		status: Option<Arc<NodeSyncStatus>>,
+		stop_state: Option<Arc<StopState>>,
+		mut record_size: impl FnMut(u64),
+	) -> Result<(), Error> {
 		let context_id = self.commit_index.get_context_id();
 		let load_pmmr_header = |height: u64| -> Result<(Hash, BlockHeader), Error> {
 			let pmmr_hash = header_pmmr.get_header_hash_by_height(height)?;
@@ -1513,6 +1572,13 @@ impl<'tx> TxHashSetTrees<'tx> {
 		// NRD index, including kernel-free spans the boundary callback skips.
 		let mut ancestry_hash = pmmr_from_hash;
 		let mut ancestry_header = persisted_from.clone();
+		let progress = validation_progress(
+			status.as_deref(),
+			TxHashsetStateValidationStage::ValidateKernelHeaders,
+			persisted_to.height - persisted_from.height,
+		);
+		progress(0)?;
+		record_size(ancestry_header.kernel_mmr_size);
 		while ancestry_header.height < persisted_to.height {
 			Self::check_stop_state(&stop_state)?;
 			let next_height = ancestry_header.height.checked_add(1).ok_or_else(|| {
@@ -1543,6 +1609,8 @@ impl<'tx> TxHashSetTrees<'tx> {
 					ancestry_header.height
 				)));
 			}
+			record_size(next_header.kernel_mmr_size);
+			progress(next_height - persisted_from.height)?;
 			ancestry_hash = next_hash;
 			ancestry_header = next_header;
 		}
@@ -1558,7 +1626,7 @@ impl<'tx> TxHashSetTrees<'tx> {
 			&persisted_to,
 			prev_size,
 			batch,
-			status,
+			status.clone(),
 			stop_state,
 			false,
 			|height| {
@@ -1843,9 +1911,16 @@ impl<'tx> TxHashSetTrees<'tx> {
 
 		let mut output_ranges = Vec::new();
 		let mut current = batch.head_header()?;
+		let head_height = current.height;
+		let progress = validation_progress(
+			status.as_deref(),
+			TxHashsetStateValidationStage::MapOutputHeights,
+			head_height,
+		);
 		let context_id = batch.get_context_id();
 		let mut visited = HashSet::new();
 		loop {
+			progress(head_height - current.height)?;
 			let prev_header = if current.height == 0 {
 				None
 			} else {
@@ -1882,6 +1957,13 @@ impl<'tx> TxHashSetTrees<'tx> {
 			}
 		}
 		output_ranges.reverse();
+		Self::update_output_pos_index_build_status(
+			&status,
+			&status_throttle,
+			0,
+			total_utxos,
+			true,
+		)?;
 
 		info!(
 			"init_output_pos_index: streaming height mapping for {} utxos across {} output ranges",
@@ -3873,8 +3955,23 @@ impl<'a> Extension<'a> {
 		}
 	}
 
-	fn validate_mmrs_in_batch(&self) -> Result<(), Error> {
+	fn validate_mmrs_in_batch(&self, status: Option<&NodeSyncStatus>) -> Result<(), Error> {
 		let now = Instant::now();
+		let (outputs, proofs, kernels) = self.sizes_in_batch();
+		let total = outputs.saturating_add(proofs).saturating_add(kernels);
+		let report =
+			validation_progress(status, TxHashsetStateValidationStage::ValidateMmrs, total);
+		report(0)?;
+		let completed = AtomicU64::new(0);
+		let progress = |count| {
+			let current = completed
+				.fetch_add(count, AtomicOrdering::Relaxed)
+				.saturating_add(count);
+			if current < total {
+				// Only the coordinating thread publishes completion and propagates shutdown.
+				let _ = report(current);
+			}
+		};
 
 		info!("Starting PMMR validation");
 		// validate all hashes and sums within the trees
@@ -3882,22 +3979,23 @@ impl<'a> Extension<'a> {
 			self.context_id,
 			"output PMMR",
 			|v| &mut v.output_mmr,
-			|| Ok(self.output_pmmr.validate()?),
+			|| Ok(self.output_pmmr.validate(progress)?),
 		)?;
 		info!("Finish outputs PMMR validation");
 		validation::run(
 			self.context_id,
 			"rangeproof PMMR",
 			|v| &mut v.rangeproof_mmr,
-			|| Ok(self.rproof_pmmr.validate()?),
+			|| Ok(self.rproof_pmmr.validate(progress)?),
 		)?;
 		info!("Finish rangeproofs PMMR validation");
 		validation::run(
 			self.context_id,
 			"kernel PMMR",
 			|v| &mut v.kernel_mmr,
-			|| Ok(self.kernel_pmmr.validate()?),
+			|| Ok(self.kernel_pmmr.validate(progress)?),
 		)?;
+		report(total)?;
 		info!("Finish Kernels PMMR validation");
 
 		info!(
@@ -4076,25 +4174,6 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
-	fn update_kernel_sum_progress(
-		status: &Option<Arc<NodeSyncStatus>>,
-		status_throttle: &SyncStatusUpdateThrottle,
-		current: u64,
-		total: u64,
-		force: bool,
-	) -> Result<(), Error> {
-		if let Some(status) = status {
-			if status_throttle.should_update(force) {
-				status.update_status(SyncStatus::TxHashsetStateValidation {
-					stage: TxHashsetStateValidationStage::ValidateKernelSums,
-					current: current.min(total),
-					total: total.max(1),
-				})?;
-			}
-		}
-		Ok(())
-	}
-
 	fn check_stop_state(stop_state: &Option<Arc<StopState>>) -> Result<(), Error> {
 		if let Some(stop_state) = stop_state {
 			if stop_state.is_stopped() {
@@ -4182,8 +4261,12 @@ impl<'a> Extension<'a> {
 			"validate_kernel_sums: started at height {}, outputs {}, kernels {}, total commitments {}",
 			header.height, total_outputs, total_kernels, total_progress
 		);
-		let status_throttle = SyncStatusUpdateThrottle::new();
-		Self::update_kernel_sum_progress(&status, &status_throttle, 0, total_progress, true)?;
+		let report = validation_progress(
+			status.as_deref(),
+			TxHashsetStateValidationStage::ValidateKernelSums,
+			total_progress,
+		);
+		report(0)?;
 		let mut last_progress_log = Instant::now();
 		let result = (|| {
 			let overage = header.total_overage(self.context_id, genesis.kernel_mmr_size > 0)?;
@@ -4199,13 +4282,7 @@ impl<'a> Extension<'a> {
 				|| Self::check_stop_state(&stop_state),
 				|completed_items| {
 					let progress = (completed_items as u64).min(total_progress);
-					Self::update_kernel_sum_progress(
-						&status,
-						&status_throttle,
-						progress,
-						total_progress,
-						progress == total_progress,
-					)?;
+					report(progress)?;
 					if last_progress_log.elapsed().as_secs()
 						>= KERNEL_SUM_PROGRESS_LOG_INTERVAL_SECS
 					{
@@ -4285,12 +4362,7 @@ impl<'a> Extension<'a> {
 	) -> Result<Option<(Commitment, Commitment)>, Error> {
 		Self::check_stop_state(&stop_state)?;
 		let context_id = self.context_id;
-		Self::update_state_validation_status(
-			&status,
-			TxHashsetStateValidationStage::ValidateMmrs,
-			0,
-		)?;
-		self.validate_mmrs_in_batch()?;
+		self.validate_mmrs_in_batch(status.as_deref())?;
 		Self::update_state_validation_status(
 			&status,
 			TxHashsetStateValidationStage::ValidateRoots,
@@ -5108,6 +5180,18 @@ mod tests {
 		assert!(matches!(
 			ext.verify_kernel_signatures_in_batch(None, None),
 			Err(Error::PMMRErr(_))
+		));
+	}
+
+	#[test]
+	fn kernel_pos_lookup_skips_empty_blocks_and_handles_multiple_kernels() {
+		let mut lookup = kernel_pos_lookup(vec![1, 1, 4, 4, 7]);
+		for (pos, height) in [(1, 0), (2, 2), (4, 2), (5, 4)] {
+			assert_eq!(lookup(pos).unwrap(), KernelPos { pos, height });
+		}
+		assert!(matches!(
+			lookup(8),
+			Err(Error::InvalidPersistedChainState(_))
 		));
 	}
 
