@@ -39,11 +39,14 @@ use mwc_crates::log4rs::append::rolling_file::{
 	RollingFileAppender,
 };
 use mwc_crates::log4rs::append::Append;
+use mwc_crates::log4rs::config::runtime::AppenderBuilder;
 use mwc_crates::log4rs::config::{init_config_with_err_handler, Appender, Config, Root};
 use mwc_crates::log4rs::encode::pattern::PatternEncoder;
 use mwc_crates::log4rs::encode::writer::simple::SimpleWriter;
 use mwc_crates::log4rs::encode::Encode;
 use mwc_crates::log4rs::filter::threshold::ThresholdFilter;
+#[cfg(target_os = "macos")]
+use mwc_crates::log4rs::filter::{Filter, Response};
 use mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_crates::tracing::field::{Field, Visit};
 use mwc_crates::tracing::Event;
@@ -244,6 +247,36 @@ pub struct CallbackLoggingConfig {
 struct EventVisitor {
 	message: Option<String>,
 	fields: Vec<String>,
+}
+
+// MDBX probes RAM before applying the node's explicit dirty-page limit.
+// On macOS that probe can report ENOTSUP (45) on every database open.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MdbxRamProbeFilter;
+
+#[cfg(target_os = "macos")]
+impl Filter for MdbxRamProbeFilter {
+	fn filter(&self, record: &Record) -> Response {
+		if record.target() == "libmdbx" && record.level() == Level::Error {
+			let message = record.args().to_string();
+			if message
+				.strip_prefix("default_dp_limit:")
+				.and_then(|s| s.strip_suffix(": mdbx_get_sysraminfo(), rc 45"))
+				.is_some_and(|line| line.parse::<u32>().is_ok())
+			{
+				return Response::Reject;
+			}
+		}
+		Response::Neutral
+	}
+}
+
+fn log_appender(level: LevelFilter) -> AppenderBuilder {
+	let builder = Appender::builder().filter(Box::new(ThresholdFilter::new(level)));
+	#[cfg(target_os = "macos")]
+	let builder = builder.filter(Box::new(MdbxRamProbeFilter));
+	builder
 }
 
 #[derive(Debug)]
@@ -492,25 +525,16 @@ pub fn init_logger(
 				buffer: tui_logs,
 			};
 
-			appenders.push(
-				Appender::builder()
-					.filter(Box::new(ThresholdFilter::new(level_stdout)))
-					.build("tui", Box::new(tui_appender)),
-			);
+			appenders.push(log_appender(level_stdout).build("tui", Box::new(tui_appender)));
 			root = root.appender("tui");
 		} else if c.log_to_stdout {
-			appenders.push(
-				Appender::builder()
-					.filter(Box::new(ThresholdFilter::new(level_stdout)))
-					.build("stdout", Box::new(stdout)),
-			);
+			appenders.push(log_appender(level_stdout).build("stdout", Box::new(stdout)));
 			root = root.appender("stdout");
 		}
 
 		if c.log_to_file {
 			// Note, we don't want enforcing restrictive file or directory permissions and without validating ownership/symlink status
 			//       because it is overcomplicated the setup for users. Instead we never log security related data.
-			let filter = Box::new(ThresholdFilter::new(level_file));
 			let file: Box<dyn Append> = if let Some(size) = c.log_max_size {
 				let count = c.log_max_files.unwrap_or(DEFAULT_ROTATE_LOG_FILES);
 				let roller = FixedWindowRoller::builder()
@@ -551,7 +575,7 @@ pub fn init_logger(
 				)
 			};
 
-			appenders.push(Appender::builder().filter(filter).build("file", file));
+			appenders.push(log_appender(level_file).build("file", file));
 			root = root.appender("file");
 		}
 
@@ -610,25 +634,9 @@ pub fn init_test_logger() -> Result<(), Error> {
 		.encoder(Box::new(SanitizingEncoder::new(&LOGGING_PATTERN)))
 		.build();
 
-	let mut root = Root::builder();
-
-	let mut appenders = vec![];
-
-	{
-		let filter = Box::new(ThresholdFilter::new(level_stdout));
-		appenders.push(
-			Appender::builder()
-				.filter(filter)
-				//.filter(Box::new(MwcFilter))
-				.build("stdout", Box::new(stdout)),
-		);
-
-		root = root.appender("stdout");
-	}
-
 	let config = Config::builder()
-		.appenders(appenders)
-		.build(root.build(root_level))
+		.appender(log_appender(level_stdout).build("stdout", Box::new(stdout)))
+		.build(Root::builder().appender("stdout").build(root_level))
 		.map_err(|e| {
 			Error::Logging(format!(
 				"init_test_logger, unable to build log config, {}",
@@ -742,9 +750,7 @@ pub fn init_callback_logger(config: CallbackLoggingConfig) -> Result<(), Error> 
 	};
 
 	let mut root = Root::builder();
-	let appenders = vec![Appender::builder()
-		.filter(Box::new(ThresholdFilter::new(root_level)))
-		.build("callback", Box::new(callback_appender))];
+	let appenders = vec![log_appender(root_level).build("callback", Box::new(callback_appender))];
 	root = root.appender("callback");
 
 	let log4rs_config = Config::builder()
@@ -1082,6 +1088,31 @@ mod tests {
 					.any(|entry| entry.log_entry.log.contains("top-level callback marker")));
 			}
 			mode => panic!("unknown logger child mode: {}", mode),
+		}
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn skips_only_mdbx_default_ram_probe_enotsup() {
+		let filter = |target: &str, level, message: &str| {
+			MdbxRamProbeFilter.filter(
+				&Record::builder()
+					.target(target)
+					.level(level)
+					.args(format_args!("{message}"))
+					.build(),
+			)
+		};
+		let probe = "default_dp_limit:9877: mdbx_get_sysraminfo(), rc 45";
+		assert_eq!(filter("libmdbx", Level::Error, probe), Response::Reject);
+		assert_eq!(filter("other", Level::Error, probe), Response::Neutral);
+		assert_eq!(filter("libmdbx", Level::Warn, probe), Response::Neutral);
+		for message in [
+			"default_dp_limit:9877: mdbx_get_sysraminfo(), rc 12",
+			"another_function:9877: mdbx_get_sysraminfo(), rc 45",
+			"default_dp_limit:9877: mdbx_get_sysraminfo(), rc 450",
+		] {
+			assert_eq!(filter("libmdbx", Level::Error, message), Response::Neutral);
 		}
 	}
 

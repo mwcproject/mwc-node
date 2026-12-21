@@ -17,6 +17,7 @@
 //! JSON RPC Client functionality
 use mwc_crates::easy_jsonrpc_mwc::{self, Handler, MaybeReply, Params, Value};
 use mwc_crates::hyper;
+use mwc_crates::log::{info, log_enabled, Level};
 use mwc_crates::serde;
 use mwc_crates::serde::{Deserialize, Serialize};
 use mwc_crates::serde_json;
@@ -55,7 +56,7 @@ impl<T> IntoRpcResult<T> for Result<T, crate::rest::Error> {
 	}
 }
 
-/// Dispatch a JSON-RPC request and add call context to application errors.
+/// Include the method name in application errors without echoing request parameters.
 pub(crate) fn handle_request_with_error_context<H>(handler: &H, raw_request: Value) -> MaybeReply
 where
 	H: Handler + ?Sized,
@@ -75,15 +76,17 @@ where
 	H: Handler + ?Sized,
 {
 	fn handle(&self, method: &str, params: Params) -> Result<Value, easy_jsonrpc_mwc::Error> {
-		let params_text = match &params {
+		// The handler consumes the parameters, so capture them only when Info is enabled.
+		let log_params = log_enabled!(Level::Info).then(|| match &params {
 			Params::Positional(values) => serde_json::to_string(values),
 			Params::Named(values) => serde_json::to_string(values),
-		}
-		.unwrap_or_else(|_| String::from("<unavailable>"));
-
+		});
 		let mut result = self.inner.handle(method, params)?;
 		if let Some(Value::String(message)) = result.get_mut("Err") {
-			*message = format!("{}({}): {}", method, params_text, message);
+			if let Some(Ok(params)) = log_params {
+				info!("{method}({params}): {message}");
+			}
+			*message = format!("{method}: {message}");
 		}
 		Ok(result)
 	}
@@ -608,13 +611,11 @@ mod tests {
 	}
 
 	#[test]
-	fn rpc_dispatch_adds_method_and_params_to_application_errors() {
-		let request = serde_json::json!({
-			"jsonrpc": "2.0",
-			"method": "get_pmmr_indices",
-			"params": [0, 100],
-			"id": 1
-		});
+	fn rpc_dispatch_omits_params_from_application_errors() {
+		let request = serde_json::json!([
+			{"jsonrpc": "2.0", "method": "get_pmmr_indices", "params": [0, 100], "id": 1},
+			{"jsonrpc": "2.0", "method": "get_kernel", "params": {"excess": "a".repeat(65536)}, "id": 2}
+		]);
 
 		let response = handle_request_with_error_context(&ApplicationErrorHandler, request);
 		let response = match response {
@@ -623,11 +624,10 @@ mod tests {
 		};
 
 		assert_eq!(
-			response.pointer("/result/Err"),
-			Some(&Value::String(String::from(
-				"get_pmmr_indices([0,100]): API failure"
-			)))
+			response[0]["result"]["Err"],
+			"get_pmmr_indices: API failure"
 		);
+		assert_eq!(response[1]["result"]["Err"], "get_kernel: API failure");
 	}
 
 	#[test]
