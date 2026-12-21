@@ -41,7 +41,7 @@ impl Table {
 	/// Header PMMR leaves.
 	pub const HEADER_DATA: Self = Self::new("header_data");
 
-	/// Body head, tail, PMMR sizes, PIBD progress and index flags.
+	/// Body head, tail, PMMR sizes and PIBD progress.
 	pub const STATE: Self = Self::new("chain_state");
 	/// Full blocks by hash.
 	pub const BLOCKS: Self = Self::new("blocks");
@@ -268,12 +268,16 @@ impl<'a> ChainBatch<'a> {
 	}
 	/// Check whether the table contains any records in this transaction.
 	pub fn has_entries(&self, table: Table) -> Result<bool, Error> {
+		Ok(self.entry_count(table)? != 0)
+	}
+	/// Read the table's record count from MDBX without scanning its keys.
+	pub fn entry_count(&self, table: Table) -> Result<u64, Error> {
 		let name = Some(table.name);
 		let stat = match &self.access {
 			Access::Read(tx) => tx.table_stat(&tx.open_table(name)?)?,
 			Access::Write(tx) => tx.table_stat(&tx.open_table(name)?)?,
 		};
-		Ok(stat.entries() != 0)
+		Ok(stat.entries() as u64)
 	}
 	/// Upsert a raw value.
 	pub fn put_bytes(&self, t: Table, k: &[u8], v: &[u8]) -> Result<(), Error> {

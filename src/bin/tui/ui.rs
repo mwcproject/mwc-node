@@ -25,6 +25,7 @@ use mwc_crates::cursive::views::{
 	CircularFocus, Dialog, LinearLayout, Panel, SelectView, StackView, TextView,
 };
 use mwc_crates::cursive::{CursiveRunnable, CursiveRunner};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{self, Instant};
 
@@ -210,21 +211,18 @@ impl Controller {
 	}
 
 	/// Run the controller
-	pub fn run(&mut self, context_id: u32) {
+	pub fn run(&mut self, context_id: u32, running: &AtomicBool) {
 		let stat_update_interval = time::Duration::from_millis(200);
 		let stats_error_log_interval = time::Duration::from_secs(60);
 		let mut next_stat_update = Instant::now() + stat_update_interval;
 		let mut next_stats_error_log = Instant::now();
 		while self.ui.step() {
-			if let Some(message) = self.rx.try_iter().next() {
-				match message {
-					ControllerMessage::Shutdown => {
-						warn!("Shutdown in progress, please wait");
-						self.ui.stop();
-						mwc_node_workflow::server::release_server(context_id);
-						return;
-					}
-				}
+			if !running.load(Ordering::SeqCst)
+				|| matches!(self.rx.try_recv(), Ok(ControllerMessage::Shutdown))
+			{
+				warn!("Shutdown in progress, please wait");
+				self.ui.stop();
+				break;
 			}
 
 			if Instant::now() > next_stat_update {

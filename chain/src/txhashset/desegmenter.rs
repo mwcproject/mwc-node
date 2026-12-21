@@ -637,22 +637,12 @@ impl Desegmenter {
 			return Err(Error::Stopped);
 		}
 
-		// Keep HEAD at genesis throughout the chunked index build. Failed imports
-		// must never satisfy the sync coordinator's archive-height check.
-		batch.set_kernel_pos_index_complete(false)?;
-		batch.commit()?;
-		txhashset.build_kernel_pos_index(
-			&self.store,
-			&self.store.batch_read()?,
-			self.archive_header.clone(),
-			Some(status.clone()),
-			Some(stop_state.clone()),
-		)?;
-
-		let batch = self.store.batch_write()?;
+		// Index the archive head in this batch. Readers still see genesis until commit.
 		batch.save_body_head(&archive_tip)?;
 		// The archive has no full block. The first successor establishes BODY_TAIL.
 		batch.delete_body_tail()?;
+
+		txhashset.init_kernel_pos_index(&batch, Some(status.clone()), Some(stop_state.clone()))?;
 
 		// Rebuild our output_pos index in the db based on fresh UTXO set.
 		txhashset.init_output_pos_index(&batch, Some(status.clone()), Some(stop_state.clone()))?;
@@ -664,9 +654,6 @@ impl Desegmenter {
 			Some(stop_state.clone()),
 		)?;
 
-		// The initial body reset cleared the spent index. Successor blocks
-		// populate it as ordinary block sync resumes.
-		batch.set_spent_commitment_record_index_complete(true)?;
 		self.ensure_current()?;
 		batch.delete_bool_flag(store::PIBD_IN_PROGRESS)?;
 		let next = self

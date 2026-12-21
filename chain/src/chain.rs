@@ -23,10 +23,9 @@ use crate::store;
 use crate::txhashset;
 use crate::txhashset::{Desegmenter, HeaderPMMR, Segmenter, TxHashSet, TxHashSetTrees};
 use crate::types::{
-	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, HashHeight, NodeSyncStatus, Options,
-	PibdResetMode, SpentCommitmentRecord, SpentOutput, Tip, HEADERS_PER_BATCH,
+	BlockStatus, ChainAdapter, ChainHeadReset, CommitPos, KernelPos, NodeSyncStatus, Options,
+	PibdResetMode, Tip, HEADERS_PER_BATCH,
 };
-use crate::ChainStateStore;
 use crate::{
 	store::Batch,
 	txhashset::{ExtensionPair, HeaderExtension},
@@ -51,7 +50,7 @@ use mwc_crates::secp::pedersen::{Commitment, RangeProof};
 use mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_util::{StopState, ToHex};
 use std::cmp::min;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -59,8 +58,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-const SPENT_COMMITMENT_INDEX_CLEAR_CHUNK_SIZE: usize = 10_000;
-const SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE: usize = 1_000;
 const HISTORICAL_BLOCK_DELETE_CHUNK: usize = 100;
 
 /// Compare the portions of two block bodies committed by the header MMR roots.
@@ -143,7 +140,6 @@ pub struct Chain {
 /// Chain writers cannot change or reorganize the viewed state while the snapshot
 /// is in use.
 pub struct OutputReadSnapshot<'a> {
-	chain: &'a Chain,
 	header_pmmr: &'a HeaderPMMR<'a>,
 	txhashset: &'a TxHashSetTrees<'a>,
 	batch: &'a Batch<'a>,
@@ -232,12 +228,7 @@ impl OutputReadSnapshot<'_> {
 		if height > head.height {
 			return Err(Error::InvalidHeaderHeight(height));
 		}
-		self.chain.body_chain_header_at_height_maybe_fast(
-			self.header_pmmr,
-			self.batch,
-			&head,
-			height,
-		)
+		Chain::body_chain_header_at_height_maybe_fast(self.header_pmmr, self.batch, &head, height)
 	}
 
 	/// Load the full block whose complete header must equal `expected`.
@@ -276,9 +267,7 @@ impl OutputReadSnapshot<'_> {
 			.batch
 			.head()
 			.map_err(|e| Error::StoreErr(e, "output snapshot get body head".to_owned()))?;
-		if self
-			.chain
-			.body_chain_header_for_output_pos(self.header_pmmr, self.batch, &body_head, pos)?
+		if Chain::body_chain_header_for_output_pos(self.header_pmmr, self.batch, &body_head, pos)?
 			.is_none()
 		{
 			return Err(Error::InvalidPersistedChainState(format!(
@@ -432,7 +421,6 @@ impl Chain {
 					.batch_read()
 					.map_err(|e| Error::StoreErr(e, "create output read snapshot".to_owned()))?;
 				let snapshot = OutputReadSnapshot {
-					chain: self,
 					header_pmmr: &HeaderPMMR::from_batch(&batch)?,
 					txhashset: &txhashset::TxHashSetTrees::from_batch(&batch, self.store.clone())?,
 					batch: &batch,
@@ -523,37 +511,11 @@ impl Chain {
 			&mut txhashset,
 			&secp,
 			pow_verifier,
+			sync_state,
 			stop_state.clone(),
 			skip_start_blockchain_validation && restart_import.is_none(),
 			restart_import,
 		)?;
-
-		// Initialize the output_pos index based on UTXO set
-		// and NRD kernel_pos index based recent kernel history.
-		let kernel_pos_index_complete = {
-			let batch = store.batch_write()?;
-			if batch.is_output_pos_index_complete()? {
-				debug!("init: output_pos index is complete, skipping rebuild");
-			} else {
-				txhashset.init_output_pos_index(&batch, sync_state.clone(), stop_state.clone())?;
-			}
-			txhashset.init_recent_kernel_pos_index(
-				&batch,
-				sync_state.clone(),
-				stop_state.clone(),
-			)?;
-			let complete = batch.is_kernel_pos_index_complete()?;
-			batch.commit()?;
-			complete
-		};
-		if !kernel_pos_index_complete {
-			txhashset.init_kernel_pos_index_chunked(
-				&store,
-				sync_state.clone(),
-				stop_state.clone(),
-			)?;
-		}
-		Chain::init_spent_commitment_index(&store, stop_state.clone())?;
 
 		let chain = Chain {
 			db_root,
@@ -617,6 +579,7 @@ impl Chain {
 			&mut txhashset,
 			&secp,
 			self.pow_verifier,
+			None,
 			self.stop_state.clone(),
 			true,
 			Some(mode),
@@ -663,6 +626,7 @@ impl Chain {
 			&mut txhashset,
 			&secp,
 			self.pow_verifier,
+			None,
 			self.stop_state.clone(),
 			false,
 			Some(PibdResetMode::Body),
@@ -1444,7 +1408,7 @@ impl Chain {
 						let body_head = batch
 							.head()
 							.map_err(|e| Error::StoreErr(e, "chain get unspent head".to_owned()))?;
-						match self.body_chain_header_for_output_pos(
+						match Chain::body_chain_header_for_output_pos(
 							snapshot.header_pmmr,
 							batch,
 							&body_head,
@@ -1492,8 +1456,7 @@ impl Chain {
 		}
 	}
 
-	fn body_chain_header_for_output_pos(
-		&self,
+	pub(crate) fn body_chain_header_for_output_pos(
 		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
 		body_head: &Tip,
@@ -1501,7 +1464,7 @@ impl Chain {
 	) -> Result<Option<BlockHeader>, Error> {
 		// `body_head.height` is a redundant cache, so let the lookup canonicalize
 		// `last_block_h` before treating a position above the body head as absent.
-		let header = match self.body_chain_header_at_height_maybe_fast(
+		let header = match Chain::body_chain_header_at_height_maybe_fast(
 			header_pmmr,
 			batch,
 			body_head,
@@ -1515,7 +1478,7 @@ impl Chain {
 			0
 		} else {
 			crate::checked_previous_header(
-				self.store.get_context_id(),
+				batch.get_context_id(),
 				&header,
 				&mut HashSet::new(),
 				"body_chain_header_for_output_pos predecessor",
@@ -1595,9 +1558,6 @@ impl Chain {
 					);
 					return Ok(response);
 				}
-			}
-			if !batch.is_kernel_pos_index_complete()? {
-				return Err(Error::KernelPosIndexIncomplete);
 			}
 			let utxo = body.utxo_view_in_batch(headers);
 			#[cfg(test)]
@@ -1726,9 +1686,6 @@ impl Chain {
 	pub fn has_mined_kernel(&self, tx: &Transaction) -> Result<bool, Error> {
 		self.with_chain_read(|_, _| {
 			let batch = self.store.batch_read()?;
-			if !batch.is_kernel_pos_index_complete()? {
-				return Err(Error::KernelPosIndexIncomplete);
-			}
 			for kernel in tx.kernels() {
 				if batch
 					.kernel_pos_iter(&kernel.excess)?
@@ -2849,7 +2806,7 @@ impl Chain {
 				// Note PMMR are 1 based, for the first PMMR index is 1.
 				1
 			} else {
-				let start_header = self.body_chain_header_at_height_maybe_fast(
+				let start_header = Chain::body_chain_header_at_height_maybe_fast(
 					header_pmmr,
 					batch,
 					&body_head,
@@ -2862,7 +2819,7 @@ impl Chain {
 					))
 				})?
 			};
-			let end_header = self.body_chain_header_at_height_maybe_fast(
+			let end_header = Chain::body_chain_header_at_height_maybe_fast(
 				header_pmmr,
 				batch,
 				&body_head,
@@ -2992,359 +2949,6 @@ impl Chain {
 		})
 	}
 
-	fn set_spent_commitment_record_index_complete(
-		store: &ChainStateStore,
-		complete: bool,
-	) -> Result<(), Error> {
-		let batch = store.batch_write().map_err(|e| {
-			Error::StoreErr(
-				e,
-				"spent commitment index completeness write batch".to_owned(),
-			)
-		})?;
-		batch.set_spent_commitment_record_index_complete(complete)?;
-		batch.commit().map_err(|e| {
-			Error::StoreErr(e, "spent commitment index completeness commit".to_owned())
-		})
-	}
-
-	fn clear_spent_commitment_index(store: &ChainStateStore) -> Result<(), Error> {
-		loop {
-			let batch = store.batch_write().map_err(|e| {
-				Error::StoreErr(e, "clear spent commitment index write batch".to_owned())
-			})?;
-			let deleted = batch
-				.clear_spent_commitment_index_chunk(SPENT_COMMITMENT_INDEX_CLEAR_CHUNK_SIZE)?;
-			batch.commit().map_err(|e| {
-				Error::StoreErr(e, "clear spent commitment index commit".to_owned())
-			})?;
-			if deleted == 0 {
-				return Ok(());
-			}
-		}
-	}
-
-	/// Resolve the persisted body HEAD and walk its canonical ancestry to the
-	/// cut-through horizon boundary. The returned headers are strictly above the
-	/// boundary: rewinding to `window_start` undoes only those blocks, and PMMR
-	/// compaction does not preserve leaf data spent by the boundary block itself.
-	/// Callers pass the body `HEAD` selector, never `HEADER_HEAD`.
-	fn canonical_body_headers_in_horizon(
-		context_id: u32,
-		persisted_body_head: &Tip,
-		batch: &Batch<'_>,
-		operation: &str,
-	) -> Result<(BlockHeader, Tip, u64, Vec<BlockHeader>), Error> {
-		let (mut body_head, canonical_head) =
-			canonical_tip_header(operation, persisted_body_head, batch)?;
-		let selected_body_head = body_head.clone();
-		let window_start = canonical_head
-			.height
-			.saturating_sub(u64::from(global::cut_through_horizon(context_id)));
-
-		let mut headers = Vec::new();
-		let mut visited = HashSet::new();
-		while body_head.height > window_start {
-			let current_hash = body_head.hash(context_id)?;
-			let current_height = body_head.height;
-			let previous_hash = body_head.prev_hash;
-			headers.push(body_head.clone());
-			body_head = crate::checked_previous_header(
-				context_id,
-				&body_head,
-				&mut visited,
-				operation,
-				|hash| batch.get_block_header(hash),
-			)
-			.map_err(|e| match e {
-				Error::StoreErr(store_err, _) if store_err.store_error_is_not_found() => {
-					Error::InvalidPersistedChainState(format!(
-						"{}: canonical body block {} at height {} is missing predecessor {}",
-						operation, current_hash, current_height, previous_hash
-					))
-				}
-				other => other,
-			})?;
-		}
-		Ok((selected_body_head, canonical_head, window_start, headers))
-	}
-
-	pub(crate) fn init_spent_commitment_index(
-		store: &ChainStateStore,
-		stop_state: Option<Arc<StopState>>,
-	) -> Result<(), Error> {
-		let batch = store
-			.batch_read()
-			.map_err(|e| Error::StoreErr(e, "spent occurrence index read batch".into()))?;
-		let complete = batch.is_spent_commitment_record_index_complete()?;
-		let head = match batch.head() {
-			Ok(head) => head,
-			Err(e) if e.store_error_is_not_found() => return Ok(()),
-			Err(e) => {
-				return Err(Error::StoreErr(
-					e,
-					"spent occurrence index read head".into(),
-				));
-			}
-		};
-
-		if complete {
-			return Ok(());
-		}
-
-		// `last_block_h` is the authoritative body HEAD selector; use its selected
-		// header rather than the redundant persisted Tip height. The same helper
-		// supplies the canonical body window for the rebuild.
-		let (header, canonical_head, window_start, mut canonical_headers) =
-			Self::canonical_body_headers_in_horizon(
-				store.get_context_id(),
-				&head,
-				&batch,
-				"spent occurrence index HEAD",
-			)?;
-		if canonical_head.height != 0 {
-			// PIBD only retains full bodies from BODY_TAIL onward.
-			match batch.tail() {
-				Ok(tail) => canonical_headers.retain(|header| header.height >= tail.height),
-				Err(mwc_store::Error::NotFoundErr(_)) => {}
-				Err(e) => return Err(Error::StoreErr(e, "spent index BODY_TAIL".into())),
-			}
-			// An incomplete index left by a crash or an older version is rebuilt
-			// from retained canonical body blocks above the horizon boundary. Every
-			// consumer is bounded by one cut-through horizon from the head: the replay
-			// check ignores spends below half the horizon, rewinds beyond one horizon
-			// are rejected with RewindBeyondHorizon, and compaction authenticates only
-			// blocks in the compact window. Walking body HEAD ancestry avoids archive
-			// history, pre-PIBD bodies, and retained bodies on competing forks.
-			info!(
-				"Rebuilding spent occurrence index from canonical body blocks at HEAD {} height {} (window start {})",
-				canonical_head.last_block_h, canonical_head.height, window_start
-			);
-			drop(batch);
-			return Self::rebuild_spent_commitment_index(
-				store,
-				window_start,
-				canonical_headers,
-				stop_state,
-			);
-		}
-
-		// Genesis has no inputs, so an empty index can be established without
-		// trusting any persisted spent-position cache.
-		let block = crate::checked_block_for_header(
-			store.get_context_id(),
-			&header,
-			"spent occurrence index genesis",
-			|hash| batch.get_block(hash),
-		)?;
-		if !block.inputs().is_empty() {
-			return Err(Error::InvalidPersistedChainState(
-				"genesis block contains inputs while initializing spent occurrence index".into(),
-			));
-		}
-		drop(batch);
-		Self::init_empty_spent_commitment_record_index(store)
-	}
-
-	/// Rebuild the exact spent-occurrence index from canonical full blocks
-	/// strictly above `window_start`.
-	///
-	/// `canonical_headers` is the bounded ancestry selected by the persisted body
-	/// HEAD. Only those exact block hashes are loaded, so archive history at or
-	/// below the horizon and retained bodies from other forks are never scanned.
-	/// Each loaded body must match its separately stored canonical header. Exact output
-	/// positions come from the per-block spent index cache, whose commitment
-	/// multiset is cross-checked against the body inputs before use.
-	///
-	/// The replay check ignores spends older than half the horizon, rewinds beyond
-	/// one horizon are rejected, and compaction only authenticates this body-chain
-	/// window. Older and noncanonical records are therefore not rebuild inputs.
-	fn rebuild_spent_commitment_index(
-		store: &ChainStateStore,
-		window_start: u64,
-		mut canonical_headers: Vec<BlockHeader>,
-		stop_state: Option<Arc<StopState>>,
-	) -> Result<(), Error> {
-		let now = Instant::now();
-		let context_id = store.get_context_id();
-		Self::set_spent_commitment_record_index_complete(store, false)?;
-		Self::clear_spent_commitment_index(store)?;
-
-		// The ancestry walk returns HEAD first. Rebuild oldest-to-newest so records
-		// for a reused commitment have stable body-chain order.
-		canonical_headers.reverse();
-		let mut processed = 0u64;
-		for chunk in canonical_headers.chunks(SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE) {
-			if let Some(stop_state) = stop_state.as_ref() {
-				if stop_state.is_stopped() {
-					return Err(Error::Stopped);
-				}
-			}
-			if let Some(first) = chunk.first() {
-				info!(
-					"Building spent commitment index, processing {} canonical blocks from height {}, starting from hash {}",
-					chunk.len(),
-					first.height,
-					first.hash(context_id)?
-				);
-			}
-			let batch = store.batch_write().map_err(|e| {
-				Error::StoreErr(e, "spent occurrence index rebuild write batch".into())
-			})?;
-			for header in chunk {
-				if header.height <= window_start {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"spent occurrence index rebuild: canonical header at height {} is not above window start {}",
-						header.height, window_start
-					)));
-				}
-				let block_hash = header.hash(context_id)?;
-				let block = crate::checked_block_for_header(
-					context_id,
-					header,
-					"spent occurrence index rebuild canonical body",
-					|hash| batch.get_block(hash),
-				)?;
-				let spent = Self::load_spent_index_for_rebuild(&batch, block_hash, &block)?;
-				for (commitment, position) in &spent {
-					batch
-						.save_spent_commitments(
-							commitment,
-							SpentCommitmentRecord {
-								spending_block: HashHeight {
-									hash: block_hash,
-									height: header.height,
-								},
-								spent_output: *position,
-							},
-						)
-						.map_err(|e| {
-							Error::StoreErr(
-								e,
-								format!(
-									"spent occurrence index rebuild save record for {}",
-									block_hash
-								),
-							)
-						})?;
-				}
-			}
-			processed += chunk.len() as u64;
-			batch
-				.commit()
-				.map_err(|e| Error::StoreErr(e, "spent occurrence index rebuild commit".into()))?;
-			debug!(
-				"spent occurrence index rebuild: processed {} canonical blocks",
-				processed
-			);
-		}
-		Self::set_spent_commitment_record_index_complete(store, true)?;
-		info!(
-			"Rebuilt spent occurrence index from {} canonical blocks above height {} in {}s",
-			processed,
-			window_start,
-			now.elapsed().as_secs()
-		);
-		Ok(())
-	}
-
-	fn block_input_commitments(block: &Block) -> Vec<Commitment> {
-		match block.inputs() {
-			Inputs::CommitOnly(inputs) => inputs.iter().map(|input| input.commitment()).collect(),
-			Inputs::FeaturesAndCommit(inputs) => {
-				inputs.iter().map(|input| input.commitment()).collect()
-			}
-		}
-	}
-
-	/// Check spent commitments against the authenticated body before using their
-	/// exact positions. Commitments can be reused after an earlier spend.
-	fn load_spent_index_for_rebuild(
-		batch: &Batch<'_>,
-		block_hash: Hash,
-		block: &Block,
-	) -> Result<Vec<(Commitment, CommitPos)>, Error> {
-		let spent_index = match batch.get_spent_index(&block_hash) {
-			Ok(spent_index) => spent_index,
-			Err(e)
-				if e.store_error_is_not_found()
-					&& Self::block_input_commitments(block).is_empty() =>
-			{
-				// Inputless blocks (notably genesis) may have no entry.
-				return Ok(Vec::new());
-			}
-			Err(e) if e.store_error_is_not_found() => {
-				return Err(Error::InvalidPersistedChainState(format!(
-					"spent occurrence index rebuild: retained full block {} at height {} has no spent index",
-					block_hash, block.header.height
-				)));
-			}
-			Err(e) => {
-				return Err(Error::StoreErr(
-					e,
-					format!(
-						"spent occurrence index rebuild load spent index {}",
-						block_hash
-					),
-				));
-			}
-		};
-		Self::validate_spent_index_against_body(block_hash, block, &spent_index)?;
-		Ok(spent_index
-			.iter()
-			.map(|spent| (spent.commitment, spent.position))
-			.collect())
-	}
-
-	/// Cross-check a retained block's spent index cache against its
-	/// authenticated body. The cache supplies exact output positions only; the
-	/// multiset of spent commitments must match the body inputs exactly.
-	fn validate_spent_index_against_body(
-		block_hash: Hash,
-		block: &Block,
-		spent_index: &[SpentOutput],
-	) -> Result<(), Error> {
-		let input_commitments = Self::block_input_commitments(block);
-		let mut counts: HashMap<Commitment, u64> = HashMap::with_capacity(input_commitments.len());
-		for commitment in input_commitments {
-			*counts.entry(commitment).or_insert(0) += 1;
-		}
-		for spent in spent_index {
-			let count = counts.get_mut(&spent.commitment).ok_or_else(|| {
-				Error::InvalidPersistedChainState(format!(
-					"spent occurrence index rebuild: spent index of block {} contains commitment {:?} that is not a body input",
-					block_hash, spent.commitment
-				))
-			})?;
-			*count -= 1;
-			if *count == 0 {
-				counts.remove(&spent.commitment);
-			}
-		}
-		if !counts.is_empty() {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"spent occurrence index rebuild: body inputs of block {} are missing from its spent index",
-				block_hash
-			)));
-		}
-		Ok(())
-	}
-
-	pub(crate) fn init_empty_spent_commitment_record_index(
-		store: &ChainStateStore,
-	) -> Result<(), Error> {
-		// PIBD restores state, not old block bodies. Replay protection is
-		// intentionally best effort after that point: this empty index describes
-		// the locally retained post-snapshot block window and is populated as body
-		// sync validates subsequent blocks. It must not be used as a reason to
-		// reset the chain during PIBD or a reorg.
-		info!("Initializing empty spent commitment replay index for PIBD state");
-		Self::set_spent_commitment_record_index_complete(store, false)?;
-		Self::clear_spent_commitment_index(store)?;
-		Self::set_spent_commitment_record_index_complete(store, true)?;
-		Ok(())
-	}
-
 	/// Gets the block header in which a given output appears in the txhashset.
 	pub fn get_header_for_output(&self, commit: Commitment) -> Result<BlockHeader, Error> {
 		match self.get_unspent_with_validated_height(commit)? {
@@ -3411,12 +3015,6 @@ impl Chain {
 			let max_height = max_height
 				.filter(|h| *h <= head.height)
 				.unwrap_or(head.height);
-
-			// Chunked rebuild commits partial kernel_pos entries while this flag is false.
-			// A missing entry is not a reliable cache miss until the full index is complete.
-			if !batch.is_kernel_pos_index_complete()? {
-				return Err(Error::KernelPosIndexIncomplete);
-			}
 
 			let header_pmmr = HeaderPMMR::from_batch(&batch)?;
 			let txhashset = txhashset.snapshot(&batch)?;
@@ -3500,7 +3098,7 @@ impl Chain {
 		max_height: Option<u64>,
 	) -> Result<BlockHeader, Error> {
 		let get_body_header = |height| {
-			self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, body_head, height)
+			Chain::body_chain_header_at_height_maybe_fast(header_pmmr, batch, body_head, height)
 		};
 
 		let min_height = min_height.unwrap_or(0);
@@ -3631,7 +3229,6 @@ impl Chain {
 	}
 
 	fn body_chain_header_at_height_maybe_fast(
-		&self,
 		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
 		body_head: &Tip,
@@ -3647,7 +3244,7 @@ impl Chain {
 			)));
 		}
 
-		let context_id = self.store.get_context_id();
+		let context_id = batch.get_context_id();
 		let stored_header_head = batch.header_head().map_err(|e| {
 			Error::StoreErr(e, "body chain header fast path header head".to_owned())
 		})?;
@@ -3718,7 +3315,7 @@ impl Chain {
 				return Ok(false);
 			}
 			let header =
-				self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, height)?;
+				Chain::body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, height)?;
 			Ok(header.total_difficulty() == difficulty)
 		})
 	}
@@ -3826,7 +3423,7 @@ impl Chain {
 				if header.height > head.height {
 					continue;
 				}
-				let body_header = self.body_chain_header_at_height_maybe_fast(
+				let body_header = Chain::body_chain_header_at_height_maybe_fast(
 					header_pmmr,
 					batch,
 					&head,
@@ -3845,8 +3442,12 @@ impl Chain {
 				return Ok(vec![]);
 			}
 			// count is bounded by head.height - hh, so the end cannot overflow.
-			let mut current =
-				self.body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, hh + count)?;
+			let mut current = Chain::body_chain_header_at_height_maybe_fast(
+				header_pmmr,
+				batch,
+				&head,
+				hh + count,
+			)?;
 			let mut headers = vec![current.clone()];
 			let mut visited = HashSet::new();
 			for _ in 1..count {
@@ -4069,7 +3670,6 @@ fn initialize_body(
 	let tip = Tip::try_from_header(&genesis.header)?;
 	crate::validation::reset_body(context_id);
 	batch.db.clear_body()?;
-	batch.set_spent_commitment_record_index_complete(true)?;
 	save_genesis_block_metadata(genesis, &genesis.hash(context_id)?, batch, secp, context_id)?;
 	batch.save_body_head(&tip)?;
 	txhashset::extending(headers, trees, batch, |ext, child| {
@@ -4077,8 +3677,6 @@ fn initialize_body(
 			.apply_block(genesis, ext.header_extension, child)?;
 		ext.extension.validate_roots_in_batch(&genesis.header)?;
 		ext.extension.validate_sizes_in_batch(&genesis.header)?;
-		child.set_output_pos_index_complete(true)?;
-		child.set_kernel_pos_index_complete(true)?;
 		ext.extension
 			.validate_output_pos_index_once(child, &genesis.header)
 	})
@@ -4353,7 +3951,7 @@ fn ensure_missing_head_is_fresh(
 		.has_any_auxiliary_chain_state()
 		.map_err(|e| Error::StoreErr(e, "fresh-chain preflight auxiliary records".into()))?
 	{
-		existing_state.push("persisted auxiliary chain records or cache flags".into());
+		existing_state.push("persisted auxiliary chain records".into());
 	}
 
 	if existing_state.is_empty() {
@@ -4368,11 +3966,13 @@ fn ensure_missing_head_is_fresh(
 	Err(Error::InvalidPersistedChainState(msg))
 }
 
-/// Check that the retained body chain is continuous during startup validation.
+/// Check recent spent commitments and, during full validation, all retained bodies.
 /// Follow HEAD's ancestry; HEADER_HEAD may be on another fork.
-fn validate_retained_block_bodies(
+fn check_retained_blocks(
 	head: &BlockHeader,
 	batch: &Batch<'_>,
+	extension: &txhashset::Extension<'_>,
+	skip_validation: bool,
 	stop_state: Option<&StopState>,
 ) -> Result<(), Error> {
 	let context_id = batch.get_context_id();
@@ -4398,9 +3998,21 @@ fn validate_retained_block_bodies(
 
 	let started = Instant::now();
 	let mut last_progress = started;
+	let window_start = head
+		.height
+		.saturating_sub(u64::from(global::cut_through_horizon(context_id)));
+	let first_height = if skip_validation {
+		tail.height.max(window_start.saturating_add(1))
+	} else {
+		tail.height
+	};
+	if first_height > head.height {
+		return Ok(());
+	}
+	let mut repaired = 0;
 	info!(
-		"Checking retained block bodies from height {} down to {}",
-		head.height, tail.height
+		"Checking retained blocks from height {} down to {}",
+		head.height, first_height
 	);
 	let mut current = head.clone();
 	let mut visited = HashSet::new();
@@ -4409,12 +4021,13 @@ fn validate_retained_block_bodies(
 			return Err(Error::Stopped);
 		}
 		let hash = current.hash(context_id)?;
-		if !batch.block_exists(&hash).map_err(|e| {
-			Error::StoreErr(
-				e,
-				format!("startup block {} at height {}", hash, current.height),
-			)
-		})? {
+		if !skip_validation
+			&& !batch.block_exists(&hash).map_err(|e| {
+				Error::StoreErr(
+					e,
+					format!("startup block {} at height {}", hash, current.height),
+				)
+			})? {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"Missing retained block body {} at height {} (BODY_TAIL {}, HEAD {}). Restore the missing block or resync the node",
 				hash.to_hex(),
@@ -4423,8 +4036,11 @@ fn validate_retained_block_bodies(
 				head.height
 			)));
 		}
-		if current.height == tail.height {
-			if current != tail {
+		if current.height > window_start {
+			repaired += extension.repair_spent_commitments(&current, hash, batch)?;
+		}
+		if current.height == first_height {
+			if current.height == tail.height && current != tail {
 				return Err(Error::InvalidPersistedChainState(format!(
 					"Retained body tail {} at height {} is not on the body head's ancestry",
 					tail.hash(context_id)?,
@@ -4442,16 +4058,63 @@ fn validate_retained_block_bodies(
 		)?;
 		if last_progress.elapsed().as_secs() >= 30 {
 			info!(
-				"Checking retained block bodies: reached height {}",
+				"Checking retained blocks: reached height {}",
 				current.height
 			);
 			last_progress = Instant::now();
 		}
 	}
 	info!(
-		"Retained block body check finished in {}s",
-		started.elapsed().as_secs()
+		"Retained block check finished in {}s, repaired {} spent commitment records",
+		started.elapsed().as_secs(),
+		repaired
 	);
+	Ok(())
+}
+
+/// HEADER_HEAD may be ahead of HEAD or on another branch. Keep the validated
+/// common prefix and replace only the divergent suffix with body-chain sizes.
+fn align_kernel_sizes(
+	sizes: &mut Vec<u64>,
+	head: &BlockHeader,
+	headers: &HeaderExtension<'_>,
+	batch: &Batch<'_>,
+	stop: Option<&StopState>,
+) -> Result<(), Error> {
+	let mut current = head.clone();
+	let mut suffix = Vec::new();
+	let mut visited = HashSet::new();
+	loop {
+		if stop.is_some_and(StopState::is_stopped) {
+			return Err(Error::Stopped);
+		}
+		if !sizes.is_empty() && headers.is_header_on_current_chain(&current, batch)? {
+			sizes.truncate(
+				usize::try_from(current.height)
+					.map_err(|_| Error::DataOverflow("kernel index header height".into()))?
+					+ 1,
+			);
+			break;
+		}
+		suffix.push(current.kernel_mmr_size);
+		if current.height == 0 {
+			sizes.clear();
+			break;
+		}
+		current = crate::checked_previous_header(
+			batch.get_context_id(),
+			&current,
+			&mut visited,
+			"startup kernel index",
+			|hash| batch.get_block_header(hash),
+		)?;
+	}
+	sizes.extend(suffix.into_iter().rev());
+	if sizes.windows(2).any(|pair| pair[0] > pair[1]) {
+		return Err(Error::InvalidPersistedChainState(
+			"kernel PMMR size decreases along the body chain".into(),
+		));
+	}
 	Ok(())
 }
 
@@ -4462,6 +4125,7 @@ fn setup_head(
 	txhashset: &mut txhashset::TxHashSet,
 	secp: &Secp256k1,
 	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	sync_state: Option<Arc<NodeSyncStatus>>,
 	stop_state: Option<Arc<StopState>>,
 	skip_start_blockchain_validation: bool,
 	reset: Option<PibdResetMode>,
@@ -4470,6 +4134,7 @@ fn setup_head(
 	validate_genesis_context_id(genesis, context_id)?;
 
 	let mut batch = store.batch_write()?;
+	let mut kernel_sizes = Vec::new();
 	let headers = HeaderPMMR::from_batch(&batch)?;
 	if reset.is_none() {
 		ensure_missing_head_is_fresh(&batch, &headers, txhashset)?;
@@ -4504,7 +4169,7 @@ fn setup_head(
 		txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
 			ext.apply_header_in_batch(&genesis.header)?;
 			if !skip_start_blockchain_validation {
-				ext.validate_persisted_ancestry(
+				kernel_sizes = ext.validate_persisted_ancestry(
 					&genesis.header,
 					b,
 					pow_verifier,
@@ -4522,7 +4187,7 @@ fn setup_head(
 			batch.save_header_head(&tip)?;
 		}
 		if !skip_start_blockchain_validation {
-			txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
+			kernel_sizes = txhashset::header_extending(header_pmmr, &mut batch, |ext, b| {
 				ext.validate_persisted_ancestry(&header, b, pow_verifier, stop_state.as_deref())
 			})?;
 		}
@@ -4552,28 +4217,64 @@ fn setup_head(
 				"setup_head durable HEAD preflight",
 				|hash| batch.get_block(hash),
 			)?;
-			// Missing retained bodies cannot be repaired by rewinding: undoing
-			// a block requires its body. Report the error and stop startup.
-			if let Err(e) = validate_retained_block_bodies(&header, &batch, stop_state.as_deref()) {
-				if !matches!(e, Error::Stopped) {
-					error!("Startup retained block check failed: {}", e);
-				}
-				return Err(e);
-			}
 		}
+		let mut rebuild_kernel_index = batch.kernel_pos_count()? != header.kernel_mmr_count()?;
 		txhashset::extending(header_pmmr, txhashset, &mut batch, |ext, batch| {
 			let extension = &mut ext.extension;
 			extension.validate_sizes_in_batch(&header)?;
+			check_retained_blocks(
+				&header,
+				batch,
+				extension,
+				skip_start_blockchain_validation,
+				stop_state.as_deref(),
+			)?;
 			if skip_start_blockchain_validation {
 				return Ok(());
 			}
-			let sums = extension.validate_in_batch(
+			if !rebuild_kernel_index {
+				align_kernel_sizes(
+					&mut kernel_sizes,
+					&header,
+					ext.header_extension,
+					batch,
+					stop_state.as_deref(),
+				)?;
+			}
+			let mut boundaries = kernel_sizes.into_iter().enumerate().peekable();
+			let sums = extension.validate_with_kernel_check(
 				&genesis.header,
 				true,
 				None,
 				&header,
 				stop_state.clone(),
 				secp,
+				|pos, excess| {
+					if rebuild_kernel_index {
+						return Ok(());
+					}
+					while boundaries.peek().is_some_and(|(_, size)| *size < pos) {
+						boundaries.next();
+					}
+					let &(height, _) = boundaries.peek().ok_or_else(|| {
+						Error::InvalidPersistedChainState(format!(
+							"kernel position {} exceeds body HEAD",
+							pos
+						))
+					})?;
+					let expected = KernelPos {
+						pos,
+						height: height as u64,
+					};
+					if !batch.kernel_pos_matches(excess, expected)? {
+						warn!(
+							"Invalid kernel index entry at position {} height {}, rebuilding",
+							pos, height
+						);
+						rebuild_kernel_index = true;
+					}
+					Ok(())
+				},
 			)?;
 			extension.validate_output_pos_index_once(batch, &header)?;
 			if let Some((utxo_sum, kernel_sum)) = sums {
@@ -4588,6 +4289,10 @@ fn setup_head(
 			}
 			Ok(())
 		})?;
+		txhashset.init_recent_kernel_pos_index(&batch, sync_state.clone(), stop_state.clone())?;
+		if rebuild_kernel_index {
+			txhashset.init_kernel_pos_index(&batch, sync_state, stop_state)?;
+		}
 	} else {
 		initialize_body(genesis, header_pmmr, txhashset, &mut batch, secp)?;
 		if reset.is_some() {
@@ -4605,7 +4310,8 @@ mod tests {
 		clean_output_dir, genesis_block, init_chain, mine_chain,
 	};
 	use crate::tests::reject_pow;
-	use crate::types::SpentOutput;
+	use crate::types::{HashHeight, SpentCommitmentRecord};
+	use crate::ChainStateStore;
 	use mwc_core::core::pmmr;
 	use mwc_core::core::pmmr::Backend;
 	use mwc_core::core::{CommitWrapper, Input, OutputFeatures};
@@ -4719,7 +4425,6 @@ mod tests {
 		batch.save_block_sums(&archive.last_block_h, sums).unwrap();
 
 		batch.commit().unwrap();
-		Chain::init_empty_spent_commitment_record_index(&chain.store).unwrap();
 		archive.last_block_h
 	}
 
@@ -4743,12 +4448,6 @@ mod tests {
 			let headers = chain.header_head().unwrap();
 			let archive = make_imported_archive(&chain);
 			assert!(!chain.store.block_exists(&archive).unwrap());
-			// Detection must precede rebuilding indexes from absent bodies.
-			let batch = chain.store.batch_write().unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(false)
-				.unwrap();
-			batch.commit().unwrap();
 			drop(chain);
 			let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 			ANCESTOR_CHECKS.store(0, Ordering::SeqCst);
@@ -4781,13 +4480,6 @@ mod tests {
 				1,
 				"validate the retained header ancestry exactly once"
 			);
-
-			assert!(restarted
-				.store
-				.batch_read()
-				.unwrap()
-				.is_spent_commitment_record_index_complete()
-				.unwrap());
 		}
 	}
 
@@ -4875,6 +4567,8 @@ mod tests {
 		let chain = mine_chain(dir.path().to_str().unwrap(), 3);
 		let header = chain.head_header().unwrap();
 		let hash = header.hash(0).unwrap();
+		let output = chain.get_block_for_header(&header).unwrap().outputs()[0].commitment();
+		let expected_pos = chain.store.get_output_pos_height(&output).unwrap().unwrap();
 		let bitmap = txhashset::extending_with_rollback(
 			0,
 			&mut chain.header_pmmr.write(),
@@ -4956,9 +4650,18 @@ mod tests {
 		assert!(!active.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
 		assert!(!active.block_exists(&hash).unwrap());
 		assert_eq!(active.head().unwrap().last_block_h, hash);
-		assert!(active.is_kernel_pos_index_complete().unwrap());
-		assert!(active.is_output_pos_index_complete().unwrap());
-		assert!(active.is_spent_commitment_record_index_complete().unwrap());
+		assert_eq!(
+			active.kernel_pos_count().unwrap(),
+			header.kernel_mmr_count().unwrap()
+		);
+		assert_eq!(
+			active.get_output_pos_height(&output).unwrap(),
+			Some(expected_pos)
+		);
+		assert!(!active
+			.db
+			.has_entries(mwc_store::Table::SPENT_COMMITMENTS)
+			.unwrap());
 		assert!(matches!(
 			active.get_block_sums(&hash).unwrap(),
 			BlockSums::NonEmpty { .. }
@@ -5429,9 +5132,14 @@ mod tests {
 
 			{
 				let batch = chain.store.batch_read().unwrap();
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-				assert!(batch.is_output_pos_index_complete().unwrap());
-				assert!(batch.is_kernel_pos_index_complete().unwrap());
+				assert!(batch
+					.get_output_pos_height(&stale_commitment)
+					.unwrap()
+					.is_none());
+				assert_eq!(
+					batch.kernel_pos_count().unwrap(),
+					genesis.header.kernel_mmr_count().unwrap()
+				);
 				assert!(batch
 					.get_spent_commitments(&stale_commitment)
 					.unwrap()
@@ -5692,7 +5400,6 @@ mod tests {
 		let txhashset = chain.txhashset.read();
 		let batch = chain.store.batch_read().unwrap();
 		let snapshot = OutputReadSnapshot {
-			chain: &chain,
 			header_pmmr: &corrupt_header_pmmr,
 			txhashset: &txhashset,
 			batch: &batch,
@@ -7477,9 +7184,13 @@ mod tests {
 		let slow_err = chain
 			.body_chain_header_at_height(&batch, &body_head, header.height)
 			.unwrap_err();
-		let fast_err = chain
-			.body_chain_header_at_height_maybe_fast(&header_pmmr, &batch, &body_head, header.height)
-			.unwrap_err();
+		let fast_err = Chain::body_chain_header_at_height_maybe_fast(
+			&header_pmmr,
+			&batch,
+			&body_head,
+			header.height,
+		)
+		.unwrap_err();
 		let batched_membership_err = chain
 			.check_body_chain_membership(&batch, &header, &body_head)
 			.unwrap_err();
@@ -7544,14 +7255,13 @@ mod tests {
 		let header_pmmr_handle = chain.get_header_pmmr_for_test();
 		let header_pmmr = header_pmmr_handle.read();
 		let batch = store.batch_read().unwrap();
-		let err = chain
-			.body_chain_header_at_height_maybe_fast(
-				&header_pmmr,
-				&batch,
-				&body_head,
-				body_head.height,
-			)
-			.unwrap_err();
+		let err = Chain::body_chain_header_at_height_maybe_fast(
+			&header_pmmr,
+			&batch,
+			&body_head,
+			body_head.height,
+		)
+		.unwrap_err();
 		assert!(matches!(
 			err,
 			Error::InvalidPersistedChainState(msg)
@@ -7597,9 +7307,9 @@ mod tests {
 		let header_pmmr_handle = chain.get_header_pmmr_for_test();
 		let header_pmmr = header_pmmr_handle.read();
 		let batch = store.batch_read().unwrap();
-		let resolved = chain
-			.body_chain_header_at_height_maybe_fast(&header_pmmr, &batch, &body_head, 0)
-			.unwrap();
+		let resolved =
+			Chain::body_chain_header_at_height_maybe_fast(&header_pmmr, &batch, &body_head, 0)
+				.unwrap();
 		assert_eq!(resolved, genesis);
 
 		drop(batch);
@@ -7684,14 +7394,13 @@ mod tests {
 		}
 
 		let batch = store.batch_read().unwrap();
-		let err = chain
-			.body_chain_header_at_height_maybe_fast(
-				&corrupt_header_pmmr,
-				&batch,
-				&body_head,
-				canonical_target.height,
-			)
-			.unwrap_err();
+		let err = Chain::body_chain_header_at_height_maybe_fast(
+			&corrupt_header_pmmr,
+			&batch,
+			&body_head,
+			canonical_target.height,
+		)
+		.unwrap_err();
 		assert!(matches!(
 			err,
 			Error::InvalidPersistedChainState(msg)
@@ -7747,59 +7456,55 @@ mod tests {
 			header
 		);
 		assert_eq!(
-			chain
-				.body_chain_header_at_height_maybe_fast(
-					&header_pmmr,
-					&batch,
-					&stale_low,
-					header.height,
-				)
-				.unwrap(),
+			Chain::body_chain_header_at_height_maybe_fast(
+				&header_pmmr,
+				&batch,
+				&stale_low,
+				header.height,
+			)
+			.unwrap(),
 			header
 		);
 		assert!(chain
 			.check_body_chain_membership(&batch, &header, &stale_low)
 			.unwrap());
 		assert_eq!(
-			chain
-				.body_chain_header_for_output_pos(
-					&header_pmmr,
-					&batch,
-					&stale_low,
-					CommitPos {
-						pos: 11,
-						height: header.height,
-					},
-				)
-				.unwrap(),
+			Chain::body_chain_header_for_output_pos(
+				&header_pmmr,
+				&batch,
+				&stale_low,
+				CommitPos {
+					pos: 11,
+					height: header.height,
+				},
+			)
+			.unwrap(),
 			Some(header.clone())
 		);
 		assert_eq!(
-			chain
-				.body_chain_header_for_output_pos(
-					&header_pmmr,
-					&batch,
-					&stale_high,
-					CommitPos {
-						pos: 13,
-						height: header.height + 1,
-					},
-				)
-				.unwrap(),
+			Chain::body_chain_header_for_output_pos(
+				&header_pmmr,
+				&batch,
+				&stale_high,
+				CommitPos {
+					pos: 13,
+					height: header.height + 1,
+				},
+			)
+			.unwrap(),
 			None
 		);
 
 		let slow_err = chain
 			.body_chain_header_at_height(&batch, &stale_high, header.height + 1)
 			.unwrap_err();
-		let fast_err = chain
-			.body_chain_header_at_height_maybe_fast(
-				&header_pmmr,
-				&batch,
-				&stale_high,
-				header.height + 1,
-			)
-			.unwrap_err();
+		let fast_err = Chain::body_chain_header_at_height_maybe_fast(
+			&header_pmmr,
+			&batch,
+			&stale_high,
+			header.height + 1,
+		)
+		.unwrap_err();
 		for err in [slow_err, fast_err] {
 			assert!(matches!(
 				err,
@@ -7839,8 +7544,7 @@ mod tests {
 			.unwrap();
 		}
 
-		// A derived index record proves prior chain use even if its completeness
-		// flag is absent and all authoritative selectors have been lost.
+		// A derived index record proves prior use even if all heads were lost.
 		let stale_commit = secp.commit_value(42).unwrap();
 		{
 			let batch = store.batch_write().unwrap();
@@ -7860,16 +7564,15 @@ mod tests {
 			assert!(matches!(
 				err,
 				Error::InvalidPersistedChainState(ref msg)
-					if msg.contains("persisted auxiliary chain records or cache flags")
+					if msg.contains("persisted auxiliary chain records")
 			));
 		}
 
-		// The existence of a completeness flag is itself evidence, including a
-		// false value that would otherwise decode to the default fresh value.
+		// A stored false flag still proves prior use.
 		{
 			let batch = store.batch_write().unwrap();
 			batch.delete_output_pos_height(&stale_commit).unwrap();
-			batch.set_output_pos_index_complete(false).unwrap();
+			batch.set_bool_flag(store::PIBD_IN_PROGRESS, false).unwrap();
 			batch.commit().unwrap();
 		}
 		{
@@ -7883,7 +7586,7 @@ mod tests {
 			assert!(matches!(
 				err,
 				Error::InvalidPersistedChainState(ref msg)
-					if msg.contains("persisted auxiliary chain records or cache flags")
+					if msg.contains("persisted auxiliary chain records")
 			));
 		}
 
@@ -8021,6 +7724,7 @@ mod tests {
 				&secp,
 				pow::verify_size,
 				None,
+				None,
 				false,
 				None,
 			)
@@ -8065,6 +7769,7 @@ mod tests {
 				&mut txhashset,
 				&secp,
 				pow::verify_size,
+				None,
 				Some(stop_state),
 				false,
 				None,
@@ -8110,6 +7815,7 @@ mod tests {
 				&secp,
 				pow::verify_size,
 				None,
+				None,
 				false,
 				None,
 			)
@@ -8147,9 +7853,8 @@ mod tests {
 				.unwrap();
 			{
 				let batch = chain.store.batch_write().unwrap();
-				assert!(batch.is_spent_commitment_record_index_complete().unwrap());
 				// Model a lost body record while preserving its header, PMMR state,
-				// head/tail selectors and index completeness flags.
+				// head/tail selectors and indexes.
 				batch
 					.db
 					.delete(mwc_store::Table::BLOCKS, missing_hash.as_bytes())
@@ -8257,14 +7962,17 @@ mod tests {
 		let dir = mwc_crates::tempfile::tempdir().unwrap();
 		let chain = mine_chain(dir.path().to_str().unwrap(), 4);
 		let head = chain.head_header().unwrap();
+		let check = |stop: Option<&StopState>| {
+			let mut headers = chain.header_pmmr.write();
+			let mut txhashset = chain.txhashset.write();
+			let mut batch = chain.store.batch_write().unwrap();
+			txhashset::extending(&mut headers, &mut txhashset, &mut batch, |ext, batch| {
+				check_retained_blocks(&head, batch, &ext.extension, false, stop)
+			})
+		};
 		let stop = StopState::new();
 		stop.stop();
-		let batch = chain.store.batch_read().unwrap();
-		assert!(matches!(
-			validate_retained_block_bodies(&head, &batch, Some(&stop)),
-			Err(Error::Stopped)
-		));
-		drop(batch);
+		assert!(matches!(check(Some(&stop)), Err(Error::Stopped)));
 
 		// A tail at a matching height on a different branch must not authorize a
 		// shorter check. Tail must be reached through the body's exact ancestry.
@@ -8275,8 +7983,7 @@ mod tests {
 			.save_body_tail(&Tip::try_from_header(&other.header).unwrap())
 			.unwrap();
 		batch.commit().unwrap();
-		let batch = chain.store.batch_read().unwrap();
-		let error = validate_retained_block_bodies(&head, &batch, None).unwrap_err();
+		let error = check(None).unwrap_err();
 		assert!(matches!(error, Error::InvalidPersistedChainState(message)
 			if message.contains("not on the body head's ancestry")));
 	}
@@ -8359,9 +8066,9 @@ mod tests {
 	}
 
 	#[test]
-	fn setup_head_rejects_complete_output_pos_index_missing_utxo() {
+	fn setup_head_rejects_output_pos_index_missing_utxo() {
 		let chain_dir = format!(
-			"target/setup_head_missing_complete_output_pos_{}",
+			"target/setup_head_missing_output_pos_{}",
 			std::process::id()
 		);
 		clean_output_dir(&chain_dir);
@@ -8373,10 +8080,6 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			batch.delete_output_pos_height(&genesis_commit).unwrap();
-			// Model a corrupted cache whose durable completeness assertion was
-			// left intact. Startup must not trust the flag without checking the
-			// index bidirectionally against the UTXO leaf set.
-			batch.set_output_pos_index_complete(true).unwrap();
 			batch.commit().unwrap();
 		}
 
@@ -8393,6 +8096,7 @@ mod tests {
 				&secp,
 				pow::verify_size,
 				None,
+				None,
 				false,
 				None,
 			)
@@ -8406,6 +8110,44 @@ mod tests {
 
 		drop(chain);
 		let _ = fs::remove_dir_all(&chain_dir);
+	}
+
+	#[test]
+	fn setup_head_rolls_back_tip_repair_when_kernel_rebuild_stops() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 2);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let mut stale_head = chain.head().unwrap();
+		stale_head.height += 1;
+		let batch = chain.store.batch_write().unwrap();
+		batch.save_body_head(&stale_head).unwrap();
+		batch
+			.delete_kernel_pos(&chain.genesis.kernels()[0].excess, 1)
+			.unwrap();
+		let remaining = batch.kernel_pos_count().unwrap();
+		assert!(remaining > 0);
+		batch.commit().unwrap();
+
+		// The rebuild reports progress immediately after clearing the index.
+		let status = Arc::new(NodeSyncStatus::new(false));
+		status.update_status(crate::SyncStatus::Shutdown).unwrap();
+		crate::validation::reset(0);
+		let result = setup_head(
+			&chain.genesis,
+			&chain.store,
+			&mut chain.header_pmmr.write(),
+			&mut chain.txhashset.write(),
+			&secp,
+			pow::verify_size,
+			Some(status),
+			None,
+			false,
+			None,
+		);
+		assert!(matches!(result, Err(Error::Stopped)));
+		let batch = chain.store.batch_read().unwrap();
+		assert_eq!(batch.head().unwrap(), stale_head);
+		assert_eq!(batch.kernel_pos_count().unwrap(), remaining);
 	}
 
 	#[test]
@@ -8571,394 +8313,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn init_spent_commitment_index_rebuilds_from_retained_blocks() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuilds_from_retained_blocks_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let reused_commitment = secp.commit_value(17).unwrap();
-
-		let genesis = Block::default(0);
-		let mut block = retained_test_block(1, genesis.hash(0).unwrap(), 2);
-		block.body.inputs =
-			Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Plain, reused_commitment)]);
-		let block_hash = block.hash(0).unwrap();
-		let cached_old_occurrence = CommitPos { pos: 1, height: 0 };
-
-		{
-			let batch = store.batch_write().unwrap();
-			for canonical_block in [&genesis, &block] {
-				batch.save_block_header(&canonical_block.header).unwrap();
-				batch.save_block(canonical_block).unwrap();
-			}
-			batch
-				.save_body_head(&Tip::try_from_header(&block.header).unwrap())
-				.unwrap();
-			batch
-				.save_body_tail(&Tip::try_from_header(&block.header).unwrap())
-				.unwrap();
-			// The per-block spent index is the position source for the rebuild.
-			batch
-				.save_spent_index(
-					&block_hash,
-					&[SpentOutput {
-						commitment: reused_commitment,
-						position: cached_old_occurrence,
-					}],
-				)
-				.unwrap();
-			// A stale conflicting record must be cleared before the rebuild
-			// rewrites the exact occurrence from the retained block.
-			batch
-				.save_spent_commitments(
-					&reused_commitment,
-					SpentCommitmentRecord {
-						spending_block: HashHeight {
-							hash: block_hash,
-							height: block.header.height,
-						},
-						spent_output: CommitPos { pos: 99, height: 5 },
-					},
-				)
-				.unwrap();
-			// The completeness flag is unset, e.g. after a crash or an upgrade
-			// from a version without the index.
-			batch.commit().unwrap();
-		}
-
-		Chain::init_spent_commitment_index(&store, None).unwrap();
-		let batch = store.batch_read().unwrap();
-		assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		assert_eq!(
-			batch.get_spent_commitments(&reused_commitment).unwrap(),
-			Some(vec![SpentCommitmentRecord {
-				spending_block: HashHeight {
-					hash: block_hash,
-					height: block.header.height,
-				},
-				spent_output: cached_old_occurrence,
-			}])
-		);
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_spent_commitment_index_rebuild_uses_body_chain_only() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuild_uses_body_chain_only_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let canonical_commitment = secp.commit_value(61).unwrap();
-		let fork_commitment = secp.commit_value(62).unwrap();
-
-		let genesis = Block::default(0);
-		let genesis_hash = genesis.hash(0).unwrap();
-		let mut canonical_1 = retained_test_block(1, genesis_hash, 61);
-		canonical_1.body.inputs = Inputs::FeaturesAndCommit(vec![Input::new(
-			OutputFeatures::Plain,
-			canonical_commitment,
-		)]);
-		let canonical_1_hash = canonical_1.hash(0).unwrap();
-		let canonical_2 = retained_test_block(2, canonical_1_hash, 63);
-
-		let mut header_fork_1 = retained_test_block(1, genesis_hash, 71);
-		header_fork_1.body.inputs =
-			Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Plain, fork_commitment)]);
-		let header_fork_2 = retained_test_block(2, header_fork_1.hash(0).unwrap(), 72);
-
-		{
-			let batch = store.batch_write().unwrap();
-			for block in [
-				&genesis,
-				&canonical_1,
-				&canonical_2,
-				&header_fork_1,
-				&header_fork_2,
-			] {
-				batch.save_block_header(&block.header).unwrap();
-				batch.save_block(block).unwrap();
-			}
-			batch
-				.save_body_head(&Tip::try_from_header(&canonical_2.header).unwrap())
-				.unwrap();
-			// Deliberately select the competing branch as HEADER_HEAD. Rebuild
-			// canonicality must still come exclusively from body HEAD ancestry.
-			batch
-				.save_header_head(&Tip::try_from_header(&header_fork_2.header).unwrap())
-				.unwrap();
-			batch
-				.save_spent_index(
-					&canonical_1_hash,
-					&[SpentOutput {
-						commitment: canonical_commitment,
-						position: CommitPos { pos: 1, height: 0 },
-					}],
-				)
-				.unwrap();
-			// No spent index is saved for header_fork_1. Scanning all retained
-			// bodies would fail here; a body-chain-only rebuild never loads it.
-			batch.commit().unwrap();
-		}
-
-		Chain::init_spent_commitment_index(&store, None).unwrap();
-		let batch = store.batch_read().unwrap();
-		assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		assert!(batch
-			.get_spent_commitments(&canonical_commitment)
-			.unwrap()
-			.is_some());
-		assert_eq!(batch.get_spent_commitments(&fork_commitment).unwrap(), None);
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_spent_commitment_index_rebuild_uses_canonical_head_height() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuild_uses_canonical_head_height_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let spent_commitment = secp.commit_value(29).unwrap();
-		let genesis = Block::default(0);
-		let mut block = retained_test_block(1, genesis.hash(0).unwrap(), 29);
-		block.body.inputs =
-			Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Plain, spent_commitment)]);
-		let block_hash = block.hash(0).unwrap();
-		let spent_output = CommitPos { pos: 1, height: 0 };
-
-		{
-			let batch = store.batch_write().unwrap();
-			for canonical_block in [&genesis, &block] {
-				batch.save_block_header(&canonical_block.header).unwrap();
-				batch.save_block(canonical_block).unwrap();
-			}
-			let mut cached_head = Tip::try_from_header(&block.header).unwrap();
-			cached_head.height = 0;
-			batch.save_body_head(&cached_head).unwrap();
-			batch
-				.save_spent_index(
-					&block_hash,
-					&[SpentOutput {
-						commitment: spent_commitment,
-						position: spent_output,
-					}],
-				)
-				.unwrap();
-			// Stale record with a corrupted height; the rebuild clears it and
-			// recreates the record from the retained block.
-			batch
-				.save_spent_commitments(
-					&spent_commitment,
-					test_spent_commitment_record(block_hash, 0),
-				)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		// The persisted Tip height is corrupted to 0. The canonical head is
-		// selected by `last_block_h`, so its real height drives a rebuild rather
-		// than the genesis empty-index path.
-		Chain::init_spent_commitment_index(&store, None).unwrap();
-		let batch = store.batch_read().unwrap();
-		assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		assert_eq!(
-			batch.get_spent_commitments(&spent_commitment).unwrap(),
-			Some(vec![SpentCommitmentRecord {
-				spending_block: HashHeight {
-					hash: block_hash,
-					height: block.header.height,
-				},
-				spent_output,
-			}])
-		);
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_spent_commitment_index_rebuild_rejects_spent_index_body_mismatch() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuild_rejects_spent_index_body_mismatch_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let body_commitment = secp.commit_value(31).unwrap();
-		let cached_commitment = secp.commit_value(32).unwrap();
-
-		let genesis = Block::default(0);
-		let mut block = retained_test_block(1, genesis.hash(0).unwrap(), 31);
-		block.body.inputs =
-			Inputs::FeaturesAndCommit(vec![Input::new(OutputFeatures::Plain, body_commitment)]);
-		let block_hash = block.hash(0).unwrap();
-
-		{
-			let batch = store.batch_write().unwrap();
-			for canonical_block in [&genesis, &block] {
-				batch.save_block_header(&canonical_block.header).unwrap();
-				batch.save_block(canonical_block).unwrap();
-			}
-			batch
-				.save_body_head(&Tip::try_from_header(&block.header).unwrap())
-				.unwrap();
-			// The cached spent index disagrees with the authenticated body.
-			// Local corruption must abort the rebuild instead of being promoted
-			// into the trusted index.
-			batch
-				.save_spent_index(
-					&block_hash,
-					&[SpentOutput {
-						commitment: cached_commitment,
-						position: CommitPos { pos: 1, height: 0 },
-					}],
-				)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let err = Chain::init_spent_commitment_index(&store, None).unwrap_err();
-		assert!(matches!(
-			err,
-			Error::InvalidPersistedChainState(msg)
-				if msg.contains("contains commitment") && msg.contains("not a body input")
-		));
-		let batch = store.batch_read().unwrap();
-		assert!(!batch.is_spent_commitment_record_index_complete().unwrap());
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_spent_commitment_index_rebuild_skips_blocks_below_horizon_window() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_spent_commitment_index_rebuild_skips_blocks_below_horizon_window_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let old_commitment = secp.commit_value(41).unwrap();
-		let recent_commitment = secp.commit_value(42).unwrap();
-
-		// The testing horizon is 70 blocks. With the head at height 100 the
-		// rebuild window starts at height 30. Retain the complete body history to
-		// model an archive node; the rebuild must load only heights 31 through 100.
-		let mut canonical_blocks = vec![Block::default(0)];
-		let mut prev_hash = canonical_blocks[0].hash(0).unwrap();
-		for height in 1..=100 {
-			let mut block = retained_test_block(height, prev_hash, 100 + height);
-			if height == 2 {
-				block.body.inputs = Inputs::FeaturesAndCommit(vec![Input::new(
-					OutputFeatures::Plain,
-					old_commitment,
-				)]);
-			} else if height == 50 {
-				block.body.inputs = Inputs::FeaturesAndCommit(vec![Input::new(
-					OutputFeatures::Plain,
-					recent_commitment,
-				)]);
-			}
-			prev_hash = block.hash(0).unwrap();
-			canonical_blocks.push(block);
-		}
-		let old_block = &canonical_blocks[2];
-		let old_hash = old_block.hash(0).unwrap();
-		let recent_block = &canonical_blocks[50];
-		let recent_hash = recent_block.hash(0).unwrap();
-		let head_block = &canonical_blocks[100];
-		let head_hash = head_block.hash(0).unwrap();
-
-		{
-			let batch = store.batch_write().unwrap();
-			for block in &canonical_blocks {
-				batch.save_block_header(&block.header).unwrap();
-				batch.save_block(block).unwrap();
-			}
-			// Make one archived body below the horizon unreadable. A global
-			// scan of the blocks table would deserialize it and fail; a bounded body
-			// ancestry rebuild never touches the record.
-			batch
-				.db
-				.put_bytes(mwc_store::Table::BLOCKS, old_hash.as_bytes(), &[1])
-				.unwrap();
-			batch
-				.save_spent_index(
-					&old_hash,
-					&[SpentOutput {
-						commitment: old_commitment,
-						position: CommitPos { pos: 1, height: 0 },
-					}],
-				)
-				.unwrap();
-			batch
-				.save_spent_index(
-					&recent_hash,
-					&[SpentOutput {
-						commitment: recent_commitment,
-						position: CommitPos { pos: 2, height: 1 },
-					}],
-				)
-				.unwrap();
-			batch.save_spent_index(&head_hash, &[]).unwrap();
-			batch
-				.save_body_head(&Tip::try_from_header(&head_block.header).unwrap())
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		Chain::init_spent_commitment_index(&store, None).unwrap();
-		let batch = store.batch_read().unwrap();
-		assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		// Below the window: no record is rebuilt even though the block and its
-		// spent index are still retained (archive-node behavior).
-		assert_eq!(batch.get_spent_commitments(&old_commitment).unwrap(), None);
-		// Inside the window: the record is rebuilt from the retained block.
-		assert_eq!(
-			batch.get_spent_commitments(&recent_commitment).unwrap(),
-			Some(vec![SpentCommitmentRecord {
-				spending_block: HashHeight {
-					hash: recent_hash,
-					height: recent_block.header.height,
-				},
-				spent_output: CommitPos { pos: 2, height: 1 },
-			}])
-		);
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
 	thread_local! {
 		static SNAPSHOT_PAUSE: std::cell::Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
 			const { std::cell::Cell::new(None) };
@@ -8985,6 +8339,7 @@ mod tests {
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let genesis = chain.get_header_by_height(0).unwrap();
 		let input = chain.get_block_for_header(&genesis).unwrap().outputs()[0];
+		let excess = secp.commit_value(42).unwrap();
 		let mut request = MempoolAcceptRequest::single(PreflightTransaction {
 			is_complete: false,
 			inputs: vec![PreflightInput {
@@ -8997,7 +8352,7 @@ mod tests {
 					fee: mwc_core::core::FeeFields::new(10).unwrap(),
 					relative_height: mwc_core::core::NRDRelativeHeight::new(2).unwrap(),
 				},
-				excess: Some(secp.commit_value(42).unwrap()),
+				excess: Some(excess),
 				kernel_hash: None,
 			}],
 			offset: None,
@@ -9012,7 +8367,9 @@ mod tests {
 				let _headers = chain.header_pmmr.write();
 				let _trees = chain.txhashset.write();
 				let batch = chain.store.batch_write().unwrap();
-				batch.set_kernel_pos_index_complete(false).unwrap();
+				batch
+					.save_kernel_pos(&excess, crate::types::KernelPos { pos: 1, height: 0 })
+					.unwrap();
 				ready.send(()).unwrap();
 				finished.recv_timeout(Duration::from_secs(5))
 			});
@@ -9544,95 +8901,6 @@ mod tests {
 			.failures
 			.iter()
 			.any(|f| f.check == "tip"));
-	}
-
-	#[test]
-	fn replay_attack_check_fails_when_spent_commitment_index_incomplete() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/replay_attack_check_fails_when_spent_commitment_index_incomplete_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let chain = Chain::init(
-			&secp,
-			0,
-			chain_dir.clone(),
-			Arc::new(crate::types::NoopAdapter {}),
-			global::get_genesis_block(&secp, 0).unwrap(),
-			pow::verify_size,
-			false,
-			HashSet::new(),
-			None,
-			None,
-			false,
-		)
-		.unwrap();
-
-		{
-			let store = chain.get_store_for_tests();
-			let batch = store.batch_write().unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(false)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		let err = chain
-			.replay_attack_check(&Transaction::empty())
-			.unwrap_err();
-		assert!(matches!(err, Error::SpentCommitmentIndexIncomplete));
-
-		drop(chain);
-		let _ = fs::remove_dir_all(&chain_dir);
-	}
-
-	#[test]
-	fn init_empty_spent_commitment_record_index_clears_stale_entries_without_body_tail() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		global::set_local_nrd_enabled(false);
-		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let chain_dir = format!(
-			"target/init_empty_spent_commitment_record_index_clears_stale_entries_without_body_tail_{}",
-			std::process::id()
-		);
-		let _ = fs::remove_dir_all(&chain_dir);
-		let store = ChainStateStore::new(0, &chain_dir).unwrap();
-		let stale_commit = secp.commit_value(8).unwrap();
-		let block = retained_test_block(9, Hash::from_vec(&[1; Hash::LEN]), 1);
-		let tip = Tip::try_from_header(&block.header).unwrap();
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch.save_block_header(&block.header).unwrap();
-			batch.save_body_head(&tip).unwrap();
-			batch
-				.save_spent_commitments(
-					&stale_commit,
-					test_spent_commitment_record(Hash::from_vec(&[9; Hash::LEN]), 99),
-				)
-				.unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(false)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		Chain::init_empty_spent_commitment_record_index(&store).unwrap();
-
-		let batch = store.batch_read().unwrap();
-		assert!(batch.tail().is_err());
-		assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		assert!(batch
-			.get_spent_commitments(&stale_commit)
-			.unwrap()
-			.is_none());
-
-		drop(batch);
-		drop(store);
-		let _ = fs::remove_dir_all(&chain_dir);
 	}
 
 	#[test]

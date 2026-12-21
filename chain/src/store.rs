@@ -24,6 +24,7 @@ use mwc_core::ser;
 use mwc_core::ser::{DBReadable, DBWriteable};
 use mwc_crates::croaring::Bitmap;
 use mwc_crates::log::debug;
+use mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE;
 use mwc_crates::secp::pedersen::Commitment;
 pub use mwc_store::Table;
 use mwc_store::{option_to_not_found, to_key, Error};
@@ -39,18 +40,14 @@ const BOOL_FLAG_PREFIX: u8 = b'F';
 const METADATA_PREFIX: u8 = b'm';
 /// Set from the initial PIBD body reset until validation and indexing complete.
 pub(crate) const PIBD_IN_PROGRESS: &str = "pibd_in_progress";
-const KERNEL_POS_INDEX_COMPLETE: &str = "kernel_pos_index_complete";
-/// Boolean flag for output_pos index completeness.
-const OUTPUT_POS_INDEX_COMPLETE: &str = "output_pos_index_complete";
-/// Boolean flag that the spent commitment index contains a complete baseline
-/// for canonical body blocks within one cut-through horizon of the head.
-/// Subsequent validation may add records for locally processed forks.
-const SPENT_COMMITMENT_RECORD_INDEX_COMPLETE: &str = "spent_commitment_record_index_complete";
 
 /// Kernel positions and NRD entries share the same key layout in separate
 /// tables. Big-endian positions sort numerically within each commitment.
-fn commit_pos_key(commit: &Commitment, pos: u64) -> Vec<u8> {
-	[commit.as_ref(), &pos.to_be_bytes()].concat()
+fn commit_pos_key(commit: &Commitment, pos: u64) -> [u8; PEDERSEN_COMMITMENT_SIZE + 8] {
+	let mut key = [0; PEDERSEN_COMMITMENT_SIZE + 8];
+	key[..PEDERSEN_COMMITMENT_SIZE].copy_from_slice(commit.as_ref());
+	key[PEDERSEN_COMMITMENT_SIZE..].copy_from_slice(&pos.to_be_bytes());
+	key
 }
 
 /// Compare a trusted stored block with a candidate after normalizing legacy
@@ -271,6 +268,7 @@ impl<'a> Batch<'a> {
 	/// Check for existing indexes or block metadata before creating genesis.
 	pub(crate) fn has_any_auxiliary_chain_state(&self) -> Result<bool, Error> {
 		for table in [
+			Table::STATE,
 			Table::OUTPUT_POS,
 			Table::KERNEL_POS,
 			Table::NRD,
@@ -279,20 +277,6 @@ impl<'a> Batch<'a> {
 			Table::SPENT_COMMITMENTS,
 		] {
 			if self.db.has_entries(table)? {
-				return Ok(true);
-			}
-		}
-
-		// Even an incomplete index indicates prior chain use.
-		for flag in [
-			KERNEL_POS_INDEX_COMPLETE,
-			OUTPUT_POS_INDEX_COMPLETE,
-			SPENT_COMMITMENT_RECORD_INDEX_COMPLETE,
-		] {
-			if self
-				.db
-				.exists(Table::STATE, &to_key(BOOL_FLAG_PREFIX, flag))?
-			{
 				return Ok(true);
 			}
 		}
@@ -365,6 +349,25 @@ impl<'a> Batch<'a> {
 			.set(Table::SPENT_COMMITMENTS, spent.as_ref(), &spent_list)
 	}
 
+	/// Repair one spending block without discarding spends on other forks.
+	pub(crate) fn repair_spent_commitment(
+		&self,
+		commitment: &Commitment,
+		expected: SpentCommitmentRecord,
+	) -> Result<bool, Error> {
+		let mut records = self.get_spent_commitments(commitment)?.unwrap_or_default();
+		let hash = expected.spending_block.hash;
+		let mut matching = records.iter().filter(|r| r.spending_block.hash == hash);
+		if matching.next() == Some(&expected) && matching.next().is_none() {
+			return Ok(false);
+		}
+		records.retain(|r| r.spending_block.hash != hash);
+		Self::append_spent_commitment(&mut records, expected)?;
+		self.db
+			.set(Table::SPENT_COMMITMENTS, commitment.as_ref(), &records)?;
+		Ok(true)
+	}
+
 	fn append_spent_commitment(
 		spent_list: &mut Vec<SpentCommitmentRecord>,
 		record: SpentCommitmentRecord,
@@ -401,8 +404,7 @@ impl<'a> Batch<'a> {
 	/// Return retained-block spends recorded for `spent`.
 	///
 	/// `None` means no retained indexed block is known to have spent this
-	/// commitment. It is only safe to interpret this as a replay-check miss after
-	/// `is_spent_commitment_record_index_complete()` has returned true.
+	/// commitment.
 	pub fn get_spent_commitments(
 		&self,
 		spent: &Commitment,
@@ -410,45 +412,10 @@ impl<'a> Batch<'a> {
 		self.db.get(Table::SPENT_COMMITMENTS, spent.as_ref())
 	}
 
-	/// DB flag representing a complete kernel excess index.
-	/// Default to false if flag not present.
-	pub fn is_kernel_pos_index_complete(&self) -> Result<bool, Error> {
-		self.get_bool_flag(KERNEL_POS_INDEX_COMPLETE)
-	}
-
-	/// Set DB flag representing a complete kernel excess index.
-	pub fn set_kernel_pos_index_complete(&self, complete: bool) -> Result<(), Error> {
-		self.set_bool_flag(KERNEL_POS_INDEX_COMPLETE, complete)
-	}
-
-	/// DB flag representing a complete output_pos index.
-	/// Default to false if flag not present.
-	pub fn is_output_pos_index_complete(&self) -> Result<bool, Error> {
-		self.get_bool_flag(OUTPUT_POS_INDEX_COMPLETE)
-	}
-
-	/// Set DB flag representing a complete output_pos index.
-	pub fn set_output_pos_index_complete(&self, complete: bool) -> Result<(), Error> {
-		self.set_bool_flag(OUTPUT_POS_INDEX_COMPLETE, complete)
-	}
-
-	/// The index contains validated spent positions for all retained bodies.
-	pub fn is_spent_commitment_record_index_complete(&self) -> Result<bool, Error> {
-		self.get_bool_flag(SPENT_COMMITMENT_RECORD_INDEX_COMPLETE)
-	}
-
-	/// Set the exact spent-occurrence index completeness flag.
-	pub fn set_spent_commitment_record_index_complete(&self, complete: bool) -> Result<(), Error> {
-		self.set_bool_flag(SPENT_COMMITMENT_RECORD_INDEX_COMPLETE, complete)
-	}
-
 	// Body flags are cleared with the PMMRs. Migration flags survive a body reset.
 	fn flag_table(flag: &str) -> Table {
 		match flag {
-			PIBD_IN_PROGRESS
-			| KERNEL_POS_INDEX_COMPLETE
-			| OUTPUT_POS_INDEX_COMPLETE
-			| SPENT_COMMITMENT_RECORD_INDEX_COMPLETE => Table::STATE,
+			PIBD_IN_PROGRESS => Table::STATE,
 			_ => Table::META,
 		}
 	}
@@ -594,6 +561,26 @@ impl<'a> Batch<'a> {
 		self.db.set(Table::OUTPUT_POS, commit.as_ref(), &pos)
 	}
 
+	/// Number of indexed kernel positions, including repeated excesses.
+	pub fn kernel_pos_count(&self) -> Result<u64, Error> {
+		self.db.entry_count(Table::KERNEL_POS)
+	}
+
+	/// Check one exact occurrence. An unreadable index value can be rebuilt,
+	/// but a database read failure must still abort startup.
+	pub(crate) fn kernel_pos_matches(
+		&self,
+		excess: &Commitment,
+		expected: KernelPos,
+	) -> Result<bool, Error> {
+		let key = commit_pos_key(excess, expected.pos);
+		match self.db.get::<KernelPos>(Table::KERNEL_POS, &key) {
+			Ok(entry) => Ok(entry == Some(expected)),
+			Err(Error::SerErr(_)) => Ok(false),
+			Err(e) => Err(e),
+		}
+	}
+
 	/// Save kernel_pos and block height to index.
 	pub fn save_kernel_pos(&self, excess: &Commitment, pos: KernelPos) -> Result<(), Error> {
 		self.db
@@ -682,11 +669,6 @@ impl<'a> Batch<'a> {
 	/// Clear recent NRD history before rebuilding it from the kernel PMMR.
 	pub fn clear_nrd_kernel_index(&self) -> Result<(), Error> {
 		self.db.clear(Table::NRD)
-	}
-
-	/// Clear up to `limit` retained spent commitment replay index entries.
-	pub fn clear_spent_commitment_index_chunk(&self, limit: usize) -> Result<usize, Error> {
-		self.db.clear_chunk(Table::SPENT_COMMITMENTS, limit)
 	}
 
 	/// Delete the output_pos index entry for a spent output.
@@ -1539,13 +1521,13 @@ mod tests {
 			batch
 				.save_kernel_pos(&excess, KernelPos { pos: 3, height: 2 })
 				.unwrap();
-			batch.set_kernel_pos_index_complete(true).unwrap();
+			assert_eq!(batch.kernel_pos_count().unwrap(), 3);
 			batch.commit().unwrap();
 		}
 
 		{
 			let batch = store.batch_read().unwrap();
-			assert!(batch.is_kernel_pos_index_complete().unwrap());
+			assert_eq!(batch.kernel_pos_count().unwrap(), 3);
 			let positions = batch
 				.kernel_pos_iter(&excess)
 				.unwrap()
@@ -1563,6 +1545,7 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			batch.delete_kernel_pos(&excess, 3).unwrap();
+			assert_eq!(batch.kernel_pos_count().unwrap(), 2);
 			batch.commit().unwrap();
 		}
 
@@ -1633,96 +1616,6 @@ mod tests {
 				.collect::<Result<Vec<_>, _>>()
 				.unwrap();
 			assert!(remaining.is_empty());
-		}
-
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
-	fn spent_commitment_record_index_complete_flag_defaults_false_and_roundtrips() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = "target/spent_commitment_record_index_complete_flag_roundtrips";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStateStore::new(0, chain_dir).unwrap();
-
-		{
-			let batch = store.batch_read().unwrap();
-			assert!(!batch.is_spent_commitment_record_index_complete().unwrap());
-		}
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(true)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let batch = store.batch_read().unwrap();
-			assert!(batch.is_spent_commitment_record_index_complete().unwrap());
-		}
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(false)
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let batch = store.batch_read().unwrap();
-			assert!(!batch.is_spent_commitment_record_index_complete().unwrap());
-		}
-
-		drop(store);
-		let _ = fs::remove_dir_all(chain_dir);
-	}
-
-	#[test]
-	fn clear_spent_commitment_index_chunk_deletes_bounded_batches() {
-		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let chain_dir = "target/clear_spent_commitment_index_chunk_deletes_bounded_batches";
-		let _ = fs::remove_dir_all(chain_dir);
-		let store = ChainStateStore::new(0, chain_dir).unwrap();
-		let first_commit = Commitment::from_vec(vec![5; 33]).unwrap();
-		let second_commit = Commitment::from_vec(vec![6; 33]).unwrap();
-
-		{
-			let batch = store.batch_write().unwrap();
-			batch
-				.save_spent_commitments(&first_commit, test_spent_record(1))
-				.unwrap();
-			batch
-				.save_spent_commitments(&second_commit, test_spent_record(2))
-				.unwrap();
-			batch.commit().unwrap();
-		}
-
-		{
-			let batch = store.batch_write().unwrap();
-			assert_eq!(batch.clear_spent_commitment_index_chunk(1).unwrap(), 1);
-			batch.commit().unwrap();
-		}
-
-		{
-			let batch = store.batch_write().unwrap();
-			assert_eq!(batch.clear_spent_commitment_index_chunk(10).unwrap(), 1);
-			batch.commit().unwrap();
-		}
-
-		{
-			let batch = store.batch_read().unwrap();
-			assert!(batch
-				.get_spent_commitments(&first_commit)
-				.unwrap()
-				.is_none());
-			assert!(batch
-				.get_spent_commitments(&second_commit)
-				.unwrap()
-				.is_none());
 		}
 
 		drop(store);

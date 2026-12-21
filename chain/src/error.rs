@@ -113,12 +113,6 @@ pub enum Error {
 	/// Tx kernel not found
 	#[error("Tx kernel not found")]
 	TxKernelNotFound,
-	/// The full kernel excess index is not complete enough to serve lookups.
-	#[error("Kernel position index is incomplete")]
-	KernelPosIndexIncomplete,
-	/// The retained spent commitment replay index is not complete enough to serve lookups.
-	#[error("Retained spent commitment index is incomplete")]
-	SpentCommitmentIndexIncomplete,
 	/// output spent
 	#[error("Output is spent")]
 	OutputSpent,
@@ -324,8 +318,6 @@ impl Error {
 			| Error::FileReadErr(_)
 			| Error::IOErr(_)
 			| Error::SerErr(_)
-			| Error::KernelPosIndexIncomplete
-			| Error::SpentCommitmentIndexIncomplete
 			| Error::TxHashSetErr(_)
 			| Error::PMMRErr(_)
 			| Error::RewindBeyondHorizon { .. }
@@ -425,7 +417,6 @@ mod tests {
 			Error::ChainRestartRequired,
 			Error::Stopped,
 			Error::Bitmap,
-			Error::KernelPosIndexIncomplete,
 			Error::RewindBeyondHorizon {
 				head_height: 100,
 				target_height: 29,

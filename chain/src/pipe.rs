@@ -231,16 +231,8 @@ pub fn check_against_spent_output(
 	let local_branch_blocks_list = local_branch_blocks.unwrap_or(&empty_vec);
 	let local_branch_blocks_set = HashSet::<&Hash>::from_iter(local_branch_blocks_list.iter());
 
-	// This is deliberately a best-effort check over locally indexed blocks.
-	// "Complete" means the canonical body window has a trusted baseline; it does
-	// not promise pre-PIBD history or coverage of old retained forks. Subsequent
-	// block validation adds canonical and fork records incrementally. Missing
-	// historical coverage must not trigger chain resets because it can also occur
-	// during synchronization and reorgs.
-	if !batch.is_spent_commitment_record_index_complete()? {
-		return Err(Error::SpentCommitmentIndexIncomplete);
-	}
-
+	// PIBD restores no pre-snapshot spends. Only locally retained blocks
+	// contribute records to the replay check.
 	for commit in output_commits {
 		let commit_hash = batch.get_spent_commitments(&commit)?; // check to see if this commitment is in the spent records in db
 		if let Some(c_hash) = commit_hash {

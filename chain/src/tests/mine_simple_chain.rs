@@ -677,16 +677,11 @@ fn init_output_pos_index_rebuilds_missing_genesis_output_at_height_zero() {
 	let commit = genesis.outputs()[0].commitment();
 	let chain = init_chain(&secp, chain_dir, genesis);
 	let store = chain.get_store_for_tests();
-	assert!(store
-		.batch_read()
-		.unwrap()
-		.is_output_pos_index_complete()
-		.unwrap());
+	let original = store.get_output_pos_height(&commit).unwrap().unwrap();
 
 	{
 		let batch = store.batch_write().unwrap();
 		batch.delete_output_pos_height(&commit).unwrap();
-		batch.set_output_pos_index_complete(false).unwrap();
 		batch.commit().unwrap();
 	}
 
@@ -700,11 +695,10 @@ fn init_output_pos_index_rebuilds_missing_genesis_output_at_height_zero() {
 
 	let header = chain.get_header_for_output(commit).unwrap();
 	assert_eq!(header.height, 0);
-	assert!(store
-		.batch_read()
-		.unwrap()
-		.is_output_pos_index_complete()
-		.unwrap());
+	assert_eq!(
+		store.get_output_pos_height(&commit).unwrap(),
+		Some(original)
+	);
 	clean_output_dir(chain_dir);
 }
 
@@ -1066,26 +1060,138 @@ fn get_header_for_output_uses_body_chain_when_header_pmmr_is_on_fork() {
 	clean_output_dir(&chain_dir);
 }
 
-// Mark the kernel index incomplete after mining a block. Even a lookup for
-// a known kernel must report KernelPosIndexIncomplete until the rebuild ends.
 #[test]
-fn get_kernel_height_rejects_incomplete_index() {
+fn startup_rebuilds_missing_kernel_position() {
 	let dir = mwc_crates::tempfile::tempdir().unwrap();
-	let chain = mine_chain(dir.path().to_str().unwrap(), 3);
+	let path = dir.path().to_str().unwrap();
+	let chain = mine_chain(path, 3);
+	let genesis = chain.get_block_for_header(&chain.genesis()).unwrap();
 	let block = chain
 		.get_block_for_header(&chain.head_header().unwrap())
 		.unwrap();
-	let store = chain.get_store_for_tests();
+	let excess = block.kernels()[0].excess;
+	let (_, height, pos) = chain
+		.get_kernel_height(&excess, None, None)
+		.unwrap()
+		.unwrap();
 	{
+		let store = chain.get_store_for_tests();
 		let batch = store.batch_write().unwrap();
-		batch.set_kernel_pos_index_complete(false).unwrap();
+		batch.delete_kernel_pos(&excess, pos).unwrap();
+		assert_eq!(
+			batch.kernel_pos_count().unwrap() + 1,
+			block.header.kernel_mmr_count().unwrap()
+		);
 		batch.commit().unwrap();
 	}
-	match chain.get_kernel_height(&block.kernels()[0].excess, None, None) {
-		Err(mwc_chain::Error::KernelPosIndexIncomplete) => {}
-		other => panic!("expected incomplete kernel index error, got {:?}", other),
-	}
+	drop(chain);
+
+	let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let chain = init_chain(&secp, path, genesis);
+	let (kernel, restored_height, restored_pos) = chain
+		.get_kernel_height(&excess, None, None)
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		(kernel.excess, restored_height, restored_pos),
+		(excess, height, pos)
+	);
 }
+
+#[test]
+fn startup_repairs_kernel_index_corruption_with_unchanged_count() {
+	use mwc_store::Table;
+
+	let dir = mwc_crates::tempfile::tempdir().unwrap();
+	let path = dir.path().to_str().unwrap();
+	let mut chain = mine_chain(path, 4);
+	let genesis = chain.get_block_for_header(&chain.genesis()).unwrap();
+	let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let restart = |skip_validation| {
+		Chain::init(
+			&secp,
+			0,
+			path.to_owned(),
+			Arc::new(NoopAdapter {}),
+			genesis.clone(),
+			pow::verify_size,
+			false,
+			HashSet::new(),
+			None,
+			None,
+			skip_validation,
+		)
+		.unwrap()
+	};
+	let rows = |chain: &Chain| {
+		let store = chain.get_store_for_tests();
+		let batch = store.batch_read().unwrap();
+		batch
+			.db
+			.rows(Table::KERNEL_POS, &[])
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap()
+	};
+	let expected = rows(&chain);
+	let (key, value) = &expected[0];
+	let position: KernelPos = mwc_core::ser::deserialize_db(0, value).unwrap();
+	let mut wrong_key = key.clone();
+	wrong_key[0] ^= 1;
+	for (bad_key, bad_value) in [
+		(
+			key,
+			mwc_core::ser::serialize_db(
+				0,
+				&KernelPos {
+					height: position.height + 1,
+					..position
+				},
+			)
+			.unwrap(),
+		),
+		(
+			key,
+			mwc_core::ser::serialize_db(
+				0,
+				&KernelPos {
+					pos: position.pos + 1,
+					..position
+				},
+			)
+			.unwrap(),
+		),
+		(&wrong_key, value.clone()),
+		(key, vec![]),
+	] {
+		{
+			let store = chain.get_store_for_tests();
+			let batch = store.batch_write().unwrap();
+			batch.db.delete(Table::KERNEL_POS, key).unwrap();
+			batch
+				.db
+				.put_bytes(Table::KERNEL_POS, bad_key, &bad_value)
+				.unwrap();
+			batch.commit().unwrap();
+		}
+		drop(chain);
+		let skipped = restart(true);
+		assert_eq!(rows(&skipped).len(), expected.len());
+		assert_ne!(rows(&skipped), expected);
+		drop(skipped);
+		chain = restart(false);
+		assert_eq!(rows(&chain), expected);
+	}
+	{
+		let store = chain.get_store_for_tests();
+		let batch = store.batch_write().unwrap();
+		batch.db.delete(Table::KERNEL_POS, key).unwrap();
+		batch.commit().unwrap();
+	}
+	drop(chain);
+	assert_eq!(rows(&restart(true)), expected);
+}
+
 #[test]
 fn get_kernel_height_rejects_stale_kernel_pos_height() {
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
@@ -1208,7 +1314,7 @@ fn fork_point_descends_when_header_head_is_below_body_head() {
 	let kc = ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
 		.unwrap();
 	let genesis = global::get_genesis_block(&secp, 0).unwrap();
-	let chain = init_chain(&secp, &chain_dir, genesis);
+	let chain = init_chain(&secp, &chain_dir, genesis.clone());
 	let context_id = chain.get_context_id();
 
 	let block_a = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, 1);
@@ -1229,6 +1335,15 @@ fn fork_point_descends_when_header_head_is_below_body_head() {
 		Tip::try_from_header(&header_fork).unwrap()
 	);
 	assert!(header_fork.height < body_block.header.height);
+
+	// The last kernel is above HEADER_HEAD and belongs to the body branch.
+	drop(chain);
+	let chain = init_chain_accepting_test_pow(&secp, &chain_dir, genesis);
+	let (_, height, _) = chain
+		.get_kernel_height(&body_block.kernels()[0].excess, None, None)
+		.unwrap()
+		.unwrap();
+	assert_eq!(height, body_block.header.height);
 
 	let fork_point = chain.fork_point().unwrap();
 	assert_eq!(
@@ -2520,8 +2635,10 @@ fn archive_bitmap_matches_rewind_across_spends() {
 
 #[test]
 fn block_series_rewinds_an_in_batch_spend() {
-	global::set_local_chain_type(ChainTypes::AutomatedTesting);
-	global::set_local_nrd_enabled(false);
+	use super::chain_test_helper::GlobalChainConfigGuard;
+	use mwc_store::Table;
+
+	let _config = GlobalChainConfigGuard::automated_testing_with_nrd_enabled();
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 	let kc = ExtKeychain::from_seed(&secp, &[42; 32], false).unwrap();
 	let pb = ProofBuilder::new(&secp, &kc).unwrap();
@@ -2529,13 +2646,15 @@ fn block_series_rewinds_an_in_batch_spend() {
 	let target_dir = mwc_crates::tempfile::tempdir().unwrap();
 	let genesis = global::get_genesis_block(&secp, 0).unwrap();
 	let source = init_chain(&secp, source_dir.path().to_str().unwrap(), genesis.clone());
-	let target = init_chain(&secp, target_dir.path().to_str().unwrap(), genesis);
+	let target_path = target_dir.path().to_str().unwrap();
+	let target = init_chain(&secp, target_path, genesis.clone());
 	let reward = consensus::MWC_FIRST_GROUP_REWARD;
 	let spend = build::transaction(
 		0,
 		&mut secp,
-		KernelFeatures::Plain {
+		KernelFeatures::NoRecentDuplicate {
 			fee: 20_000u32.try_into().unwrap(),
+			relative_height: mwc_core::core::NRDRelativeHeight::new(2).unwrap(),
 		},
 		&[
 			build::feature_input(
@@ -2553,16 +2672,32 @@ fn block_series_rewinds_an_in_batch_spend() {
 		&pb,
 	)
 	.unwrap();
+	let rows = |chain: &Chain, table| {
+		let store = chain.get_store_for_tests();
+		let batch = store.batch_read().unwrap();
+		batch
+			.db
+			.rows(table, &[])
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap()
+	};
+	let position_tables = [Table::OUTPUT_POS, Table::KERNEL_POS, Table::NRD];
+	let indexes = |chain: &Chain| position_tables.map(|table| rows(chain, table));
+	let spends =
+		|chain: &Chain| [Table::SPENT, Table::SPENT_COMMITMENTS].map(|table| rows(chain, table));
 	let mut blocks = Vec::new();
-	for height in 1..=6 {
+	let mut expected = Vec::new();
+	for height in 1..=10 {
 		let prev = source.head_header().unwrap();
-		let txs = if height == 5 {
+		let txs = if height == 9 {
 			std::slice::from_ref(&spend)
 		} else {
 			&[]
 		};
 		let block = prepare_block_tx(&mut secp, &kc, &prev, &source, height, txs);
 		process_block(&mut secp, &source, &block);
+		expected.push(indexes(&source));
 		blocks.push(block);
 	}
 	process_block(&mut secp, &target, &blocks[0]);
@@ -2592,7 +2727,38 @@ fn block_series_rewinds_an_in_batch_spend() {
 	assert_eq!(target.head().unwrap(), source.head().unwrap());
 	let coinbase = blocks[1].outputs()[0].commitment();
 	assert!(target.get_unspent(coinbase).unwrap().is_none());
-	for block in blocks.iter().rev().skip(1) {
+	let head = source.head_header().unwrap();
+	let [outputs, kernels, nrd] = expected.last().unwrap();
+	assert_eq!(outputs.len() as u64, head.output_mmr_count().unwrap() - 1);
+	assert_eq!(kernels.len() as u64, head.kernel_mmr_count().unwrap());
+	assert_eq!(nrd.len(), 1);
+	let retained = spends(&source);
+	assert_eq!(retained[1].len(), 1);
+	assert_eq!(spends(&target), retained);
+	assert_eq!(indexes(&target), *expected.last().unwrap());
+	// The same rebuilds used after PIBD must produce the incremental indexes.
+	{
+		let trees = target.get_txhashset_for_test();
+		let trees = trees.read();
+		let store = target.get_store_for_tests();
+		let batch = store.batch_write().unwrap();
+		for table in position_tables {
+			batch.db.clear(table).unwrap();
+		}
+		trees.init_kernel_pos_index(&batch, None, None).unwrap();
+		trees.init_output_pos_index(&batch, None, None).unwrap();
+		trees
+			.init_recent_kernel_pos_index(&batch, None, None)
+			.unwrap();
+		batch.db.clear(Table::SPENT_COMMITMENTS).unwrap();
+		batch.commit().unwrap();
+	}
+	assert_eq!(indexes(&target), *expected.last().unwrap());
+	drop(target);
+	let target = init_chain_accepting_test_pow(&secp, target_path, genesis);
+	assert_eq!(spends(&target), retained);
+	assert_eq!(indexes(&target), *expected.last().unwrap());
+	for (block, positions) in blocks.iter().zip(&expected).rev().skip(1) {
 		target
 			.reset_chain_head(&secp, &block.header, mwc_chain::ChainHeadReset::Body)
 			.unwrap();
@@ -2600,10 +2766,23 @@ fn block_series_rewinds_an_in_batch_spend() {
 		assert_eq!(target.header_head().unwrap(), source.head().unwrap());
 		assert_eq!(
 			target.get_unspent(coinbase).unwrap().is_some(),
-			(2..5).contains(&block.header.height)
+			(2..9).contains(&block.header.height)
 		);
+		assert_eq!(
+			indexes(&target),
+			*positions,
+			"height {}",
+			block.header.height
+		);
+		// A body rewind retains blocks and their spends for a later reorg.
+		assert_eq!(spends(&target), retained);
 		target.validate(&secp, false).unwrap();
 	}
+	target
+		.reset_chain_head(&secp, &head, mwc_chain::ChainHeadReset::Body)
+		.unwrap();
+	assert_eq!(indexes(&target), indexes(&source));
+	assert_eq!(spends(&target), retained);
 }
 
 #[test]
@@ -2735,11 +2914,8 @@ fn spent_output_replay_within_cut_through_horizon_is_rejected() {
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 
 	{
-		let chain = init_chain(
-			&secp,
-			&chain_dir,
-			global::get_genesis_block(&secp, 0).unwrap(),
-		);
+		let genesis = global::get_genesis_block(&secp, 0).unwrap();
+		let chain = init_chain(&secp, &chain_dir, genesis.clone());
 		let kc =
 			ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
 				.unwrap();
@@ -2859,6 +3035,90 @@ fn spent_output_replay_within_cut_through_horizon_is_rejected() {
 		)
 		.unwrap();
 		assert_eq!(recreate.outputs()[0].commitment(), replayed_commitment);
+		assert!(matches!(
+			chain.replay_attack_check(&recreate),
+			Err(mwc_chain::Error::ReplayAttack(..))
+		));
+		let restart = |skip_validation| {
+			Chain::init(
+				&secp,
+				0,
+				chain_dir.clone(),
+				Arc::new(NoopAdapter {}),
+				genesis.clone(),
+				accept_test_pow,
+				false,
+				HashSet::new(),
+				None,
+				None,
+				skip_validation,
+			)
+		};
+		let store = chain.get_store_for_tests();
+		let batch = store.batch_write().unwrap();
+		let expected = batch
+			.get_spent_commitments(&replayed_commitment)
+			.unwrap()
+			.unwrap();
+		let previous = batch.get_spent_index(&head.prev_hash).unwrap();
+		batch.db.clear(mwc_store::Table::SPENT_COMMITMENTS).unwrap();
+		// A bad source in the previous block must roll back the HEAD repair too.
+		let mut bad = previous.clone();
+		bad[0].position.height += 1;
+		batch.save_spent_index(&head.prev_hash, &bad).unwrap();
+		batch.commit().unwrap();
+		drop(chain);
+		drop(store);
+		assert!(matches!(
+			restart(false),
+			Err(mwc_chain::Error::InvalidPersistedChainState(message)) if message.contains("invalid output position")
+		));
+		{
+			let store = mwc_chain::ChainStateStore::new(0, &chain_dir).unwrap();
+			let batch = store.batch_write().unwrap();
+			assert!(batch
+				.get_spent_commitments(&replayed_commitment)
+				.unwrap()
+				.is_none());
+			batch.save_spent_index(&head.prev_hash, &previous).unwrap();
+			batch.commit().unwrap();
+		}
+		{
+			let chain = restart(false).unwrap();
+			let store = chain.get_store_for_tests();
+			let batch = store.batch_write().unwrap();
+			assert_eq!(
+				batch
+					.get_spent_commitments(&replayed_commitment)
+					.unwrap()
+					.unwrap(),
+				expected
+			);
+			assert!(batch
+				.get_spent_commitments(&previous[0].commitment)
+				.unwrap()
+				.is_some());
+			let mut wrong = expected[0];
+			wrong.spent_output.pos = 0;
+			batch
+				.delete_spent_commitments(&replayed_commitment, &head.hash(0).unwrap())
+				.unwrap();
+			batch
+				.save_spent_commitments(&replayed_commitment, wrong)
+				.unwrap();
+			batch.commit().unwrap();
+		}
+		let chain = restart(true).unwrap();
+		assert_eq!(
+			chain
+				.get_store_for_tests()
+				.batch_read()
+				.unwrap()
+				.get_spent_commitments(&replayed_commitment)
+				.unwrap()
+				.unwrap(),
+			expected
+		);
 		let recreate_block = prepare_block_tx(&mut secp, &kc, &head, &chain, 6, &[recreate]);
 		let err = chain
 			.process_block(
@@ -3410,7 +3670,7 @@ fn spend_in_fork_and_compact() {
 		// a later reorg must not depend on scanning output history to recover them.
 		let spent_commitment = b.outputs()[0].commitment();
 		let store = chain.get_store_for_tests();
-		let batch = store.batch_read().unwrap();
+		let batch = store.batch_write().unwrap();
 		assert!(batch.get_spent_index(&fork_tx1_spend_hash).is_ok());
 		let records = batch
 			.get_spent_commitments(&spent_commitment)
@@ -3422,8 +3682,27 @@ fn spend_in_fork_and_compact() {
 		assert!(records
 			.iter()
 			.any(|record| { record.spending_block.hash == fork_tx1_spend_hash }));
-		drop(batch);
+		batch
+			.delete_spent_commitments(&spent_commitment, &main_tx1_spend_hash)
+			.unwrap();
+		batch.commit().unwrap();
 		drop(store);
+		drop(chain);
+
+		let chain = init_chain_accepting_test_pow(
+			&secp,
+			".mwc6",
+			global::get_genesis_block(&secp, 0).unwrap(),
+		);
+		let repaired = chain
+			.get_store_for_tests()
+			.batch_read()
+			.unwrap()
+			.get_spent_commitments(&spent_commitment)
+			.unwrap()
+			.unwrap();
+		assert_eq!(repaired.len(), records.len());
+		assert!(records.iter().all(|record| repaired.contains(record)));
 
 		// check state
 		let head = chain.head_header().unwrap();
@@ -3492,8 +3771,8 @@ fn spend_in_fork_and_compact() {
 }
 
 #[test]
-fn compact_skips_output_pos_rebuild_when_index_complete() {
-	let chain_dir = test_chain_dir("compact_skips_output_pos_rebuild_when_index_complete");
+fn compact_does_not_rebuild_output_pos_index() {
+	let chain_dir = test_chain_dir("compact_does_not_rebuild_output_pos_index");
 	clean_output_dir(&chain_dir);
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
@@ -3528,7 +3807,6 @@ fn compact_skips_output_pos_rebuild_when_index_complete() {
 			.is_some());
 		{
 			let batch = store.batch_write().unwrap();
-			assert!(batch.is_output_pos_index_complete().unwrap());
 			batch.delete_output_pos_height(&genesis_commit).unwrap();
 			batch.commit().unwrap();
 		}

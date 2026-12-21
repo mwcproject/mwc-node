@@ -61,7 +61,6 @@ use std::time::Instant;
 #[cfg(test)]
 use mwc_core::libtx::coinbase_binding::unspent_bitmap_hash;
 
-const KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE: usize = 10_000;
 const COMMIT_SUM_BATCH_SIZE: usize = 10_000;
 const INDEX_REBUILD_LOG_INTERVAL_SECS: u64 = 1;
 const PERSISTED_ANCESTRY_LOG_INTERVAL_SECS: u64 = 5;
@@ -272,16 +271,6 @@ fn checked_bitmap_positions_for_inputs(
 	Ok(block_bitmap.iter().map(u64::from).collect())
 }
 
-fn require_spent_commitment_record_index(operation: &str, batch: &Batch<'_>) -> Result<(), Error> {
-	if !batch.is_spent_commitment_record_index_complete()? {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"{} requires a complete exact spent commitment record index",
-			operation
-		)));
-	}
-	Ok(())
-}
-
 fn spent_commitment_record_for_block(
 	operation: &str,
 	commitment: &Commitment,
@@ -321,6 +310,76 @@ fn spent_commitment_record_for_block(
 		)));
 	}
 	Ok(record)
+}
+
+// Join each bounded window before yielding leaves. The caller can advance its
+// header cursor and update the NRD index in order, with no readers still active.
+fn read_leaves_in_order<T: Send>(
+	context_id: u32,
+	mut positions: impl Iterator<Item = Result<u64, pmmr::Error>>,
+	stop_state: &Option<Arc<StopState>>,
+	read: impl Fn(u64) -> Result<T, Error> + Sync,
+) -> impl Iterator<Item = Result<T, Error>> {
+	const WINDOW_SIZE: usize = 16_384;
+	const MIN_LEAVES_PER_WORKER: usize = 1_024;
+	let cores = num_cpus::get();
+	let decode = move |chunk: &[u64]| {
+		chunk
+			.iter()
+			.map(|&pos| {
+				TxHashSet::check_stop_state(stop_state)?;
+				read(pos)
+			})
+			.collect::<Result<Vec<_>, Error>>()
+	};
+	let mut next_window = move || -> Result<Vec<Vec<T>>, Error> {
+		TxHashSet::check_stop_state(stop_state)?;
+		let positions = positions
+			.by_ref()
+			.take(WINDOW_SIZE)
+			.collect::<Result<Vec<_>, _>>()?;
+		let workers = cores.min(positions.len() / MIN_LEAVES_PER_WORKER);
+		if workers <= 1 {
+			return Ok(vec![decode(&positions)?]);
+		}
+
+		let nrd_enabled = global::is_nrd_enabled(context_id);
+		crossbeam::thread::scope(|scope| {
+			let mut tasks = Vec::with_capacity(workers);
+			for chunk in positions.chunks(positions.len().div_ceil(workers)) {
+				let decode = &decode;
+				let task = scope
+					.builder()
+					.spawn(move |_| {
+						global::set_local_nrd_enabled(nrd_enabled);
+						decode(chunk)
+					})
+					.map_err(|e| Error::Other(format!("failed to spawn leaf reader: {}", e)))?;
+				tasks.push(task);
+			}
+			tasks
+				.into_iter()
+				.map(|task| {
+					task.join()
+						.map_err(|_| Error::Other("leaf reader panicked".into()))?
+				})
+				.collect()
+		})
+		.map_err(|_| Error::Other("leaf reader scope failed".into()))?
+	};
+	let mut ready = Vec::<Vec<T>>::new().into_iter().flatten();
+	std::iter::from_fn(move || {
+		if let Some(leaf) = ready.next() {
+			return Some(Ok(leaf));
+		}
+		match next_window() {
+			Ok(window) => {
+				ready = window.into_iter().flatten();
+				ready.next().map(Ok)
+			}
+			Err(e) => Some(Err(e)),
+		}
+	})
 }
 
 #[derive(Clone, Copy)]
@@ -980,7 +1039,6 @@ impl<'tx> TxHashSetTrees<'tx> {
 		block_bitmap: &Bitmap,
 		batch: &Batch<'_>,
 	) -> Result<(), Error> {
-		require_spent_commitment_record_index("compact input bitmap", batch)?;
 		let spending_block = HashHeight {
 			hash: block.hash(batch.get_context_id())?,
 			height: block.header.height,
@@ -1231,39 +1289,22 @@ impl<'tx> TxHashSetTrees<'tx> {
 		Ok(())
 	}
 
-	/// (Re)build the full kernel excess index in committed chunks.
-	pub fn init_kernel_pos_index_chunked(
+	/// Rebuild the full kernel excess index in the caller's write transaction.
+	pub fn init_kernel_pos_index(
 		&self,
-		store: &ChainStateStore,
+		batch: &Batch<'_>,
 		status: Option<Arc<NodeSyncStatus>>,
 		stop_state: Option<Arc<StopState>>,
 	) -> Result<(), Error> {
-		let snapshot = store.batch_read()?;
-		self.build_kernel_pos_index(
-			store,
-			&snapshot,
-			snapshot.head_header()?,
-			status,
-			stop_state,
-		)
-	}
-
-	// PIBD indexes the validated archive before moving the body head off genesis.
-	pub(super) fn build_kernel_pos_index(
-		&self,
-		store: &ChainStateStore,
-		snapshot: &Batch<'_>,
-		mut current: BlockHeader,
-		status: Option<Arc<NodeSyncStatus>>,
-		stop_state: Option<Arc<StopState>>,
-	) -> Result<(), Error> {
-		let tree = PMMRBackend::<TxKernel>::from_batch(&snapshot.db, Tree::Kernel)?;
-		let kernel_size = tree.unpruned_size()?;
+		Self::check_stop_state(&stop_state)?;
+		let mut current = batch.head_header()?;
+		let kernels = PMMRBackend::<TxKernel>::from_batch(&batch.db, Tree::Kernel)?;
+		let kernel_size = kernels.unpruned_size()?;
 		let now = Instant::now();
 		let context_id = self.commit_index.get_context_id();
 		if current.kernel_mmr_size != kernel_size {
 			return Err(Error::TxHashSetErr(format!(
-				"init_kernel_pos_index_chunked body HEAD kernel MMR size {} does not match txhashset size {}",
+				"init_kernel_pos_index body HEAD kernel MMR size {} does not match txhashset size {}",
 				current.kernel_mmr_size,
 				kernel_size
 			)));
@@ -1271,21 +1312,14 @@ impl<'tx> TxHashSetTrees<'tx> {
 		let total_kernels = pmmr::n_leaves(kernel_size)?;
 		let status_throttle = SyncStatusUpdateThrottle::new();
 		let mut last_progress_log = Instant::now();
-		let cleared = Self::clear_kernel_pos_index_chunked(store, &stop_state)?;
-
-		let kernel_pmmr = ReadonlyPMMR::at(&tree, kernel_size);
-		let mut batch = store.batch_write()?;
-		let mut pending = 0usize;
 		let mut total = 0u64;
 		let mut visited = HashSet::new();
 
 		info!(
-			"init_kernel_pos_index_chunked: starting full kernel_pos index rebuild, cleared {} entries, kernel_mmr_size {}, kernels {}, chunk size {}",
-			cleared,
-			kernel_size,
-			total_kernels,
-			KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE,
+			"init_kernel_pos_index: starting full kernel_pos index rebuild, kernel_mmr_size {}, kernels {}",
+			kernel_size, total_kernels,
 		);
+		batch.clear_kernel_pos_index()?;
 		Self::update_kernel_pos_index_build_status(
 			&status,
 			&status_throttle,
@@ -1303,8 +1337,8 @@ impl<'tx> TxHashSetTrees<'tx> {
 					context_id,
 					&current,
 					&mut visited,
-					"init_kernel_pos_index_chunked",
-					|hash| snapshot.get_block_header(hash),
+					"init_kernel_pos_index",
+					|hash| batch.get_block_header(hash),
 				)?)
 			};
 			let prev_kernel_mmr_size = prev_header
@@ -1313,30 +1347,27 @@ impl<'tx> TxHashSetTrees<'tx> {
 				.unwrap_or(0);
 			if prev_kernel_mmr_size > current.kernel_mmr_size {
 				return Err(Error::Other(format!(
-					"init_kernel_pos_index_chunked found kernel MMR size regression at height {}: previous {}, current {}",
+					"init_kernel_pos_index found kernel MMR size regression at height {}: previous {}, current {}",
 					current.height, prev_kernel_mmr_size, current.kernel_mmr_size
 				)));
 			}
 			let current_hash = current.hash(context_id)?;
 			let start_pos = prev_kernel_mmr_size.checked_add(1).ok_or_else(|| {
 				Error::DataOverflow(format!(
-					"TxHashSet::init_kernel_pos_index_chunked, prev_kernel_mmr_size={}",
+					"TxHashSet::init_kernel_pos_index, prev_kernel_mmr_size={}",
 					prev_kernel_mmr_size
 				))
 			})?;
 			for pos in start_pos..=current.kernel_mmr_size {
 				let pos0 = pos.checked_sub(1).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"TxHashSet::init_kernel_pos_index_chunked, pos={}",
-						pos
-					))
+					Error::DataOverflow(format!("TxHashSet::init_kernel_pos_index, pos={}", pos))
 				})?;
 				if !pmmr::is_leaf(pos0) {
 					continue;
 				}
-				let kernel = kernel_pmmr.get_data(pos0)?.ok_or_else(|| {
+				let kernel = kernels.get_data(pos0)?.ok_or_else(|| {
 					Error::TxHashSetErr(format!(
-						"init_kernel_pos_index_chunked missing kernel PMMR data at pos {} for header {} at {}",
+						"init_kernel_pos_index missing kernel PMMR data at pos {} for header {} at {}",
 						pos, current_hash, current.height
 					))
 				})?;
@@ -1347,32 +1378,25 @@ impl<'tx> TxHashSetTrees<'tx> {
 						height: current.height,
 					},
 				)?;
-				pending += 1;
 				total = total.checked_add(1).ok_or_else(|| {
 					Error::DataOverflow(format!(
-						"TxHashSet::init_kernel_pos_index_chunked, total={}",
+						"TxHashSet::init_kernel_pos_index, total={}",
 						total
 					))
 				})?;
 
-				if pending >= KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE {
-					batch.commit()?;
-					Self::check_stop_state(&stop_state)?;
-					batch = store.batch_write()?;
-					pending = 0;
-					Self::update_kernel_pos_index_build_status(
-						&status,
-						&status_throttle,
-						total,
-						total_kernels,
-						total == total_kernels,
-					)?;
-					if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
-						info!(
-							"init_kernel_pos_index_chunked: rebuilt {} of {} kernel_pos entries",
-							total, total_kernels
-						);
-					}
+				Self::update_kernel_pos_index_build_status(
+					&status,
+					&status_throttle,
+					total,
+					total_kernels,
+					false,
+				)?;
+				if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
+					info!(
+						"init_kernel_pos_index: rebuilt {} of {} kernel_pos entries",
+						total, total_kernels
+					);
 				}
 				Self::check_stop_state(&stop_state)?;
 			}
@@ -1386,12 +1410,11 @@ impl<'tx> TxHashSetTrees<'tx> {
 
 		if total != total_kernels {
 			return Err(Error::TxHashSetErr(format!(
-				"init_kernel_pos_index_chunked rebuilt {} kernel_pos entries, expected {}",
+				"init_kernel_pos_index rebuilt {} kernel_pos entries, expected {}",
 				total, total_kernels
 			)));
 		}
-		batch.set_kernel_pos_index_complete(true)?;
-		batch.commit()?;
+		Self::check_stop_state(&stop_state)?;
 
 		Self::update_kernel_pos_index_build_status(
 			&status,
@@ -1401,34 +1424,11 @@ impl<'tx> TxHashSetTrees<'tx> {
 			true,
 		)?;
 		info!(
-			"init_kernel_pos_index_chunked: rebuilt {} entries after clearing {} entries, took {}s",
+			"init_kernel_pos_index: rebuilt {} entries, took {}s",
 			total,
-			cleared,
 			now.elapsed().as_secs(),
 		);
 		Ok(())
-	}
-
-	fn clear_kernel_pos_index_chunked(
-		store: &ChainStateStore,
-		stop_state: &Option<Arc<StopState>>,
-	) -> Result<usize, Error> {
-		let mut total = 0usize;
-		loop {
-			let batch = store.batch_write()?;
-			if total == 0 {
-				batch.set_kernel_pos_index_complete(false)?;
-			}
-			let deleted =
-				batch.clear_kernel_pos_index_chunk(KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE)?;
-			batch.commit()?;
-			Self::check_stop_state(stop_state)?;
-			total = total.saturating_add(deleted);
-			if deleted < KERNEL_POS_INDEX_REBUILD_CHUNK_SIZE {
-				break;
-			}
-		}
-		Ok(total)
 	}
 
 	/// Verify contextual kernel inclusion rules and (re)build the NRD kernel_pos
@@ -1633,12 +1633,6 @@ impl<'tx> TxHashSetTrees<'tx> {
 
 		let kernel_pmmr = ReadonlyPMMR::at(&tree, kernel_size);
 
-		let mut current_pos = prev_size.checked_add(1).ok_or_else(|| {
-			Error::DataOverflow(format!(
-				"TxHashSet::verify_kernel_pos_index, prev_size={}",
-				prev_size
-			))
-		})?;
 		let mut current_header = from_boundary;
 		let mut count = 0u64;
 		let mut applied = 0u64;
@@ -1657,116 +1651,97 @@ impl<'tx> TxHashSetTrees<'tx> {
 				})?;
 			}
 		}
-		while current_pos <= kernel_size {
-			let current_pos0 = current_pos.checked_sub(1).ok_or_else(|| {
-				Error::DataOverflow(format!(
-					"TxHashSet::verify_kernel_pos_index, current_pos={}",
-					current_pos
-				))
-			})?;
-			if pmmr::is_leaf(current_pos0) {
-				if let Some(kernel) = kernel_pmmr.get_data(current_pos0)? {
-					// Kernel MMR sizes are authenticated boundaries for each block.
-					// Use the caller's already-anchored ancestry to recover the block
-					// that first included this kernel.
-					while current_pos > current_header.kernel_mmr_size {
-						let next_height =
-							current_header.height.checked_add(1).ok_or_else(|| {
-								Error::DataOverflow(format!(
-									"TxHashSet::verify_kernel_pos_index, current_header_height={}",
-									current_header.height
-								))
-							})?;
-						if next_height > to_boundary.height {
-							return Err(Error::TxHashSetErr(format!(
+		let positions = tree.leaf_pos_iter_from(prev_size)?;
+		let kernels = read_leaves_in_order(context_id, positions, &stop_state, |pos| {
+			Ok((pos + 1, kernel_pmmr.get_data(pos)?))
+		});
+		for entry in kernels {
+			let (current_pos, kernel) = entry?;
+			if let Some(kernel) = kernel {
+				// Kernel MMR sizes are authenticated boundaries for each block.
+				// Use the caller's already-anchored ancestry to recover the block
+				// that first included this kernel.
+				while current_pos > current_header.kernel_mmr_size {
+					let next_height = current_header.height.checked_add(1).ok_or_else(|| {
+						Error::DataOverflow(format!(
+							"TxHashSet::verify_kernel_pos_index, current_header_height={}",
+							current_header.height
+						))
+					})?;
+					if next_height > to_boundary.height {
+						return Err(Error::TxHashSetErr(format!(
 								"verify_kernel_pos_index kernel position {} exceeds terminal boundary {} at {}",
 								current_pos, to_boundary.kernel_mmr_size, to_boundary.height
 							)));
-						}
-						let next_header = boundary_at_height(next_height)?;
-						if next_header.height != next_height {
-							return Err(Error::TxHashSetErr(format!(
-								"verify_kernel_pos_index expected boundary at {}, got {}",
-								next_height, next_header.height
-							)));
-						}
-						if next_header.kernel_mmr_size < current_header.kernel_mmr_size
-							|| next_header.kernel_mmr_size > to_boundary.kernel_mmr_size
-						{
-							return Err(Error::TxHashSetErr(format!(
+					}
+					let next_header = boundary_at_height(next_height)?;
+					if next_header.height != next_height {
+						return Err(Error::TxHashSetErr(format!(
+							"verify_kernel_pos_index expected boundary at {}, got {}",
+							next_height, next_header.height
+						)));
+					}
+					if next_header.kernel_mmr_size < current_header.kernel_mmr_size
+						|| next_header.kernel_mmr_size > to_boundary.kernel_mmr_size
+					{
+						return Err(Error::TxHashSetErr(format!(
 								"verify_kernel_pos_index invalid kernel MMR boundary {} at {} after {} at {}",
 								next_header.kernel_mmr_size,
 								next_header.height,
 								current_header.kernel_mmr_size,
 								current_header.height
 							)));
-						}
-						current_header = next_header;
 					}
-
-					verify_kernel_lock_height(&kernel, current_header.height)?;
-					verify_nrd_kernel_for_header_version(
-						&kernel,
-						current_header.version,
-						context_id,
-					)?;
-
-					match kernel.features {
-						KernelFeatures::NoRecentDuplicate { .. } => {
-							let new_pos = CommitPos {
-								pos: current_pos,
-								height: current_header.height,
-							};
-							apply_kernel_rules(&kernel, new_pos, batch)?;
-							// Count is used for debug purpose, data overflow is safe
-							count += 1;
-						}
-						_ => {}
-					}
+					current_header = next_header;
 				}
-				// Applied is used for UI monitoring (value is less than total), data overflow is safe
-				applied += 1;
-				if let Some(ref s) = status {
-					if status_throttle.should_update(applied == total) {
-						if build_status {
-							s.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
-								kernels: applied,
-								kernels_total: total,
-							})?;
-						} else {
-							s.update_status(SyncStatus::TxHashsetKernelsPosValidation {
-								kernel_pos: applied,
-								kernel_pos_total: total,
-							})?;
-						}
+
+				verify_kernel_lock_height(&kernel, current_header.height)?;
+				verify_nrd_kernel_for_header_version(&kernel, current_header.version, context_id)?;
+
+				match kernel.features {
+					KernelFeatures::NoRecentDuplicate { .. } => {
+						let new_pos = CommitPos {
+							pos: current_pos,
+							height: current_header.height,
+						};
+						apply_kernel_rules(&kernel, new_pos, batch)?;
+						// Count is used for debug purpose, data overflow is safe
+						count += 1;
 					}
-				}
-				if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
-					info!(
-						"verify_kernel_pos_index: {} progress {}/{} kernels ({}%)",
-						if build_status {
-							"rebuild"
-						} else {
-							"validation"
-						},
-						applied,
-						total,
-						applied.saturating_mul(100) / total.max(1)
-					);
+					_ => {}
 				}
 			}
-			if let Some(ref s) = stop_state {
-				if s.is_stopped() {
-					return Err(Error::Stopped);
+			// Applied is used for UI monitoring (value is less than total), data overflow is safe
+			applied += 1;
+			if let Some(ref s) = status {
+				if status_throttle.should_update(applied == total) {
+					if build_status {
+						s.update_status(SyncStatus::TxHashsetKernelPosIndexBuild {
+							kernels: applied,
+							kernels_total: total,
+						})?;
+					} else {
+						s.update_status(SyncStatus::TxHashsetKernelsPosValidation {
+							kernel_pos: applied,
+							kernel_pos_total: total,
+						})?;
+					}
 				}
 			}
-
-			current_pos = current_pos.checked_add(1).ok_or_else(|| {
-				Error::DataOverflow(format!(
-					"TxHashSet::verify_kernel_pos_index, current_pos={}",
-					current_pos
-				))
-			})?;
+			if Self::should_log_index_rebuild_progress(&mut last_progress_log, false) {
+				info!(
+					"verify_kernel_pos_index: {} progress {}/{} kernels ({}%)",
+					if build_status {
+						"rebuild"
+					} else {
+						"validation"
+					},
+					applied,
+					total,
+					applied.saturating_mul(100) / total.max(1)
+				);
+			}
+			Self::check_stop_state(&stop_state)?;
 		}
 
 		if let Some(ref s) = status {
@@ -1982,7 +1957,6 @@ impl<'tx> TxHashSetTrees<'tx> {
 			total_utxos,
 			true,
 		)?;
-		batch.set_output_pos_index_complete(true)?;
 		info!(
 			"init_output_pos_index: finished output_pos index rebuild, updated entries for {} of {} utxos, removed {} stale entries, took {}s",
 			updated_count,
@@ -2314,22 +2288,33 @@ impl<'a> HeaderExtension<'a> {
 	/// complete persisted non-genesis header, including its PoW, before
 	/// authenticating its database key, ancestry, and PMMR projection. Genesis is
 	/// validated separately before storage is opened by `Chain::init`.
+	/// Return kernel PMMR sizes by height for the startup kernel index check.
 	pub(crate) fn validate_persisted_ancestry(
 		&self,
 		header: &BlockHeader,
 		batch: &Batch<'_>,
 		pow_verifier: fn(u32, &BlockHeader) -> Result<(), mwc_core::pow::Error>,
 		stop_state: Option<&StopState>,
-	) -> Result<(), Error> {
+	) -> Result<Vec<u64>, Error> {
 		if stop_state.map(StopState::is_stopped).unwrap_or(false) {
 			return Err(Error::Stopped);
 		}
+		let mut sizes = Vec::new();
 		validation::run(
 			self.pmmr.get_context_id(),
 			"persisted header ancestry",
 			|v| &mut v.header_ancestry,
-			|| self.validate_persisted_ancestry_uncached(header, batch, pow_verifier, stop_state),
-		)
+			|| {
+				sizes = self.validate_persisted_ancestry_uncached(
+					header,
+					batch,
+					pow_verifier,
+					stop_state,
+				)?;
+				Ok(())
+			},
+		)?;
+		Ok(sizes)
 	}
 
 	fn validate_persisted_ancestry_uncached(
@@ -2338,7 +2323,7 @@ impl<'a> HeaderExtension<'a> {
 		batch: &Batch<'_>,
 		pow_verifier: fn(u32, &BlockHeader) -> Result<(), mwc_core::pow::Error>,
 		stop_state: Option<&StopState>,
-	) -> Result<(), Error> {
+	) -> Result<Vec<u64>, Error> {
 		let started = Instant::now();
 		info!(
 			"validate_persisted_ancestry: started, target height {}, PMMR size {}",
@@ -2353,7 +2338,7 @@ impl<'a> HeaderExtension<'a> {
 			&started,
 		);
 		match &result {
-			Ok(()) => info!(
+			Ok(_) => info!(
 				"validate_persisted_ancestry: finished successfully in {}s",
 				started.elapsed().as_secs()
 			),
@@ -2373,7 +2358,7 @@ impl<'a> HeaderExtension<'a> {
 		pow_verifier: fn(u32, &BlockHeader) -> Result<(), mwc_core::pow::Error>,
 		stop_state: Option<&StopState>,
 		started: &Instant,
-	) -> Result<(), Error> {
+	) -> Result<Vec<u64>, Error> {
 		if stop_state.map(StopState::is_stopped).unwrap_or(false) {
 			return Err(Error::Stopped);
 		}
@@ -2409,6 +2394,7 @@ impl<'a> HeaderExtension<'a> {
 			))
 		})?;
 		let mut persisted_leaf_hashes = Vec::with_capacity(leaf_capacity);
+		let mut kernel_sizes = Vec::with_capacity(leaf_capacity);
 		let mut current = header.clone();
 		let mut expected_current_hash = expected_head.last_block_h;
 		let mut last_progress_log = Instant::now();
@@ -2478,6 +2464,7 @@ impl<'a> HeaderExtension<'a> {
 				)));
 			}
 			persisted_leaf_hashes.push(stored_hash);
+			kernel_sizes.push(current.kernel_mmr_size);
 
 			let completed = next_height.saturating_sub(current.height);
 			if last_progress_log.elapsed().as_secs() >= PERSISTED_ANCESTRY_LOG_INTERVAL_SECS {
@@ -2607,7 +2594,8 @@ impl<'a> HeaderExtension<'a> {
 			));
 		}
 
-		Ok(())
+		kernel_sizes.reverse();
+		Ok(kernel_sizes)
 	}
 
 	/// The size of the header MMR.
@@ -3456,6 +3444,72 @@ impl<'a> Extension<'a> {
 		Ok(())
 	}
 
+	/// Check the reverse index against the exact outputs consumed by a retained block.
+	pub(crate) fn repair_spent_commitments(
+		&self,
+		header: &BlockHeader,
+		hash: Hash,
+		batch: &Batch<'_>,
+	) -> Result<usize, Error> {
+		let spending_block = HashHeight {
+			hash,
+			height: header.height,
+		};
+		let mut repaired = 0;
+		match batch.get_spent_index(&hash) {
+			Ok(spent) => {
+				for entry in spent {
+					let record = SpentCommitmentRecord {
+						spending_block,
+						spent_output: entry.position,
+					};
+					if batch.repair_spent_commitment(&entry.commitment, record)? {
+						repaired += 1;
+					}
+				}
+				if repaired == 0 {
+					return Ok(0);
+				}
+			}
+			Err(e) if e.store_error_is_not_found() => {}
+			Err(e) => return Err(Error::StoreErr(e, "startup spent index".into())),
+		}
+
+		// Before committing repairs, check the source against the block inputs
+		// and retained PMMR data using the same checks as a rewind.
+		let block =
+			crate::checked_block_for_header(self.context_id, header, "startup spent index", |h| {
+				batch.get_block(h)
+			})?;
+		let previous = crate::checked_previous_header(
+			self.context_id,
+			header,
+			&mut HashSet::new(),
+			"startup spent index",
+			|h| batch.get_block_header(h),
+		)?;
+		let plan = self.prepare_authenticated_rewind_block(block, previous, batch)?;
+		// A rebuilt record and the per-block cache share the same creation
+		// height. Check it independently against the body chain's output range.
+		let headers = HeaderPMMR::from_batch(batch)?;
+		for spent in plan.spent_outputs {
+			if crate::Chain::body_chain_header_for_output_pos(
+				&headers,
+				batch,
+				&self.head,
+				spent.position,
+			)?
+			.is_none()
+			{
+				return Err(Error::InvalidPersistedChainState(format!(
+					"spent index for block {} has invalid output position {} at height {}",
+					hash, spent.position.pos, spent.position.height
+				)));
+			}
+		}
+		Ok(repaired)
+	}
+
 	fn prepare_authenticated_rewind_block(
 		&self,
 		block: Block,
@@ -3504,7 +3558,6 @@ impl<'a> Extension<'a> {
 		cached: &[SpentOutput],
 		batch: &Batch<'_>,
 	) -> Result<Vec<SpentOutput>, Error> {
-		require_spent_commitment_record_index(operation, batch)?;
 		let spending_block = HashHeight {
 			hash: block.hash(self.context_id)?,
 			height: block.header.height,
@@ -3881,15 +3934,6 @@ impl<'a> Extension<'a> {
 		batch: &Batch<'_>,
 		header: &BlockHeader,
 	) -> Result<(), Error> {
-		let index_complete = batch
-			.is_output_pos_index_complete()
-			.map_err(|e| Error::StoreErr(e, "validate output_pos index completeness".into()))?;
-		if !index_complete {
-			return Err(Error::InvalidPersistedChainState(
-				"cannot authenticate UTXO leaf membership: output_pos index is incomplete".into(),
-			));
-		}
-
 		let now = Instant::now();
 		let total_outputs = self.output_pmmr.n_unpruned_leaves()?;
 		info!(
@@ -4062,36 +4106,45 @@ impl<'a> Extension<'a> {
 
 	fn output_commitments_iter_in_batch(
 		&self,
-	) -> Result<Box<dyn Iterator<Item = Result<Commitment, Error>> + '_>, Error> {
-		let output_positions = self.output_pmmr.leaf_pos_iter()?;
-		Ok(Box::new(output_positions.map(move |pos0| {
-			let pos0 = pos0?;
-			let out = self.output_pmmr.get_data(pos0)?.ok_or_else(|| {
-				Error::Committed(CommittedError::Other(format!(
-					"Missing output PMMR data at leaf position {}",
-					pos0
-				)))
-			})?;
-			Ok(out.commit)
-		})))
+		stop_state: &Option<Arc<StopState>>,
+	) -> Result<impl Iterator<Item = Result<Commitment, Error>>, Error> {
+		Ok(read_leaves_in_order(
+			self.context_id,
+			self.output_pmmr.leaf_pos_iter()?,
+			stop_state,
+			|pos0| {
+				let out = self.output_pmmr.get_data(pos0)?.ok_or_else(|| {
+					Error::Committed(CommittedError::Other(format!(
+						"Missing output PMMR data at leaf position {}",
+						pos0
+					)))
+				})?;
+				Ok(out.commit)
+			},
+		))
 	}
 
 	fn kernel_commitments_iter_in_batch(
 		&self,
-	) -> Box<dyn Iterator<Item = Result<Commitment, Error>> + '_> {
-		Box::new(
-			(0..self.kernel_pmmr.unpruned_size())
-				.filter(|n| pmmr::is_leaf(*n))
-				.map(move |pos0| {
-					let kernel = self.kernel_pmmr.get_data(pos0)?.ok_or_else(|| {
-						Error::Committed(CommittedError::Other(format!(
-							"Missing kernel PMMR data at leaf position {}",
-							pos0
-						)))
-					})?;
-					Ok(kernel.excess())
-				}),
-		)
+		total_kernels: u64,
+		mut check_kernel: impl FnMut(u64, &Commitment) -> Result<(), Error>,
+		stop_state: &Option<Arc<StopState>>,
+	) -> impl Iterator<Item = Result<Commitment, Error>> {
+		let positions = (0..total_kernels).map(pmmr::insertion_to_pmmr_index);
+		read_leaves_in_order(self.context_id, positions, stop_state, |pos0| {
+			let kernel = self.kernel_pmmr.get_data(pos0)?.ok_or_else(|| {
+				Error::Committed(CommittedError::Other(format!(
+					"Missing kernel PMMR data at leaf position {}",
+					pos0
+				)))
+			})?;
+			Ok((pos0 + 1, kernel.excess()))
+		})
+		.map(move |result| {
+			let (pos, excess) = result?;
+			check_kernel(pos, &excess)?;
+			Ok(excess)
+		})
 	}
 
 	/// Validate full kernel sums against the provided header and unspent output bitmap
@@ -4107,6 +4160,20 @@ impl<'a> Extension<'a> {
 		stop_state: Option<Arc<StopState>>,
 		secp: &Secp256k1,
 	) -> Result<(Commitment, Commitment), Error> {
+		self.validate_kernel_sums_with_check(genesis, header, status, stop_state, secp, |_, _| {
+			Ok(())
+		})
+	}
+
+	fn validate_kernel_sums_with_check(
+		&self,
+		genesis: &BlockHeader,
+		header: &BlockHeader,
+		status: Option<Arc<NodeSyncStatus>>,
+		stop_state: Option<Arc<StopState>>,
+		secp: &Secp256k1,
+		check_kernel: impl FnMut(u64, &Commitment) -> Result<(), Error>,
+	) -> Result<(Commitment, Commitment), Error> {
 		let now = Instant::now();
 		let total_outputs = self.output_pmmr.n_unpruned_leaves()?;
 		let total_kernels = pmmr::n_leaves(self.kernel_pmmr.unpruned_size())?;
@@ -4121,9 +4188,9 @@ impl<'a> Extension<'a> {
 		let result = (|| {
 			let overage = header.total_overage(self.context_id, genesis.kernel_mmr_size > 0)?;
 			verify_kernel_sums_iter(
-				self.output_commitments_iter_in_batch()?,
+				self.output_commitments_iter_in_batch(&stop_state)?,
 				std::iter::empty::<Result<Commitment, Error>>(),
-				self.kernel_commitments_iter_in_batch(),
+				self.kernel_commitments_iter_in_batch(total_kernels, check_kernel, &stop_state),
 				overage,
 				header.total_kernel_offset(),
 				COMMIT_SUM_BATCH_SIZE,
@@ -4195,6 +4262,27 @@ impl<'a> Extension<'a> {
 		stop_state: Option<Arc<StopState>>,
 		secp: &Secp256k1,
 	) -> Result<Option<(Commitment, Commitment)>, Error> {
+		self.validate_with_kernel_check(
+			genesis,
+			fast_validation,
+			status,
+			header,
+			stop_state,
+			secp,
+			|_, _| Ok(()),
+		)
+	}
+
+	pub(crate) fn validate_with_kernel_check(
+		&self,
+		genesis: &BlockHeader,
+		fast_validation: bool,
+		status: Option<Arc<NodeSyncStatus>>,
+		header: &BlockHeader,
+		stop_state: Option<Arc<StopState>>,
+		secp: &Secp256k1,
+		check_kernel: impl FnMut(u64, &Commitment) -> Result<(), Error>,
+	) -> Result<Option<(Commitment, Commitment)>, Error> {
 		Self::check_stop_state(&stop_state)?;
 		let context_id = self.context_id;
 		Self::update_state_validation_status(
@@ -4251,12 +4339,13 @@ impl<'a> Extension<'a> {
 			info!("validation: kernel sums already completed");
 			None
 		} else {
-			let sums = self.validate_kernel_sums_in_batch(
+			let sums = self.validate_kernel_sums_with_check(
 				genesis,
 				header,
 				status.clone(),
 				stop_state.clone(),
 				secp,
+				check_kernel,
 			)?;
 			Self::check_stop_state(&stop_state)?;
 			validation::mark_done(context_id, |v| &mut v.kernel_sums);
@@ -4359,71 +4448,44 @@ impl<'a> Extension<'a> {
 			let mut kern_count = 0;
 			let total_kernels = pmmr::n_leaves(self.kernel_pmmr.unpruned_size())?;
 
-			let mut tx_kernels: Vec<TxKernel> = Vec::with_capacity(KERNEL_BATCH_SIZE);
-			let num_cores = num_cpus::get();
+			let num_cores = num_cpus::get().max(1);
 			let mut running_threads: VecDeque<ScopedJoinHandle<Result<usize, Error>>> =
-				VecDeque::with_capacity(num_cores * 2);
+				VecDeque::with_capacity(num_cores);
 			let status_throttle = SyncStatusUpdateThrottle::new();
-			let mut stopped = false;
+			let nrd_enabled = global::is_nrd_enabled(self.context_id);
 
-			for n in 0..self.kernel_pmmr.unpruned_size() {
-				if pmmr::is_leaf(n) {
-					let kernel = self
-						.kernel_pmmr
-						.get_data(n)?
-						.ok_or_else(|| Error::TxKernelNotFound)?;
-					tx_kernels.push(kernel);
-				}
+			for start in (0..total_kernels).step_by(KERNEL_BATCH_SIZE) {
+				Self::wait_for_kernel_tasks(
+					num_cores,
+					&mut running_threads,
+					&status,
+					&status_throttle,
+					&mut kern_count,
+					total_kernels,
+				)?;
+				Self::check_stop_state(&stop_state)?;
 
-				if tx_kernels.len() >= KERNEL_BATCH_SIZE
-					|| n + 1 >= self.kernel_pmmr.unpruned_size()
-				{
-					Self::wait_for_kernel_tasks(
-						num_cores,
-						&mut running_threads,
-						&status,
-						&status_throttle,
-						&mut kern_count,
-						total_kernels,
-					)?;
-
-					if let Some(ref s) = stop_state {
-						if s.is_stopped() {
-							stopped = true;
-							break;
-						}
-					}
-
-					let mut tx_kernels2process = Vec::with_capacity(tx_kernels.len());
-					tx_kernels2process.append(&mut tx_kernels);
-					debug_assert!(tx_kernels.is_empty());
-					let handle = s
-						.builder()
-						.spawn(move |_| {
-							secp_static::with_verify_only(Error::from, |secp| {
-								TxKernel::batch_sig_verify(
-									self.context_id,
-									&tx_kernels2process,
-									secp,
-								)?;
-								Ok(tx_kernels2process.len())
-							})
-						})
-						.map_err(|e| {
-							Error::Other(format!("failed to spawn kernel signature worker: {}", e))
-						})?;
-					running_threads.push_back(handle);
-				}
-			}
-
-			// remaining part which not full of batch_size range proofs
-			if !stopped && !tx_kernels.is_empty() {
+				let end = start
+					.saturating_add(KERNEL_BATCH_SIZE as u64)
+					.min(total_kernels);
+				let stop_state = &stop_state;
 				let handle = s
 					.builder()
 					.spawn(move |_| {
+						global::set_local_nrd_enabled(nrd_enabled);
+						let mut kernels = Vec::with_capacity((end - start) as usize);
+						for index in start..end {
+							Self::check_stop_state(stop_state)?;
+							let pos = pmmr::insertion_to_pmmr_index(index)?;
+							kernels.push(
+								self.kernel_pmmr
+									.get_data(pos)?
+									.ok_or(Error::TxKernelNotFound)?,
+							);
+						}
 						secp_static::with_verify_only(Error::from, |secp| {
-							TxKernel::batch_sig_verify(self.context_id, &tx_kernels, secp)?;
-							Ok(tx_kernels.len())
+							TxKernel::batch_sig_verify(self.context_id, &kernels, secp)?;
+							Ok(kernels.len())
 						})
 					})
 					.map_err(|e| {
@@ -4432,8 +4494,7 @@ impl<'a> Extension<'a> {
 				running_threads.push_back(handle);
 			}
 
-			// Waiting to the rest of tasks to finish
-			while running_threads.len() > 0 {
+			while !running_threads.is_empty() {
 				let len = running_threads.len();
 				Self::wait_for_kernel_tasks(
 					len,
@@ -4445,10 +4506,7 @@ impl<'a> Extension<'a> {
 				)?;
 			}
 
-			if stopped {
-				return Err(Error::Stopped);
-			}
-
+			Self::check_stop_state(&stop_state)?;
 			info!(
 				"txhashset: verified {} kernel signatures, pmmr size {}, took {}s",
 				kern_count,
@@ -4965,9 +5023,6 @@ mod tests {
 		}
 
 		let batch = store.batch_write().unwrap();
-		batch
-			.set_spent_commitment_record_index_complete(true)
-			.unwrap();
 		for header in &headers {
 			batch.save_block_header(header).unwrap();
 			if header.height > 0 {
@@ -4998,8 +5053,145 @@ mod tests {
 	}
 
 	#[test]
-	fn init_kernel_pos_index_chunked_rejects_short_head_before_clear() {
-		let chain_dir = "target/init_kernel_pos_index_chunked_rejects_short_head_before_clear";
+	fn checked_kernel_reads_preserve_order_and_reject_a_corrupt_tail() {
+		global::set_local_chain_type(ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let store = Arc::new(ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap());
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let kernels = [reward_kernel(&mut secp, 1), reward_kernel(&mut secp, 2)];
+		let batch = store.batch_write().unwrap();
+		let mut trees = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
+		let mut ext = Extension::new_in_batch(0, &mut trees, Tip::default()).unwrap();
+
+		// Cross a signature batch boundary and leave a gap in the live output positions.
+		let mut expected = Vec::new();
+		let spent = OutputIdentifier::new(OutputFeatures::Plain, &kernels[1].excess());
+		ext.output_pmmr.push(&spent).unwrap();
+		for kernel in kernels.iter().cycle().take(5_001) {
+			let output = OutputIdentifier::new(OutputFeatures::Plain, &kernel.excess());
+			ext.output_pmmr.push(&output).unwrap();
+			let pos = ext.kernel_pmmr.push(kernel).unwrap();
+			expected.push((pos + 1, kernel.excess()));
+		}
+		assert!(ext.output_pmmr.prune(0).unwrap());
+		let header = BlockHeader::default(0);
+		let mut seen = Vec::new();
+		ext.validate_kernel_sums_with_check(&header, &header, None, None, &secp, |pos, excess| {
+			seen.push((pos, *excess));
+			Ok(())
+		})
+		.unwrap();
+		assert_eq!(seen, expected);
+		ext.verify_kernel_signatures_in_batch(None, None).unwrap();
+
+		let stop = Arc::new(StopState::new());
+		stop.stop();
+		assert!(matches!(
+			ext.validate_kernel_sums_in_batch(&header, &header, None, Some(stop.clone()), &secp),
+			Err(Error::Stopped)
+		));
+		assert!(matches!(
+			ext.verify_kernel_signatures_in_batch(None, Some(stop)),
+			Err(Error::Stopped)
+		));
+
+		let key = (expected.last().unwrap().0 - 1).to_be_bytes();
+		let table = mwc_store::Table::KERNEL_DATA;
+		let mut bytes = batch.db.get_bytes(table, &key).unwrap().unwrap();
+		bytes.pop();
+		batch.db.put_bytes(table, &key, &bytes).unwrap();
+		assert!(matches!(
+			ext.validate_kernel_sums_in_batch(&header, &header, None, None, &secp),
+			Err(Error::PMMRErr(_))
+		));
+		assert!(matches!(
+			ext.verify_kernel_signatures_in_batch(None, None),
+			Err(Error::PMMRErr(_))
+		));
+	}
+
+	#[test]
+	fn kernel_pos_rebuild_replaces_the_entire_index_atomically() {
+		global::set_local_chain_type(ChainTypes::AutomatedTesting);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let store = Arc::new(ChainStateStore::new(0, dir.path().to_str().unwrap()).unwrap());
+		let txhashset = TxHashSet::open(store.clone());
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let kernel = reward_kernel(&mut secp, 1);
+		let mut header = BlockHeader::default(0);
+		let mut expected = Vec::new();
+		let batch = store.batch_write().unwrap();
+		let mut backend = PMMRBackend::from_batch(&batch.db, Tree::Kernel).unwrap();
+		let mut pmmr = PMMR::new(&mut backend);
+		for (height, count) in [(0, 1), (1, 1), (2, 10_001)] {
+			if height > 0 {
+				header.prev_hash = header.hash(0).unwrap();
+			}
+			header.height = height;
+			header.pow.proof.nonces[0] = height;
+			for _ in 0..count {
+				let pos = pmmr.push(&kernel).unwrap() + 1;
+				expected.push(KernelPos { pos, height });
+			}
+			header.kernel_mmr_size = pmmr.size();
+			batch.save_block_header(&header).unwrap();
+		}
+		let stale = KernelPos {
+			pos: 99_999,
+			height: 3,
+		};
+		batch.save_kernel_pos(&kernel.excess(), stale).unwrap();
+		batch
+			.save_body_head(&Tip::try_from_header(&header).unwrap())
+			.unwrap();
+		batch.commit().unwrap();
+
+		// The backwards walk reaches the missing ancestor after indexing 10,001 kernels.
+		{
+			let batch = store.batch_write().unwrap();
+			let parent = batch.get_block_header(&header.prev_hash).unwrap();
+			batch.delete_block_header(&parent.prev_hash).unwrap();
+			let err = txhashset
+				.init_kernel_pos_index(&batch, None, None)
+				.unwrap_err();
+			assert!(matches!(err, Error::StoreErr(e, _) if e.store_error_is_not_found()));
+			assert_eq!(
+				batch.kernel_pos_iter(&kernel.excess()).unwrap().count(),
+				10_001
+			);
+		}
+
+		let batch = store.batch_write().unwrap();
+		txhashset.init_kernel_pos_index(&batch, None, None).unwrap();
+		{
+			let reader = store.batch_read().unwrap();
+			assert_eq!(reader.kernel_pos_count().unwrap(), 1);
+			let entries = reader
+				.kernel_pos_iter(&kernel.excess())
+				.unwrap()
+				.collect::<Result<Vec<_>, _>>()
+				.unwrap();
+			assert_eq!(entries, vec![stale]);
+		}
+		batch.commit().unwrap();
+
+		let batch = store.batch_read().unwrap();
+		assert_eq!(
+			batch.kernel_pos_count().unwrap(),
+			header.kernel_mmr_count().unwrap()
+		);
+		let entries = batch
+			.kernel_pos_iter(&kernel.excess())
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap();
+		assert_eq!(entries, expected);
+	}
+
+	#[test]
+	fn init_kernel_pos_index_rejects_short_head_before_clear() {
+		let chain_dir = "target/init_kernel_pos_index_rejects_short_head_before_clear";
 		global::set_local_chain_type(ChainTypes::AutomatedTesting);
 		global::set_local_nrd_enabled(false);
 		let _ = fs::remove_dir_all(chain_dir);
@@ -5028,12 +5220,12 @@ mod tests {
 			batch
 				.save_kernel_pos(&kernel.excess(), KernelPos { pos: 1, height: 0 })
 				.unwrap();
-			batch.set_kernel_pos_index_complete(false).unwrap();
 			batch.commit().unwrap();
 		}
 
+		let batch = store.batch_write().unwrap();
 		let err = txhashset
-			.init_kernel_pos_index_chunked(&store, None, None)
+			.init_kernel_pos_index(&batch, None, None)
 			.unwrap_err();
 		assert!(matches!(
 			err,
@@ -5042,8 +5234,6 @@ mod tests {
 					&& msg.contains("does not match txhashset size")
 		));
 
-		let batch = store.batch_read().unwrap();
-		assert!(!batch.is_kernel_pos_index_complete().unwrap());
 		let entries = batch
 			.kernel_pos_iter(&kernel.excess())
 			.unwrap()
@@ -5687,9 +5877,12 @@ mod tests {
 		})
 		.unwrap();
 
+		// Put the NRD kernel in a later chunk to exercise the caller's local NRD setting.
+		let mut kernels = vec![height_locked; 2_048];
+		kernels.push(nrd);
 		verify_test_kernel_history(
 			"target/verify_kernel_history_accepts_contextually_valid_kernels_after_empty_block",
-			&[height_locked, nrd],
+			&kernels,
 			2,
 			HeaderVersion(4),
 			true,
@@ -5793,7 +5986,6 @@ mod tests {
 		batch
 			.save_output_pos_height(&commit, CommitPos { pos: 1, height: 0 })
 			.unwrap();
-		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
 			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
@@ -5830,7 +6022,6 @@ mod tests {
 		batch
 			.save_output_pos_height(&commit, CommitPos { pos: 1, height: 0 })
 			.unwrap();
-		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
 			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
@@ -5870,7 +6061,6 @@ mod tests {
 		let commit = secp.commit_value(1).unwrap();
 		let output = OutputIdentifier::new(OutputFeatures::Plain, &commit);
 		let batch = store.batch_write().unwrap();
-		batch.set_output_pos_index_complete(true).unwrap();
 
 		{
 			let mut scoped = TxHashSetTrees::from_batch(&batch, store.clone()).unwrap();
@@ -6928,9 +7118,6 @@ mod tests {
 		{
 			let batch = store.batch_write().unwrap();
 			batch
-				.set_spent_commitment_record_index_complete(true)
-				.unwrap();
-			batch
 				.save_spent_index(
 					&header_hash,
 					&[spent_cache_entry(secp.commit_value(1).unwrap(), 1, 0)],
@@ -7038,8 +7225,16 @@ mod tests {
 			Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
 				.unwrap();
 		batch
-			.set_spent_commitment_record_index_complete(true)
+			.save_spent_index(&header_hash, &[spent_cache_entry(spent_commit, 1, 1)])
 			.unwrap();
+		let err = extension
+			.prepare_authenticated_rewind_block(block.clone(), previous_header.clone(), &batch)
+			.unwrap_err();
+		assert!(matches!(
+			err,
+			Error::InvalidPersistedChainState(msg) if msg.contains("has no spent commitment records")
+		));
+
 		batch
 			.save_spent_commitments(
 				&spent_commit,
@@ -7210,9 +7405,6 @@ mod tests {
 			Extension::new_in_batch(0, &mut scoped, Tip::try_from_header(&header).unwrap())
 				.unwrap();
 		batch
-			.set_spent_commitment_record_index_complete(true)
-			.unwrap();
-		batch
 			.save_spent_commitments(
 				&reused_commit,
 				SpentCommitmentRecord {
@@ -7358,9 +7550,6 @@ mod tests {
 			batch.save_block_header(&horizon).unwrap();
 			batch.save_block_header(&head).unwrap();
 			batch.save_block(&head_block).unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(true)
-				.unwrap();
 			batch
 				.save_spent_commitments(
 					&spent_commit,
@@ -8566,9 +8755,6 @@ mod coinbase_binding_tests {
 			let tip = Tip::try_from_header(&parent).unwrap();
 			batch.save_body_head(&tip).unwrap();
 			batch.save_header_head(&tip).unwrap();
-			batch
-				.set_spent_commitment_record_index_complete(true)
-				.unwrap();
 			batch.commit().unwrap();
 			let parent_bitmap_hash = bitmap_hash(0..outputs.len() as u64, outputs.len() as u64);
 			Self {

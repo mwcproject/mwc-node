@@ -882,7 +882,15 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		{
 			let store = f.chain.get_store_for_tests();
 			let batch = store.batch_write().unwrap();
-			batch.set_kernel_pos_index_complete(false).unwrap();
+			batch
+				.save_kernel_pos(
+					&block.kernels()[0].excess,
+					mwc_chain::types::KernelPos {
+						pos: block.header.kernel_mmr_size,
+						height: block.header.height,
+					},
+				)
+				.unwrap();
 			batch.commit().unwrap();
 		}
 		// Close the original chain while retaining its files for a real restart.
@@ -912,6 +920,14 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		assert_eq!(server.sync_state.get_status(), SyncStatus::AwaitingPeers);
 		assert_eq!(server.chain.header_head().unwrap(), body);
 		assert_eq!(server.chain.head().unwrap(), body);
+		{
+			let store = server.chain.get_store_for_tests();
+			let batch = store.batch_read().unwrap();
+			assert_eq!(
+				batch.kernel_pos_count().unwrap(),
+				batch.head_header().unwrap().kernel_mmr_count().unwrap()
+			);
+		}
 		assert_eq!(
 			server.p2p.peers.get_head().unwrap(),
 			server.chain.head_header().unwrap()

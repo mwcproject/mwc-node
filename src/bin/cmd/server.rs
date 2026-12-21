@@ -63,22 +63,23 @@ fn start_server_tui(
 	let running = Arc::new(AtomicBool::new(true));
 	let startup_stop_state = Arc::new(mwc_util::StopState::new());
 
-	if !run_tui {
-		let r = running.clone();
-		let stop_state = startup_stop_state.clone();
-		if let Err(e) = ctrlc::set_handler(move || {
-			r.store(false, Ordering::SeqCst);
-			stop_state.stop();
-			// Tor bootstrap observes a separate, process-wide shutdown token.
-			// Cancel it before waiting for server cleanup.
-			mwc_p2p::tor::arti::shutdown_arti();
+	let signal_running = running.clone();
+	let stop_state = startup_stop_state.clone();
+	if let Err(e) = ctrlc::set_handler(move || {
+		signal_running.store(false, Ordering::SeqCst);
+		stop_state.stop();
+		// Tor bootstrap observes a separate, process-wide shutdown token.
+		// Cancel it before waiting for server cleanup.
+		mwc_p2p::tor::arti::shutdown_arti();
+		// The UI controller releases the server on the same path as 'q'.
+		if !run_tui {
 			mwc_node_workflow::server::release_server(context_id);
-		}) {
-			return Err(mwc_node_workflow::Error::ServerError(format!(
-				"Error setting handler for both SIGINT (Ctrl+C) and SIGTERM (kill): {}",
-				e
-			)));
 		}
+	}) {
+		return Err(mwc_node_workflow::Error::ServerError(format!(
+			"Error setting handler for both SIGINT (Ctrl+C) and SIGTERM (kill): {}",
+			e
+		)));
 	}
 
 	info!("Creating MWC node server...");
@@ -88,7 +89,7 @@ fn start_server_tui(
 		startup_stop_state,
 		skip_start_blockchain_validation,
 	) {
-		if !run_tui && !running.load(Ordering::SeqCst) {
+		if !running.load(Ordering::SeqCst) {
 			warn!("Received SIGINT (Ctrl+C) or SIGTERM (kill).");
 			mwc_node_workflow::server::release_server(context_id);
 			return Err(mwc_node_workflow::Error::ServerError(format!(
@@ -98,7 +99,7 @@ fn start_server_tui(
 		}
 		return Err(e);
 	}
-	if !run_tui && !running.load(Ordering::SeqCst) {
+	if !running.load(Ordering::SeqCst) {
 		warn!("Received SIGINT (Ctrl+C) or SIGTERM (kill).");
 		mwc_node_workflow::server::release_server(context_id);
 		return Err(mwc_node_workflow::Error::ServerError(
@@ -149,7 +150,7 @@ fn start_server_tui(
 							error!("{}", e);
 							mwc_node_workflow::Error::UIError(e)
 						})?;
-					controller.run(context_id);
+					controller.run(context_id, &running);
 					Ok(())
 				}
 				None => {

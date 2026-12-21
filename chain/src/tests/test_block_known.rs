@@ -288,20 +288,16 @@ fn reset_to_genesis_rebuilds_full_kernel_pos_index() {
 			.1,
 		old_header.height
 	);
-	assert!(chain
-		.get_store_for_tests()
-		.batch_read()
-		.unwrap()
-		.is_kernel_pos_index_complete()
-		.unwrap());
-
 	chain.reset_chain_head_to_genesis().unwrap();
 
 	assert_eq!(chain.head().unwrap().height, 0);
 	{
 		let store = chain.get_store_for_tests();
 		let batch = store.batch_read().unwrap();
-		assert!(batch.is_kernel_pos_index_complete().unwrap());
+		assert_eq!(
+			batch.kernel_pos_count().unwrap(),
+			genesis_header.kernel_mmr_count().unwrap()
+		);
 		assert!(batch.kernel_pos_iter(&old_excess).unwrap().next().is_none());
 	}
 	assert!(chain
@@ -319,12 +315,14 @@ fn reset_to_genesis_rebuilds_full_kernel_pos_index() {
 
 	drop(chain);
 	let chain = init_chain(&secp, chain_dir, genesis);
-	assert!(chain
-		.get_store_for_tests()
-		.batch_read()
-		.unwrap()
-		.is_kernel_pos_index_complete()
-		.unwrap());
+	assert_eq!(
+		chain
+			.get_kernel_height(&genesis_excess, None, None)
+			.unwrap()
+			.unwrap()
+			.1,
+		0
+	);
 	assert!(chain
 		.get_kernel_height(&old_excess, None, None)
 		.unwrap()
