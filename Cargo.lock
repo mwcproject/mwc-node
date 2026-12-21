@@ -416,9 +416,9 @@ dependencies = [
 
 [[package]]
 name = "async-io"
-version = "2.6.0"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
+checksum = "a2e652d45e3db18e801f4895dee115f87caeffee0b3b991606756c2c8a950087"
 dependencies = [
  "autocfg",
  "cfg-if",
@@ -429,7 +429,7 @@ dependencies = [
  "polling",
  "rustix",
  "slab",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -768,9 +768,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
  "zeroize",
@@ -898,9 +898,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -985,7 +985,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "crypto-common 0.2.2",
  "inout 0.2.6",
  "zeroize",
@@ -1232,9 +1232,9 @@ dependencies = [
 
 [[package]]
 name = "croaring"
-version = "2.9.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fb14fc58c4252dc0d5b54ccbd4563c4486a0cc6f11d73e744abdadc35f05e33"
+checksum = "a1ae80a248554e6fad8d6e0021e6bc878470735b7ec1534ac01fdddb4b606132"
 dependencies = [
  "allocator-api2",
  "croaring-sys",
@@ -1242,9 +1242,9 @@ dependencies = [
 
 [[package]]
 name = "croaring-sys"
-version = "5.6.1"
+version = "5.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49e4b21bce6415add6ae7f3d2affe58b016496dec78067ecc6a0ce5658c1a883"
+checksum = "aed2607cf3bb112a48187466217a1c5c385c67058c7c4d36c825cb5d2e739bbb"
 dependencies = [
  "cc",
 ]
@@ -1745,7 +1745,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
@@ -3387,9 +3387,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libgit2-sys"
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "mwc"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "built",
  "mwc_api",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_api"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_chain",
  "mwc_core",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_chain"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_core",
  "mwc_crates",
@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_config"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_core",
  "mwc_crates",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_core"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_crates",
  "mwc_keychain",
@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_crates"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_keychain"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "blake2",
  "mwc_crates",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_node_lib"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_core",
  "mwc_crates",
@@ -3899,7 +3899,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_node_workflow"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_api",
  "mwc_chain",
@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_p2p"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_chain",
  "mwc_core",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_pool"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_chain",
  "mwc_core",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_servers"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_api",
  "mwc_chain",
@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_store"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "libmdbx",
  "mwc_core",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_util"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "mwc_crates",
  "thiserror 2.0.21",
@@ -5029,9 +5029,9 @@ dependencies = [
 
 [[package]]
 name = "rand_chacha"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e6af7f3e25ded52c41df4e0b1af2d047e45896c2f3281792ed68a1c243daedb"
+checksum = "436542124ba846055e06bed3f40c2705a86c310daa8bb89c8304ff34f0e4a69c"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.10.1",
@@ -5083,9 +5083,9 @@ dependencies = [
 
 [[package]]
 name = "rangemap"
-version = "1.9.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
+checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "rapidhash"
@@ -6087,9 +6087,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -6561,19 +6561,18 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -6758,7 +6757,7 @@ dependencies = [
  "libc",
  "paste",
  "rand 0.10.5",
- "rand_chacha 0.10.0",
+ "rand_chacha 0.10.1",
  "serde",
  "slab",
  "smallvec",
@@ -7439,7 +7438,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "rand 0.10.5",
- "rand_chacha 0.10.0",
+ "rand_chacha 0.10.1",
  "rand_core 0.10.1",
  "rand_core 0.6.4",
  "rand_jitter",
