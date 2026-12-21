@@ -68,7 +68,6 @@ pub struct HeadersPibdHashSync {
 	target_archive_height: u64,
 	requested_headers_hash_from: HashMap<PeerAddr, (Instant, Weak<Peer>)>,
 	responded_headers_hash_from: HashMap<PeerAddr, (Hash, Instant)>,
-	responded_with_another_height: HashMap<PeerAddr, Instant>,
 	// One bounded window owns both unanswered requests and authenticated responses.
 	tasks: VecDeque<HeaderHashTask>,
 	// pibd ready archive height for quick response during waiting time intervals
@@ -141,7 +140,6 @@ impl HeadersPibdHashSync {
 			target_archive_height: 0,
 			requested_headers_hash_from: HashMap::new(),
 			responded_headers_hash_from: HashMap::new(),
-			responded_with_another_height: HashMap::new(),
 			tasks: VecDeque::new(),
 			pibd_headers_are_loaded: RecursiveRwLock::new(None),
 			cached_response: RecursiveRwLock::new(None),
@@ -184,7 +182,6 @@ impl HeadersPibdHashSync {
 		self.target_archive_height = 0;
 		self.requested_headers_hash_from.clear();
 		self.responded_headers_hash_from.clear();
-		self.responded_with_another_height.clear();
 		self.tasks.clear();
 		*self.pibd_headers_are_loaded.write() = None;
 		*self.cached_response.write() = None;
@@ -229,12 +226,8 @@ impl HeadersPibdHashSync {
 	) -> HeadersPibdRootSelection {
 		Self::select_headers_root(
 			headers_hash_peers.iter().filter_map(|peer| {
-				let peer_addr = &peer.get_info().addr;
-				if self.responded_with_another_height.contains_key(peer_addr) {
-					return None;
-				}
 				self.responded_headers_hash_from
-					.get(peer_addr)
+					.get(&peer.get_info().addr)
 					.map(|(hash, _)| hash)
 			}),
 			required_responses,
@@ -242,11 +235,9 @@ impl HeadersPibdHashSync {
 	}
 
 	fn agrees_on_headers_root(&self, peer: &PeerAddr, root: Hash) -> bool {
-		!self.responded_with_another_height.contains_key(peer)
-			&& self
-				.responded_headers_hash_from
-				.get(peer)
-				.is_some_and(|(hash, _)| *hash == root)
+		self.responded_headers_hash_from
+			.get(peer)
+			.is_some_and(|(hash, _)| *hash == root)
 	}
 
 	fn peers_for_headers_root(
@@ -262,15 +253,9 @@ impl HeadersPibdHashSync {
 	}
 
 	fn can_request_headers_root_from_peer(&self, peer: &Arc<Peer>) -> bool {
-		!self
-			.requested_headers_hash_from
-			.contains_key(&peer.get_info().addr)
-			&& !self
-				.responded_headers_hash_from
-				.contains_key(&peer.get_info().addr)
-			&& !self
-				.responded_with_another_height
-				.contains_key(&peer.get_info().addr)
+		let addr = &peer.get_info().addr;
+		!self.requested_headers_hash_from.contains_key(addr)
+			&& !self.responded_headers_hash_from.contains_key(addr)
 	}
 
 	fn has_requestable_headers_root_peer(&self, headers_hash_peers: &[Arc<Peer>]) -> bool {
@@ -310,7 +295,6 @@ impl HeadersPibdHashSync {
 	pub fn reset_hash_data(&mut self) {
 		self.requested_headers_hash_from.clear();
 		self.responded_headers_hash_from.clear();
-		self.responded_with_another_height.clear();
 	}
 
 	// Ban only peers that committed to the failed root, then restart the election.
@@ -399,8 +383,6 @@ impl HeadersPibdHashSync {
 		let context_id = self.chain.get_context_id();
 		let target_archive_height = PibdArchive::Current.height(context_id, best_height);
 		let request_timeout = Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
-		self.responded_with_another_height
-			.retain(|_, response_time| response_time.elapsed() <= request_timeout);
 
 		if self.target_archive_height != target_archive_height {
 			// A new archive target discards its old commitments and task window.
@@ -452,16 +434,7 @@ impl HeadersPibdHashSync {
 			{
 				let required_responses = cmp::max(
 					MIN_HEADERS_HASH_ROOT_RESPONSES,
-					headers_hash_peers
-						.iter()
-						.filter(|peer| {
-							!self
-								.responded_with_another_height
-								.contains_key(&peer.get_info().addr)
-						})
-						.count()
-						/ 2
-						+ 1,
+					headers_hash_peers.len() / 2 + 1,
 				);
 				match self.select_headers_root_from_peers(&headers_hash_peers, required_responses) {
 					HeadersPibdRootSelection::Selected(best_root_hash) => {
@@ -526,20 +499,6 @@ impl HeadersPibdHashSync {
 						if self.requested_headers_hash_from.is_empty()
 							&& !self.has_requestable_headers_root_peer(&headers_hash_peers)
 						{
-							let response_peers: Vec<_> = headers_hash_peers
-								.iter()
-								.filter_map(|peer| {
-									let peer_addr = &peer.get_info().addr;
-									if self.responded_with_another_height.contains_key(peer_addr) {
-										return None;
-									}
-									if self.responded_headers_hash_from.contains_key(peer_addr) {
-										Some(peer)
-									} else {
-										None
-									}
-								})
-								.collect();
 							let msg = format!(
 								"No quorum for headers hash root at archive height {}. Has peers: {}, responses: {}, best root responses: {}, required: {}",
 								target_archive_height,
@@ -552,7 +511,10 @@ impl HeadersPibdHashSync {
 							// NoQuorum does not prove which returned root is wrong. The
 							// error reports below are a peer-election penalty: peers that
 							// repeatedly fail to agree are eventually banned by peer cleanup.
-							for peer in &response_peers {
+							for peer in headers_hash_peers.iter().filter(|peer| {
+								self.responded_headers_hash_from
+									.contains_key(&peer.get_info().addr)
+							}) {
 								peer.report_event(mwc_p2p::EventType::Error(msg.clone()));
 							}
 							self.reset_hash_data();
@@ -600,9 +562,8 @@ impl HeadersPibdHashSync {
 					SyncRequestResponses::WaitingForPeers,
 					Capabilities::HEADERS_HASH,
 					format!(
-						"No requestable headers hash root peers. Has peers: {}, excluded by another archive height: {}",
-						headers_hash_peers.len(),
-						self.responded_with_another_height.len()
+						"No requestable headers hash root peers. Has peers: {}",
+						headers_hash_peers.len()
 					),
 				));
 			}
@@ -704,13 +665,9 @@ impl HeadersPibdHashSync {
 			.any(|task| task.request.is_none() && task.received.is_none());
 		if suppliers.is_empty() && needs_supplier {
 			let has_alternative_root = headers_hash_peers.iter().any(|peer| {
-				!self
-					.responded_with_another_height
-					.contains_key(&peer.get_info().addr)
-					&& self
-						.responded_headers_hash_from
-						.get(&peer.get_info().addr)
-						.is_some_and(|(hash, _)| *hash != headers_root_hash)
+				self.responded_headers_hash_from
+					.get(&peer.get_info().addr)
+					.is_some_and(|(hash, _)| *hash != headers_root_hash)
 			});
 			if has_alternative_root {
 				self.reset_selected_headers_root();
@@ -864,19 +821,20 @@ impl HeadersPibdHashSync {
 		HeadersPibdHashResponseStatus::Accepted
 	}
 
-	pub fn recieve_another_archive_header(
-		&mut self,
-		peer: &PeerAddr,
-		_header_hash: &Hash,
-		new_height: u64,
-	) {
-		// HasAnotherArchiveHeader is a shared response used for several request types:
-		// headers hash handshake, headers hash segment requests, PIBD handshake, and
-		// PIBD segment requests. This handler is called for every such response, so
-		// HeadersPibdHashSync cannot require a matching local headers-hash request here.
-		if new_height != self.target_archive_height {
-			self.responded_with_another_height
-				.insert(peer.clone(), Instant::now());
+	pub fn recieve_another_archive_header(&self, peer: &Peer, new_height: u64) {
+		// When local headers already cover the snapshot, request_pre records the
+		// target without starting a checkpoint download.
+		let target = self
+			.pibd_headers_are_loaded
+			.read()
+			.unwrap_or(self.target_archive_height);
+		if target == 0 || !peer.get_info().is_outbound() {
+			return;
+		}
+		let interval = mwc_core::global::txhashset_archive_interval(self.chain.get_context_id());
+		if target.abs_diff(new_height) > interval {
+			peer.set_defunct();
+			peer.stop();
 		}
 	}
 
@@ -1156,6 +1114,42 @@ mod task_tests {
 			)
 			.unwrap()
 		}
+	}
+
+	#[test]
+	fn adjacent_archive_keeps_the_original_timeout_and_quorum() {
+		let mut f = HeaderHashesSyncFixture::new(4);
+		f.sync.reset_selected_headers_root();
+		let target = f.sync.target_archive_height;
+		let (_, _first) = f.peer(1, f.root);
+		let (_, _second) = f.peer(2, f.root);
+		let (addr, messages) = f.peer(3, f.root);
+		let (fourth, _fourth) = f.peer(4, f.root);
+		f.sync.responded_headers_hash_from.remove(&addr);
+		f.sync.responded_headers_hash_from.remove(&fourth);
+		f.schedule();
+		assert_eq!(messages.try_iter().count(), 1);
+
+		let peer = f.peers.get_connected_peer(&addr).unwrap();
+		let sent = f.sync.requested_headers_hash_from[&addr].0;
+		f.sync
+			.recieve_another_archive_header(&peer, target + global::txhashset_archive_interval(0));
+		f.schedule();
+		// Two matching roots still fall short of a majority of four peers.
+		assert!(f.sync.headers_hash_desegmenter.is_none());
+		assert_eq!(f.sync.requested_headers_hash_from[&addr].0, sent);
+		assert!(messages.is_empty());
+
+		f.sync.requested_headers_hash_from.get_mut(&addr).unwrap().0 -=
+			Duration::from_secs(pibd_params::SYNC_REQUESTS_TIMEOUT_SECS as u64);
+		f.schedule();
+		assert_eq!(messages.try_iter().count(), 1);
+		assert!(matches!(
+			f.sync.receive_headers_hash_response(&peer, target, f.root),
+			HeadersPibdHashResponseStatus::Accepted
+		));
+		f.schedule();
+		assert!(f.sync.headers_hash_desegmenter.is_some());
 	}
 
 	#[test]

@@ -950,16 +950,18 @@ where
 
 	fn recieve_another_archive_header(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<mwc_p2p::Peer>,
 		header_hash: Hash,
 		header_height: u64,
 	) -> Result<(), mwc_chain::Error> {
 		info!(
 			"Received another archive header response from {}. Header {} at {}",
-			peer, header_hash, header_height
+			peer.get_info().addr,
+			header_hash,
+			header_height
 		);
 		self.sync_manager
-			.recieve_another_archive_header(peer, header_hash, header_height);
+			.recieve_another_archive_header(peer, header_height);
 		Ok(())
 	}
 

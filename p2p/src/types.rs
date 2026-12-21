@@ -1335,7 +1335,7 @@ pub trait P2PChainAdapter: Sync + Send {
 
 	fn recieve_another_archive_header(
 		&self,
-		peer: &PeerAddr,
+		peer: &Arc<crate::Peer>,
 		header_hash: Hash,
 		header_height: u64,
 	) -> Result<(), mwc_chain::Error>;

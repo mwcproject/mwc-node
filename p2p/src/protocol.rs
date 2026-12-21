@@ -986,11 +986,10 @@ impl MessageHandler for Protocol {
 					"Received HasAnotherArchiveHeader from peer {:?}. Has header at height {}",
 					peer_info.addr, req.height
 				);
-				if let Err(e) = self.adapter.recieve_another_archive_header(
-					&peer_info.addr,
-					req.hash,
-					req.height,
-				) {
+				if let Err(e) = self
+					.adapter
+					.recieve_another_archive_header(&peer, req.hash, req.height)
+				{
 					info!(
 						"recieve_another_archive_header will retry because it failed with error, {}",
 						e

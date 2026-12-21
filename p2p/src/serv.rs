@@ -1084,7 +1084,7 @@ impl P2PChainAdapter for DummyAdapter {
 
 	fn recieve_another_archive_header(
 		&self,
-		_peer: &PeerAddr,
+		_peer: &Arc<crate::Peer>,
 		_header_hash: Hash,
 		_header_height: u64,
 	) -> Result<(), mwc_chain::Error> {

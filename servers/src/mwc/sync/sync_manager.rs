@@ -366,19 +366,13 @@ impl SyncManager {
 			.recieve_pibd_status(peer, header_hash, header_height, output_bitmap_root);
 	}
 
-	pub fn recieve_another_archive_header(
-		&self,
-		peer: &PeerAddr,
-		header_hash: Hash,
-		header_height: u64,
-	) {
-		self.headers_hashes.write().recieve_another_archive_header(
-			peer,
-			&header_hash,
-			header_height,
-		);
-		self.state
-			.recieve_another_archive_header(peer, &header_hash, header_height);
+	pub fn recieve_another_archive_header(&self, peer: &mwc_p2p::Peer, header_height: u64) {
+		if self.sync_state.is_state_ready() || !peer.is_connected() {
+			return;
+		}
+		self.headers_hashes
+			.read()
+			.recieve_another_archive_header(peer, header_height);
 	}
 
 	pub fn receive_bitmap_segment(
@@ -1272,6 +1266,57 @@ mod pibd_successor_flow {
 			.map(|msg| msg.message_type_for_test())
 			.eq([Type::GetBlock]));
 		assert!(header_rx.is_empty());
+	}
+
+	#[test]
+	fn archive_mismatches_use_the_active_target_without_a_pending_request() {
+		let context_id = 961_137;
+		let interval = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL;
+		let target = 2 * interval;
+		let tip = target + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
+		let f = SyncManagerFixture::build(context_id, tip, true, false);
+		let caps = Capabilities::HEADERS_HASH | Capabilities::PIBD_HIST;
+		let connect = |id| {
+			let rx = connect_supplier(&f, id, false, caps);
+			(f.peers.get_connected_peer(&peer(id)).unwrap(), rx)
+		};
+		let reply = |peer, height| f.manager.recieve_another_archive_header(peer, height);
+
+		let (first, first_rx) = connect(1);
+		reply(&first, target + interval + 1);
+		assert!(first.is_connected());
+		f.manager
+			.headers_hashes
+			.write()
+			.request_impl(&f.peers, &f.manager.sync_state, tip + 3 * interval)
+			.unwrap();
+		assert!(first_rx.is_empty());
+		reply(&first, target + 4 * interval + 1);
+		assert!(first.is_defunct());
+
+		// Local headers cover the new target. Leave the earlier checkpoint target behind.
+		f.chain
+			.reset_pibd_chain(mwc_chain::PibdResetMode::Body)
+			.unwrap();
+		let (_second, _second_rx) = connect(2);
+		let (_third, _third_rx) = connect(3);
+		f.manager.sync_request(&f.peers).unwrap();
+		let (nearby, rx) = connect(4);
+		assert!(rx.is_empty());
+		reply(&nearby, target + interval);
+		assert!(nearby.is_connected());
+		reply(&nearby, target - interval - 1);
+		assert!(nearby.is_defunct());
+
+		f.manager
+			.sync_state
+			.update_status(SyncStatus::NoSync)
+			.unwrap();
+		let (synced, _rx) = connect(5);
+		reply(&synced, target + interval + 1);
+		assert!(synced.is_connected());
+		f.peers.apply_tracker_cleanup();
+		assert_eq!(f.peers.restore_defunct_peers_since(0).unwrap(), 2);
 	}
 
 	#[test]

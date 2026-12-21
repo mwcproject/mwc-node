@@ -25,7 +25,7 @@ use mwc_core::core::hash::Hash;
 use mwc_core::core::{hash::Hashed, pmmr::segment::SegmentType};
 use mwc_core::core::{OutputIdentifier, Segment, SegmentTypeIdentifier, TxKernel};
 use mwc_core::global::PibdArchive;
-use mwc_crates::log::{debug, error, info, warn};
+use mwc_crates::log::{error, info, warn};
 use mwc_crates::parking_lot::{Mutex, RecursiveRwLock, RecursiveRwLockReadGuard};
 use mwc_crates::rand;
 use mwc_crates::rand::prelude::IteratorRandom;
@@ -786,18 +786,6 @@ impl StateSync {
 		self.responded_root_hash
 			.write()
 			.insert(peer.clone(), (output_bitmap_root, Instant::now()));
-	}
-
-	pub fn recieve_another_archive_header(
-		&self,
-		peer: &PeerAddr,
-		header_hash: &Hash,
-		header_height: u64,
-	) {
-		debug!(
-			"Ignoring HasAnotherArchiveHeader from {}. Header {} at {}",
-			peer, header_hash, header_height
-		);
 	}
 
 	// Return the selected desegmenter and root hash if validation was successful.

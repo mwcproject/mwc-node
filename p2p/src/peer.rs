@@ -368,7 +368,8 @@ impl Peer {
 		self.tracker.write().set_state(ConnectionState::Banned);
 	}
 
-	fn set_defunct(&self) {
+	/// Mark this connection defunct for the next peer cleanup.
+	pub fn set_defunct(&self) {
 		self.tracker.write().set_state(ConnectionState::Defunct);
 	}
 

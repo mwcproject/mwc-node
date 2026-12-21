@@ -131,6 +131,14 @@ selected group. Header-hash root selection and snapshot bitmap-root selection
 have their own quorum checks, also requiring at least two matching responses
 and a strict majority of their eligible peer sets.
 
+During PIBD the node compares `HasAnotherArchiveHeader` replies with its current
+snapshot target. If an outbound peer reports a height more than one archive
+interval (720 blocks on mainnet) above or below that target, the node marks it
+`Defunct` and disconnects it. Differences of one interval or less leave the peer
+in the quorum calculation. An unanswered root request times out 30 seconds
+after it was sent and follows the normal `NoResponse` retry path. Network
+recovery or a successful reconnect can restore a `Defunct` peer.
+
 These are local peer-agreement rules, not blockchain consensus. When agreement
 is insufficient, the node waits or retries discovery. It does not repeatedly
 move an arbitrary horizon backward until all peers agree, and it does not ask
