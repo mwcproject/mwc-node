@@ -132,6 +132,8 @@ impl TLSConfig {
 		})?;
 		let mut reader = io::BufReader::new(certfile);
 
+		// Keep full PEM diagnostics even for combined certificate and key
+		// bundles, for the same reason as in load_private_key.
 		rustls_pemfile::certs(&mut reader)
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(|e| Error::Internal(format!("failed to load certificate, {}", e)))
@@ -175,6 +177,9 @@ impl TLSConfig {
 		}
 		let mut reader = io::Cursor::new(key_pem.as_slice());
 
+		// We give detailed diagnostics for TLS startup failures higher priority
+		// than the risk of exposing malformed input in logs. If PEM line breaks
+		// are lost, the parser can quote the entire private key in its error.
 		rustls_pemfile::private_key(&mut reader)
 			.map_err(|e| Error::Internal(format!("failed to load private key, {}", e)))?
 			.ok_or_else(|| Error::Internal("no private key found".to_string()))

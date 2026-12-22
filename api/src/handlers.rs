@@ -171,7 +171,7 @@ where
 		Error::Internal(format!("HTTP API server failed to start, {}", e))
 	})?;
 
-	let api_monitor_thread = thread::Builder::new()
+	let api_monitor_thread = match thread::Builder::new()
 		.name("api_monitor".to_string())
 		.spawn(move || -> Result<(), String> {
 			// monitor for stop state is_stopped
@@ -185,8 +185,18 @@ where
 					return Err("HTTP API server shutdown failed".to_string());
 				}
 			}
-		})
-		.map_err(|e| Error::Internal(format!("Unable to start the api_monitor thread, {}", e)))?;
+		}) {
+		Ok(handle) => handle,
+		Err(e) => {
+			// Dropping the unstarted closure cancels the shutdown channel.
+			// Wait for the listener to release its port before returning.
+			let mut msg = format!("Unable to start the api_monitor thread, {}", e);
+			if api_thread.join().is_err() {
+				msg.push_str(". HTTP API server thread panicked during cleanup");
+			}
+			return Err(Error::Internal(msg));
+		}
+	};
 
 	warn!("HTTP Node listener started.");
 

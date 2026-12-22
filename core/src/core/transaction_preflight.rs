@@ -466,27 +466,37 @@ impl PreflightTransaction {
 
 	/// Balance is independent of UTXO existence and height eligibility, allowing
 	/// callers to inspect a complete future refund without declaring it spendable.
+	/// Report a mismatch only after comparing the sums. Propagate failures that
+	/// prevent the node from computing them.
 	pub fn check_balance(
 		&self,
 		tx: &Transaction,
 		secp: &Secp256k1,
 		result: &mut PreflightTransactionResult,
-	) {
-		if self.is_complete {
-			result.balance_checked = true;
-			result.record(
-				"balance",
-				tx.overage().map_err(|e| e.to_string()).and_then(|fee| {
-					tx.verify_kernel_sums(fee, tx.offset.clone(), secp)
-						.map(|_| ())
-						.map_err(|e| e.to_string())
-				}),
-			);
+	) -> Result<(), crate::core::transaction::Error> {
+		use crate::core::committed::Error as SumError;
+
+		if !self.is_complete {
+			return Ok(());
 		}
+		match tx.verify_kernel_sums(tx.overage()?, tx.offset.clone(), secp) {
+			Ok(_) => {}
+			Err(e @ SumError::KernelSumMismatch) => result.reject("balance", e.to_string()),
+			Err(e @ SumError::Secp(mwc_crates::secp::Error::IncorrectCommitSum)) => {
+				// A zero sum cannot be represented as a commitment for comparison.
+				result.reject("balance", e.to_string());
+				return Ok(());
+			}
+			Err(e) => return Err(e.into()),
+		}
+		result.balance_checked = true;
+		Ok(())
 	}
 
 	/// Equality of the public transaction description, ignoring an optional
 	/// signature hash and the caller's validation scope.
+	/// The wallet must sort inputs and outputs in public-pool order before
+	/// preflight. This comparison is positional and runs before transaction sorting.
 	pub fn same_transaction(&self, other: &Self) -> bool {
 		self.inputs.len() == other.inputs.len()
 			&& self
@@ -550,12 +560,12 @@ mod tests {
 		let mut request = balanced_request(&secp);
 		let tx = request.validation_transaction(0, &secp).unwrap();
 		let mut result = PreflightTransactionResult::new(&request);
-		request.check_balance(&tx, &secp, &mut result);
+		request.check_balance(&tx, &secp, &mut result).unwrap();
 		assert!(result.balance_checked && result.checks_passed);
 		request.offset = Some(BlindingFactor::zero().to_hex());
 		let tx = request.validation_transaction(0, &secp).unwrap();
 		let mut result = PreflightTransactionResult::new(&request);
-		request.check_balance(&tx, &secp, &mut result);
+		request.check_balance(&tx, &secp, &mut result).unwrap();
 		assert!(result.balance_checked && !result.checks_passed);
 		assert_eq!(result.failures[0].check, "balance");
 		request.is_complete = false;
@@ -564,8 +574,41 @@ mod tests {
 		request.offset = None;
 		let tx = request.validation_transaction(0, &secp).unwrap();
 		let mut result = PreflightTransactionResult::new(&request);
-		request.check_balance(&tx, &secp, &mut result);
+		request.check_balance(&tx, &secp, &mut result).unwrap();
 		assert!(!result.balance_checked && result.checks_passed);
+	}
+
+	#[test]
+	fn preflight_propagates_balance_computation_errors() {
+		use crate::core::{committed, transaction};
+
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let request = balanced_request(&secp);
+		let tx = request.validation_transaction(0, &secp).unwrap();
+		let mut result = PreflightTransactionResult::new(&request);
+		// This context cannot compute the fee commitment, so no comparison takes place.
+		let unavailable = Secp256k1::without_caps().unwrap();
+		assert!(matches!(
+			request.check_balance(&tx, &unavailable, &mut result),
+			Err(transaction::Error::Committed(committed::Error::Secp(
+				mwc_crates::secp::Error::IncapableContext
+			)))
+		));
+		assert!(!result.balance_checked);
+		assert!(result.failures.is_empty());
+	}
+
+	#[test]
+	fn preflight_zero_sum_fails_without_a_completed_comparison() {
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let mut request = balanced_request(&secp);
+		let blind = BlindingFactor::from_hex(request.offset.as_ref().unwrap()).unwrap();
+		request.outputs[0].commitment = secp.commit(90, blind.secret_key(&secp).unwrap()).unwrap();
+		let tx = request.validation_transaction(0, &secp).unwrap();
+		let mut result = PreflightTransactionResult::new(&request);
+		request.check_balance(&tx, &secp, &mut result).unwrap();
+		assert!(!result.balance_checked && !result.checks_passed);
+		assert_eq!(result.failures[0].check, "balance");
 	}
 
 	#[test]

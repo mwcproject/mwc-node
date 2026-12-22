@@ -1134,6 +1134,11 @@ pub trait ForeignRpc: Sync + Send {
 	position as its transaction. Only complete parents that pass every check can
 	provide outputs to later children; duplicate spends within the request fail.
 
+	Wallets should sort each transaction's inputs and outputs before sending it.
+	Public-pool duplicate detection compares them in order. Sort inputs by the
+	v2 input hash (features and commitment) and outputs by the output identifier
+	hash. A different order can make a transaction conflict with itself.
+
 	Each transaction carries `is_complete`. With `false`, only supplied components
 	are checked and `balance_checked` is false. Complete transactions require
 	inputs, outputs, kernel excesses and the transaction offset for balance checks.
@@ -1207,8 +1212,9 @@ pub trait ForeignRpc: Sync + Send {
 
 	An unknown anchor, or one removed from the active body chain, fails the
 	`tip` check. Validation failures use `result.Ok` with `checks_passed: false`
-	and a nonempty per-transaction `failures` list; malformed requests instead
-	return `result.Err`.
+	and a nonempty per-transaction `failures` list. Malformed requests and node
+	errors that prevent validation, such as unavailable chain data, return
+	`result.Err`.
 
 	```
 	# mwc_api::doctest_helper_json_rpc_foreign_assert_response!(

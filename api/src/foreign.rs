@@ -501,6 +501,8 @@ where
 	/// still verify signatures, proofs, and protocol-specific terms locally.
 	/// `expected_tip`, when supplied, must remain on the active body chain;
 	/// newer blocks are allowed and validation uses the returned `checked_tip`.
+	/// Malformed metadata returns a request error. If the node cannot finish
+	/// validation, it returns an error without a transaction verdict.
 	///
 	/// Public-pool checks are intentionally best-effort. This node may not know
 	/// a parent transaction, and its pool may still await reconciliation after
@@ -535,7 +537,7 @@ where
 		drop(pool);
 		chain
 			.test_mempool_accept(&request, &pool_state, &secp)
-			.map_err(|e| Error::RequestError(e.to_string()))
+			.map_err(preflight_error_to_api_error)
 	}
 
 	/// Push new transaction to our local transaction pool.
@@ -582,5 +584,38 @@ where
 	pub fn get_running_time(&self) -> u64 {
 		let now = Instant::now();
 		now.duration_since(self.start_time).as_secs()
+	}
+}
+
+fn preflight_error_to_api_error(error: mwc_chain::Error) -> Error {
+	match error {
+		mwc_chain::Error::InvalidPreflightRequest(reason) => Error::RequestError(reason),
+		other => Error::Chain(other),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn preflight_only_attributes_invalid_metadata_to_the_caller() {
+		use mwc_chain::Error as ChainError;
+
+		let invalid = ChainError::InvalidPreflightRequest("missing offset".into());
+		assert!(matches!(
+			preflight_error_to_api_error(invalid),
+			Error::RequestError(reason) if reason == "missing offset"
+		));
+		let syncing = ChainError::ChainInSyncing("PIBD import in progress".into());
+		assert!(matches!(
+			preflight_error_to_api_error(syncing),
+			Error::Chain(ChainError::ChainInSyncing(_))
+		));
+		let read_error = ChainError::IOErr(std::io::Error::other("read unavailable"));
+		assert!(matches!(
+			preflight_error_to_api_error(read_error),
+			Error::Chain(ChainError::IOErr(_))
+		));
 	}
 }

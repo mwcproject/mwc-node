@@ -171,6 +171,9 @@ pub enum Error {
 	/// the max allowed by u64 limits
 	#[error("Invalid Header Height: {0}")]
 	InvalidHeaderHeight(u64),
+	/// The caller supplied malformed unsigned transaction metadata.
+	#[error("Invalid preflight request: {0}")]
+	InvalidPreflightRequest(String),
 	/// Anything else
 	#[error("Chain other Error: {0}")]
 	Other(String),
@@ -308,9 +311,10 @@ impl Error {
 			| Error::InvalidGenesisHash
 			| Error::InvalidBlocksSeries(_) => true,
 
-			// Local state, storage, lifecycle, missing-context, and sync-progress
+			// RPC arguments, local state, storage, lifecycle, missing-context, and sync-progress
 			// failures are not evidence that a peer sent bad data.
-			Error::Unfit(_)
+			Error::InvalidPreflightRequest(_)
+			| Error::Unfit(_)
 			| Error::Orphan(_)
 			| Error::Keychain(_)
 			| Error::StoreErr(_, _)

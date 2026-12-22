@@ -628,4 +628,268 @@ mod tests {
 			other => panic!("expected missing output probe, got {:?}", other),
 		}
 	}
+
+	#[test]
+	fn listing_rejects_zero_limit_and_propagates_dropped_chain() {
+		let handler = BlockHandler { chain: Weak::new() };
+		assert!(matches!(
+			handler.get_blocks(0, 0, 0, None),
+			Err(Error::Argument(_))
+		));
+		assert!(matches!(
+			handler.get_blocks(0, 0, 1, None),
+			Err(Error::Internal(_))
+		));
+	}
+
+	#[test]
+	fn listing_preserves_bounds_and_pagination() {
+		with_listing_chain(false, |handler, _| {
+			let first = handler.get_blocks(0, u64::MAX, u64::MAX, None).unwrap();
+			assert_eq!(
+				u64::try_from(first.blocks.len()).unwrap(),
+				BLOCK_TRANSFER_LIMIT
+			);
+			assert_eq!(first.blocks[0].header.height, 0);
+			assert_eq!(first.last_retrieved_height, BLOCK_TRANSFER_LIMIT - 1);
+			let last = handler
+				.get_blocks(first.last_retrieved_height + 1, u64::MAX, 10, None)
+				.unwrap();
+			assert_eq!(last.blocks.len(), 3);
+			assert_eq!(last.last_retrieved_height, 12);
+			for (lo, hi) in [(8, 7), (13, u64::MAX), (u64::MAX, u64::MAX)] {
+				let page = handler.get_blocks(lo, hi, 2, None).unwrap();
+				assert!(page.blocks.is_empty());
+				assert_eq!(page.last_retrieved_height, 0);
+			}
+		});
+	}
+
+	fn with_listing_chain(
+		reuse: bool,
+		check: impl FnOnce(&BlockHandler, Option<mwc_core::core::Output>),
+	) {
+		use mwc_chain::Options;
+		use mwc_core::core::{transaction, Block, KernelFeatures, OutputFeatures};
+		use mwc_core::libtx::{build, reward, ProofBuilder};
+		use mwc_core::{consensus, global, pow};
+		use mwc_crates::chrono::Duration;
+		use mwc_keychain::{ExtKeychain, Keychain};
+		use std::collections::HashSet;
+
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let dir = unique_test_dir("historical_output_listing");
+		let chain = Arc::new(
+			mwc_chain::Chain::init(
+				&secp,
+				0,
+				dir.clone(),
+				Arc::new(mwc_chain::types::NoopAdapter {}),
+				global::get_genesis_block(&secp, 0).unwrap(),
+				pow::verify_size,
+				true,
+				HashSet::new(),
+				None,
+				None,
+				false,
+			)
+			.unwrap(),
+		);
+		let handler = BlockHandler {
+			chain: Arc::downgrade(&chain),
+		};
+		let kc = ExtKeychain::from_seed(&secp, &[42; 32], false).unwrap();
+		let pb = ProofBuilder::new(&secp, &kc).unwrap();
+		let key = |n| ExtKeychain::derive_key_id(3, 0, 0, n, 0).unwrap();
+		let value = consensus::MWC_FIRST_GROUP_REWARD;
+		let fee = 20_000u32;
+		let features = || KernelFeatures::Plain {
+			fee: fee.try_into().unwrap(),
+		};
+		let mut prev = chain.head_header().unwrap();
+		let mut old_output = None;
+		let count = if reuse { 8u32 } else { 12 };
+		for n in 1..=count {
+			let txs = match n {
+				5 if reuse => {
+					// The plain output at 5 is spent at 6. A later reward at 7 uses the same commitment.
+					let commit = kc
+						.commit(
+							&secp,
+							value,
+							&key(7),
+							mwc_keychain::SwitchCommitmentType::Regular,
+						)
+						.unwrap();
+					let tx = build::transaction(
+						0,
+						&mut secp,
+						features(),
+						&[
+							build::feature_input(value, OutputFeatures::Coinbase, key(1)),
+							build::feature_input(value, OutputFeatures::Coinbase, key(2)),
+							build::height_tagged_output(value, key(7), 5),
+							build::height_tagged_output(value - u64::from(fee), key(20), 5),
+						],
+						&kc,
+						&pb,
+					)
+					.unwrap();
+					old_output = Some(
+						*tx.outputs()
+							.iter()
+							.find(|out| out.commitment() == commit)
+							.unwrap(),
+					);
+					vec![tx]
+				}
+				6 if reuse => vec![build::transaction(
+					0,
+					&mut secp,
+					features(),
+					&[
+						build::feature_input(value, OutputFeatures::Plain, key(7)),
+						build::height_tagged_output(value - u64::from(fee), key(21), 6),
+					],
+					&kc,
+					&pb,
+				)
+				.unwrap()],
+				_ => vec![],
+			};
+			let aggregate = transaction::aggregate(0, &txs, &secp).unwrap();
+			let binding = chain
+				.coinbase_binding_for_template(&secp, &prev, &aggregate.body)
+				.unwrap();
+			let fees = txs.iter().map(|tx| tx.fee().unwrap()).sum();
+			// At 8, also reuse the spent reward from 1 with identical features.
+			let reward_key = if reuse && n == 8 { key(1) } else { key(n) };
+			let (output, kernel, opening) = reward::output_s2c(
+				0,
+				&kc,
+				&pb,
+				&reward_key,
+				fees,
+				prev.height + 1,
+				&mut secp,
+				binding.digest().unwrap(),
+			)
+			.unwrap();
+			if reuse && n == 7 {
+				assert_eq!(output.commitment(), old_output.unwrap().commitment());
+				assert!(output.is_coinbase() && old_output.unwrap().is_plain());
+			}
+			let mut block = Block::new(
+				0,
+				&prev,
+				&txs,
+				pow::Difficulty::from_num(n.into()),
+				(output, kernel),
+				&secp,
+			)
+			.unwrap();
+			block.coinbase_opening =
+				consensus::is_coinbase_binding_enabled(0, block.header.height).then_some(opening);
+			block.header.timestamp = prev.timestamp + Duration::seconds(60);
+			block.header.pow.proof = pow::Proof::random(0, global::proofsize(0)).unwrap();
+			chain.set_txhashset_roots(&secp, &mut block).unwrap();
+			prev = block.header.clone();
+			chain
+				.process_block(&mut secp, block, Options::SKIP_POW, HashSet::new())
+				.unwrap();
+			if reuse && n == 6 {
+				let page = handler.get_blocks(5, 5, 1, None).unwrap();
+				assert!(
+					page.blocks[0]
+						.outputs
+						.iter()
+						.find(|o| o.commit == old_output.unwrap().commitment())
+						.unwrap()
+						.spent
+				);
+			}
+		}
+		check(&handler, old_output);
+		drop(chain);
+		mwc_chain::pipe::release_context_data(0);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn listing_distinguishes_historical_outputs_from_current_rewards() {
+		use super::super::chain_api::OutputHandler;
+
+		with_listing_chain(true, |handler, old_output| {
+			let old = old_output.unwrap();
+			let current = handler.get_blocks(7, 7, 1, None).unwrap();
+			let reward = &current.blocks[0].outputs[0];
+			assert_eq!(reward.commit, old.commitment());
+			assert_eq!(reward.block_height, Some(7));
+			assert!(matches!(reward.output_type, OutputType::Coinbase));
+			assert!(!reward.spent && reward.mmr_index > 0);
+			// A feature mismatch at the same height must still be rejected.
+			let chain = handler.chain.upgrade().unwrap();
+			let result: Result<(), mwc_chain::Error> =
+				chain.with_output_read_snapshot(|snapshot| {
+					let header = snapshot.get_body_header_by_height_in_batch(7)?;
+					let mut block = snapshot.get_block_for_header_in_batch(&header)?;
+					block.body.outputs[0] = old;
+					assert!(matches!(
+						BlockPrintable::from_block_in_batch(&block, snapshot, false, false),
+						Err(mwc_chain::Error::TxHashSetErr(_))
+					));
+					Ok(())
+				});
+			result.unwrap();
+			for include in [None, Some(false), Some(true)] {
+				let page = handler.get_blocks(4, 7, 10, include).unwrap();
+				assert_eq!(page.blocks.len(), 4);
+				assert_eq!(page.last_retrieved_height, 7);
+				let historical = page.blocks[1]
+					.outputs
+					.iter()
+					.find(|o| o.commit == old.commitment())
+					.unwrap();
+				assert!(matches!(historical.output_type, OutputType::Transaction));
+				assert!(historical.spent);
+				assert_eq!(historical.block_height, Some(5));
+				assert_eq!(historical.mmr_index, 0);
+				assert!(historical.merkle_proof.is_none());
+				assert_eq!(
+					historical.proof,
+					(include == Some(true)).then(|| old.proof_bytes().unwrap().to_hex())
+				);
+				assert_eq!(historical.proof_hash, old.proof.hash(0).unwrap().to_hex());
+			}
+
+			let outputs = OutputHandler {
+				chain: handler.chain.clone(),
+			};
+			let history = outputs
+				.get_outputs_v2(None, Some(1), Some(8), None, Some(true))
+				.unwrap();
+			let original = history.iter().find(|o| o.block_height == Some(1)).unwrap();
+			let replacement = history.iter().find(|o| o.block_height == Some(8)).unwrap();
+			assert_eq!(original.commit, replacement.commit);
+			assert!(original.spent && original.mmr_index == 0 && original.merkle_proof.is_none());
+			assert!(!replacement.spent && replacement.merkle_proof.is_some());
+			assert!(history
+				.iter()
+				.any(|o| { o.commit == old.commitment() && o.block_height == Some(5) && o.spent }));
+			let current = outputs
+				.get_outputs_v2(
+					Some(vec![old.commitment().to_hex()]),
+					None,
+					None,
+					None,
+					Some(true),
+				)
+				.unwrap();
+			assert_eq!(current.len(), 1);
+			assert_eq!(current[0].block_height, Some(7));
+			assert!(!current[0].spent && current[0].merkle_proof.is_some());
+		});
+	}
 }

@@ -311,15 +311,12 @@ impl OutputHandler {
 				})
 			})
 			.map(|output| {
-				let (pos, merkle_proof) = snapshot
-					.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
-				OutputPrintable::from_output_snapshot(
+				OutputPrintable::from_output_in_batch(
 					output,
-					pos,
-					merkle_proof,
-					context_id,
+					snapshot,
 					Some(&header),
 					include_proof,
+					include_merkle_proof,
 				)
 			})
 			.collect::<Result<Vec<_>, _>>()

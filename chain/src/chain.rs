@@ -34,6 +34,7 @@ use mwc_core::consensus;
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::merkle_proof::MerkleProof;
 use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
+use mwc_core::core::transaction_preflight::PreflightTransactionResult;
 use mwc_core::core::{
 	Block, BlockHeader, BlockSums, Committed, Inputs, KernelFeatures, Output, OutputIdentifier,
 	Transaction, TransactionBody, TxKernel,
@@ -330,11 +331,26 @@ impl OutputReadSnapshot<'_> {
 		expected: &OutputIdentifier,
 		include_merkle_proof: bool,
 	) -> Result<(Option<CommitPos>, Option<MerkleProof>), Error> {
+		self.get_output_status_at_height_in_batch(expected, None, include_merkle_proof)
+	}
+
+	/// Restrict the current unspent lookup to an output's creation height when known.
+	pub fn get_output_status_at_height_in_batch(
+		&self,
+		expected: &OutputIdentifier,
+		origin_height: Option<u64>,
+		include_merkle_proof: bool,
+	) -> Result<(Option<CommitPos>, Option<MerkleProof>), Error> {
 		let Some((stored, pos)) =
 			self.get_unspent_output_position_in_batch(expected.commitment())?
 		else {
 			return Ok((None, None));
 		};
+		// A commitment can be reused after a spend, even with different features.
+		// Compare identifiers and build proofs only for the requested occurrence.
+		if origin_height.is_some_and(|height| height != pos.height) {
+			return Ok((None, None));
+		}
 		if !ser::hashes_equal(self.get_context_id(), &stored, expected)? {
 			return Err(Error::TxHashSetErr(format!(
 				"unspent output identifier mismatch for commitment {}",
@@ -1521,7 +1537,9 @@ impl Chain {
 			MempoolAcceptResponse, PreflightDependencies, PreflightPoolState,
 		};
 		let context_id = self.get_context_id();
-		request.validate_size().map_err(Error::Other)?;
+		request
+			.validate_size()
+			.map_err(Error::InvalidPreflightRequest)?;
 		if !pool_state.is_empty() && pool_state.len() != request.transactions.len() {
 			return Err(Error::Other(
 				"Preflight pool state does not match request".into(),
@@ -1532,7 +1550,7 @@ impl Chain {
 			.iter()
 			.map(|tx| tx.validation_transaction(context_id, secp))
 			.collect::<Result<Vec<_>, _>>()
-			.map_err(Error::Other)?;
+			.map_err(Error::InvalidPreflightRequest)?;
 		txhashset::with_body_snapshot(&self.store, |headers, body, batch| {
 			let head = batch.head_header()?;
 			let tip = head.hash(context_id)?;
@@ -1595,7 +1613,7 @@ impl Chain {
 				for conflict in &pool.conflicts {
 					result.reject("pool", conflict.clone());
 				}
-				request.check_balance(tx, secp, result);
+				request.check_balance(tx, secp, result)?;
 				result.valid_from_height = tx.lock_height();
 				let mut available = dependencies.check(request, result);
 				// Intentionally trust pool parents' admission-time validation here.
@@ -1627,7 +1645,8 @@ impl Chain {
 					);
 				}
 				if !tx.outputs().is_empty() {
-					result.record(
+					record_preflight_check(
+						result,
 						"replay",
 						pipe::check_against_spent_output(
 							&tx.body,
@@ -1637,9 +1656,13 @@ impl Chain {
 							headers,
 							batch,
 						),
-					);
+					)?;
 				}
-				result.record("outputs", utxo.validate_outputs(tx.outputs(), batch));
+				record_preflight_check(
+					result,
+					"outputs",
+					utxo.validate_outputs(tx.outputs(), batch),
+				)?;
 				let check_inputs = || -> Result<(), Error> {
 					let mut chain_inputs = Vec::new();
 					for input in &request.inputs {
@@ -1668,13 +1691,7 @@ impl Chain {
 					let inputs = Inputs::from_output_identifiers(context_id, &chain_inputs)?;
 					utxo.verify_coinbase_maturity(context_id, &inputs, next_height, batch)
 				};
-				match check_inputs() {
-					Err(Error::AlreadySpent(commitment)) => result.reject(
-						"input_missing",
-						format!("Input is not unspent: {:?}", commitment),
-					),
-					result_inputs => result.record("inputs", result_inputs),
-				}
+				record_preflight_check(result, "inputs", check_inputs())?;
 				dependencies.remember(request, result);
 			}
 			Ok(response.finish())
@@ -2571,16 +2588,22 @@ impl Chain {
 		// heights from the selected headers in one snapshot instead of trusting
 		// their redundant persisted height fields.
 		let batch = self.store.batch_read()?;
-		let stored_tail = batch
-			.tail()
-			.map_err(|e| Error::StoreErr(e, "compact eligibility BODY_TAIL".to_owned()))?;
-		let (tail_header, tail) =
-			canonical_tip_header("compact eligibility BODY_TAIL", &stored_tail, &batch)?;
 		let stored_head = batch
 			.head()
 			.map_err(|e| Error::StoreErr(e, "compact eligibility HEAD".to_owned()))?;
 		let (head_header, head) =
 			canonical_tip_header("compact eligibility HEAD", &stored_head, &batch)?;
+		let stored_tail = match batch.tail() {
+			Ok(tail) => tail,
+			// A fresh chain gets its first BODY_TAIL with the first full block after genesis.
+			Err(mwc_store::Error::NotFoundErr(_)) if head_header == self.genesis.header => {
+				batch.check_body_ready()?;
+				return Self::compact_eligibility_for_heights(batch.get_context_id(), 0, 0);
+			}
+			Err(e) => return Err(Error::StoreErr(e, "compact eligibility BODY_TAIL".into())),
+		};
+		let (tail_header, tail) =
+			canonical_tip_header("compact eligibility BODY_TAIL", &stored_tail, &batch)?;
 		if tail.height > head.height {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"compact eligibility BODY_TAIL height {} is above HEAD height {}",
@@ -2741,6 +2764,11 @@ impl Chain {
 		};
 
 		if let Some(cleanup_tail) = cleanup_tail {
+			// BODY_TAIL is already committed. If cleanup is interrupted, an
+			// immediate retry can skip compaction and leave dangling block data
+			// below the tail. We accept the extra disk usage until the next
+			// eligible compaction to avoid the complexity of tracking and
+			// resuming partial cleanup.
 			self.remove_historical_blocks(&cleanup_tail, stop_state.as_ref())?;
 		}
 		Ok(())
@@ -3472,6 +3500,30 @@ impl Chain {
 	pub fn get_context_id(&self) -> u32 {
 		self.store.get_context_id()
 	}
+}
+
+/// Only a definite transaction conflict belongs in the response. A failed
+/// chain read leaves the check unresolved and must abort the whole request.
+fn record_preflight_check(
+	result: &mut PreflightTransactionResult,
+	check: &str,
+	outcome: Result<(), Error>,
+) -> Result<(), Error> {
+	let Err(error) = outcome else {
+		return Ok(());
+	};
+	match error {
+		Error::AlreadySpent(commitment) => result.reject(
+			"input_missing",
+			format!("Input is not unspent: {:?}", commitment),
+		),
+		Error::ReplayAttack(..)
+		| Error::DuplicateCommitment(_)
+		| Error::InputMismatch(_)
+		| Error::ImmatureCoinbase => result.reject(check, error.to_string()),
+		_ => return Err(error),
+	}
+	Ok(())
 }
 
 fn body_chain_ancestor_at_height(
@@ -8422,6 +8474,61 @@ mod tests {
 	}
 
 	#[test]
+	fn preflight_distinguishes_malformed_metadata_from_unavailable_chain_state() {
+		use mwc_core::core::transaction_preflight::{
+			MempoolAcceptRequest, PreflightOutput, PreflightTransaction,
+		};
+
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 2);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let mut request = MempoolAcceptRequest::single(PreflightTransaction {
+			is_complete: true,
+			inputs: vec![],
+			outputs: vec![PreflightOutput {
+				commitment: secp.commit_value(42).unwrap(),
+				features: OutputFeatures::Plain,
+			}],
+			kernels: vec![],
+			offset: None,
+			allow_future_height: false,
+		});
+		assert!(matches!(
+			chain.test_mempool_accept(&request, &[], &secp),
+			Err(Error::InvalidPreflightRequest(_))
+		));
+		request.transactions[0].is_complete = false;
+		assert!(
+			chain
+				.test_mempool_accept(&request, &[], &secp)
+				.unwrap()
+				.checks_passed
+		);
+		let _import = chain.init_desegmenter(1, Hash::default()).unwrap();
+		assert!(matches!(
+			chain.test_mempool_accept(&request, &[], &secp),
+			Err(Error::ChainInSyncing(_))
+		));
+	}
+
+	#[test]
+	fn preflight_propagates_read_errors_without_recording_a_rejection() {
+		use mwc_core::core::transaction_preflight::PreflightTransaction;
+
+		let request =
+			PreflightTransaction::from_transaction(0, &Transaction::empty(), false).unwrap();
+		let mut result = PreflightTransactionResult::new(&request);
+		for check in ["replay", "outputs", "inputs"] {
+			let read_error = mwc_store::Error::IOErr(std::io::Error::other("read unavailable"));
+			assert!(matches!(
+				record_preflight_check(&mut result, check, Err(read_error.into())),
+				Err(Error::StoreErr(mwc_store::Error::IOErr(_), _))
+			));
+		}
+		assert_eq!(result, PreflightTransactionResult::new(&request));
+	}
+
+	#[test]
 	fn preflight_checks_chain_state_without_mutating_it() {
 		global::set_local_accept_fee_base(1).unwrap();
 		use mwc_core::core::transaction_preflight::{
@@ -8928,6 +9035,41 @@ mod tests {
 			.failures
 			.iter()
 			.any(|f| f.check == "tip"));
+	}
+
+	#[test]
+	fn compact_skips_fresh_genesis_without_creating_a_tail() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 1);
+		let head = chain.head().unwrap();
+		assert_eq!(head.height, 0);
+		assert!(matches!(
+			chain.store.tail(),
+			Err(mwc_store::Error::NotFoundErr(_))
+		));
+
+		chain.compact(Arc::new(StopState::new())).unwrap();
+
+		assert_eq!(chain.head().unwrap(), head);
+		assert!(chain.block_exists(&head.last_block_h).unwrap());
+		assert!(matches!(
+			chain.store.tail(),
+			Err(mwc_store::Error::NotFoundErr(_))
+		));
+	}
+
+	#[test]
+	fn compact_rejects_missing_tail_above_genesis() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let chain = mine_chain(dir.path().to_str().unwrap(), 3);
+		make_imported_archive(&chain);
+
+		let err = chain.compact(Arc::new(StopState::new())).unwrap_err();
+		assert!(matches!(
+			err,
+			Error::StoreErr(mwc_store::Error::NotFoundErr(_), context)
+				if context == "compact eligibility BODY_TAIL"
+		));
 	}
 
 	#[test]

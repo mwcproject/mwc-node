@@ -230,17 +230,36 @@ impl OutputPrintable {
 		include_merkle_proof: bool,
 	) -> Result<OutputPrintable, mwc_chain::Error> {
 		chain.with_output_read_snapshot(|snapshot| {
-			let (pos, merkle_proof) =
-				snapshot.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
-			Self::from_output_snapshot(
+			Self::from_output_in_batch(
 				output,
-				pos,
-				merkle_proof,
-				snapshot.get_context_id(),
+				snapshot,
 				block_header,
 				include_proof,
+				include_merkle_proof,
 			)
 		})
+	}
+
+	pub(crate) fn from_output_in_batch(
+		output: &core::Output,
+		snapshot: &mwc_chain::OutputReadSnapshot<'_>,
+		block_header: Option<&core::BlockHeader>,
+		include_proof: bool,
+		include_merkle_proof: bool,
+	) -> Result<OutputPrintable, mwc_chain::Error> {
+		let (pos, merkle_proof) = snapshot.get_output_status_at_height_in_batch(
+			&output.identifier(),
+			block_header.map(|header| header.height),
+			include_merkle_proof,
+		)?;
+		Self::from_output_snapshot(
+			output,
+			pos,
+			merkle_proof,
+			snapshot.get_context_id(),
+			block_header,
+			include_proof,
+		)
 	}
 
 	pub(crate) fn from_output_snapshot(
@@ -259,12 +278,7 @@ impl OutputPrintable {
 
 		let spent = pos.is_none();
 
-		// If output is unspent then we know its pos and height from the output_pos index.
-		// We use the header height directly for spent pos.
-		// Note: There is an interesting edge case here and we need to consider if the
-		// api is currently doing the right thing here:
-		// An output can be spent and then subsequently reused and the new instance unspent.
-		// This would result in a height that differs from the provided block height.
+		// A spent occurrence retains its block height but has no current PMMR position.
 		let output_pos = pos.map(|x| x.pos).unwrap_or(0);
 		let block_height = pos.map(|x| x.height).or(block_header.map(|x| x.height));
 
@@ -693,15 +707,12 @@ impl BlockPrintable {
 			.outputs()
 			.iter()
 			.map(|output| {
-				let (pos, merkle_proof) = snapshot
-					.get_output_status_in_batch(&output.identifier(), include_merkle_proof)?;
-				OutputPrintable::from_output_snapshot(
+				OutputPrintable::from_output_in_batch(
 					output,
-					pos,
-					merkle_proof,
-					context_id,
+					snapshot,
 					Some(&block.header),
 					include_proof,
+					include_merkle_proof,
 				)
 			})
 			.collect::<Result<Vec<_>, _>>()?;

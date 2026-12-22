@@ -149,7 +149,9 @@ fn prunable_mmr() {
 	let segment = Segment::<TestElem>::from_pmmr(id, &mmr, Some(&bitmap), 1, usize::MAX).unwrap();
 	segment.validate(0, last_pos, Some(&bitmap), &root).unwrap();
 
-	std::mem::drop(ba);
+	drop(ba);
+	drop(tx);
+	drop(store);
 	fs::remove_dir_all(&data_dir).unwrap();
 }
 
@@ -317,7 +319,9 @@ fn pruned_segment() {
 	assert!(segment.root(0, last_pos, Some(&bitmap)).unwrap().is_some());
 	segment.validate(0, last_pos, Some(&bitmap), &root).unwrap();
 
-	std::mem::drop(ba);
+	drop(ba);
+	drop(tx);
+	drop(store);
 	fs::remove_dir_all(&data_dir).unwrap();
 }
 
@@ -357,7 +361,9 @@ fn segment_proof_reads_pruned_leaf_sibling_from_hash_table() {
 	assert_eq!(segment.leaf_iter().count(), 1);
 	segment.validate(0, last_pos, Some(&bitmap), &root).unwrap();
 
-	std::mem::drop(ba);
+	drop(ba);
+	drop(tx);
+	drop(store);
 	fs::remove_dir_all(&data_dir).unwrap();
 }
 
@@ -509,7 +515,9 @@ fn ser_round_trip() {
 	let segment2: Segment<TestElem> = NetworkReadable::read_network(&mut reader).unwrap();
 	assert_eq!(segment, segment2);
 
-	std::mem::drop(ba);
+	drop(ba);
+	drop(tx);
+	drop(store);
 	fs::remove_dir_all(&data_dir).unwrap();
 }
 
