@@ -433,6 +433,17 @@ impl PeerSync {
 							applied.extend(task.blocks.drain(..1).map(|b| b.hash));
 						}
 					}
+					Err(error) if error.is_bad_data() => {
+						// Every body in this batch came from the same supplier.
+						let ban_result = peers.ban_peer(
+							&task.peer_addr,
+							mwc_p2p::ReasonForBan::BadBlock,
+							&format!("Invalid block in sync batch: {}", error),
+						);
+						tasks.remove(i);
+						ban_result.map_err(|e| Error::SyncError(e.to_string()))?;
+						continue;
+					}
 					Err(Error::RewindBeyondHorizon { .. }) => {
 						// it is a peer ban
 						peers
@@ -518,7 +529,6 @@ impl PeerSync {
 				let timeout = peer.get_request_timeout(RequestType::Run);
 				if let Err(e) = peer.send_block_request(block.hash) {
 					info!("Peer {} send block request failed, {}", info.addr, e);
-					peer.report_event(EventType::NoResponse("send block request failed".into()));
 					return Ok(pending > 0);
 				}
 				block.request = Some(BlockRequest {

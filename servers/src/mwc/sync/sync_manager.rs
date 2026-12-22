@@ -185,7 +185,10 @@ impl SyncManager {
 		match headers.response {
 			SyncRequestResponses::HeadersPibdReady | SyncRequestResponses::HeadersReady => {}
 			SyncRequestResponses::WaitingForPeers => {
-				self.headers_hashes.write().ban_commited_to_root_hash(peers);
+				// Losing suppliers says nothing about the validity of their checkpoint.
+				self.headers_hashes
+					.write()
+					.reconsider_unavailable_root(peers);
 				return Ok(headers);
 			}
 			_ => return Ok(headers),
@@ -1266,6 +1269,101 @@ mod pibd_successor_flow {
 			.map(|msg| msg.message_type_for_test())
 			.eq([Type::GetBlock]));
 		assert!(header_rx.is_empty());
+	}
+
+	#[test]
+	fn header_wait_keeps_checkpoint_and_resumes_with_a_replacement() {
+		use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
+
+		let context_id = 961_138;
+		let f = SyncManagerFixture::build(context_id, 0, false, false);
+		let caps = Capabilities::HEADERS_HASH | Capabilities::HEADER_HIST;
+		let tip = ARCHIVE_HEIGHT + u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
+		let connect = |id| {
+			let rx = connect_supplier(&f, id, false, caps);
+			let p = f.peers.get_connected_peer(&peer(id)).unwrap();
+			p.get_info()
+				.update(tip, f.chain.head().unwrap().total_difficulty);
+			(p, rx)
+		};
+		let poll = || f.manager.sync_request(&f.peers).unwrap();
+		let (first, first_rx) = connect(1);
+		let (second, second_rx) = connect(2);
+
+		// The first test archive has one checkpoint, the genesis hash.
+		let mut backend = VecBackend::new(context_id);
+		let mut mmr = PMMR::new(&mut backend);
+		mmr.push(&f.chain.genesis().hash(context_id).unwrap())
+			.unwrap();
+		let root = mmr.root().unwrap();
+		poll();
+		for p in [&first, &second] {
+			f.manager
+				.receive_headers_hash_response(p, ARCHIVE_HEIGHT, root)
+				.unwrap();
+		}
+		poll();
+		let hashes = f
+			.manager
+			.headers_hashes
+			.read()
+			.get_headers_hash_desegmenter()
+			.unwrap();
+		let id = hashes.read().next_segments(0, 1).unwrap()[0];
+		let segment = Segment::from_pmmr(
+			id,
+			&mmr.readonly_pmmr(),
+			None,
+			Hash::LEN,
+			mwc_chain::pibd_params::PIBD_MESSAGE_SIZE_LIMIT,
+		)
+		.unwrap();
+		let supplier = if first_rx
+			.try_iter()
+			.any(|m| m.message_type_for_test() == Type::GetHeadersHashesSegment)
+		{
+			&first
+		} else {
+			assert!(second_rx
+				.try_iter()
+				.any(|m| m.message_type_for_test() == Type::GetHeadersHashesSegment));
+			&second
+		};
+		f.manager
+			.receive_header_hashes_segment(supplier, root, segment)
+			.unwrap();
+		assert!(hashes.read().is_complete());
+		assert_eq!(poll().response, SyncRequestResponses::Syncing);
+
+		// Replacement peers can vote on height before they answer the root request.
+		for id in [1, 2] {
+			f.peers.remove_connected(&peer(id)).unwrap().stop();
+		}
+		let (replacement, rx) = connect(3);
+		let (other, _other_rx) = connect(4);
+		let wait = poll();
+		assert_eq!(wait.response, SyncRequestResponses::WaitingForPeers);
+		for id in [1, 2] {
+			assert!(!f.peers.is_banned(&peer(id)).unwrap());
+		}
+		assert_eq!(wait.peers_capabilities, caps);
+		assert_eq!(
+			rx.try_recv().unwrap().message_type_for_test(),
+			Type::StartHeadersHashRequest
+		);
+		// A single dissenting answer must not discard the checkpoint.
+		f.manager
+			.receive_headers_hash_response(&other, ARCHIVE_HEIGHT, crate::mwc::sync::test_hash(99))
+			.unwrap();
+		assert_eq!(poll().response, SyncRequestResponses::WaitingForPeers);
+		f.manager
+			.receive_headers_hash_response(&replacement, ARCHIVE_HEIGHT, root)
+			.unwrap();
+		assert_eq!(poll().response, SyncRequestResponses::Syncing);
+		assert_eq!(
+			rx.try_recv().unwrap().message_type_for_test(),
+			Type::GetHeaders
+		);
 	}
 
 	#[test]

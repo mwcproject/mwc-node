@@ -2192,6 +2192,86 @@ fn compact_announcement_cannot_replace_requested_full_body() {
 	assert_messages(&messages, &[Type::CompactBlock]);
 }
 
+#[test]
+fn deferred_bad_block_bans_only_its_supplier() {
+	for (context, count) in [(1_934_122, 1), (1_934_123, 2)] {
+		let mut f = CompactBlockFixture::new(context);
+		// Reuse the mined headers and request their bodies again from genesis.
+		f.chain.reset_chain_head_to_genesis().unwrap();
+		let blocks = &f.history[..count];
+		let headers: Vec<_> = blocks.iter().map(|b| b.header.clone()).collect();
+		let tip = mwc_chain::Tip::try_from_header(headers.last().unwrap()).unwrap();
+		f.peer.get_info().update(tip.height, tip.total_difficulty);
+		let messages = f.request_missing_bodies(&headers);
+		assert_messages(&messages, &vec![Type::GetBlock; count]);
+		let (other, requests) = f.connect_peer_at(3595, Direction::Outbound, tip);
+
+		// Only the final body is invalid. Receipt succeeds before validation.
+		for mut block in blocks.iter().cloned() {
+			if block.header.height == tip.height {
+				block.body.outputs[0].proof.proof[0] ^= 1;
+			}
+			assert!(f.peers.block_received(&mut f.secp, block, &f.peer).unwrap());
+		}
+		let addr = &f.peer.get_info().addr;
+		assert!(!f.peers.is_banned(addr).unwrap());
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_eq!(f.chain.head().unwrap().height, 0);
+		assert!(f.peers.is_banned(addr).unwrap());
+		assert_eq!(
+			f.peers.get_peer(addr).unwrap().ban_reason,
+			mwc_p2p::ReasonForBan::BadBlock
+		);
+		assert!(!f.peers.is_known(addr));
+
+		// The same poll should start the replacement download.
+		assert_messages(&requests, &[Type::GetHeaders]);
+		f.peers.headers_received(&headers, 0, &other).unwrap();
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_messages(&requests, &vec![Type::GetBlock; count]);
+		for block in blocks.iter().cloned() {
+			assert!(f.peers.block_received(&mut f.secp, block, &other).unwrap());
+		}
+		f.manager.sync_request(&f.peers).unwrap();
+		assert_eq!(f.chain.head().unwrap(), tip);
+		assert!(!f.peers.is_banned(&other.get_info().addr).unwrap());
+	}
+}
+
+#[test]
+fn deferred_block_does_not_penalize_supplier_when_local_chain_changes() {
+	for (context, reset) in [(1_934_124, true), (1_934_125, false)] {
+		let mut f = CompactBlockFixture::new(context);
+		let block = f.block(&[]);
+		f.peer
+			.get_info()
+			.update(block.header.height, block.header.total_difficulty());
+		let messages = f.request_missing_bodies(std::slice::from_ref(&block.header));
+		assert_messages(&messages, &[Type::GetBlock]);
+		assert!(f
+			.peers
+			.block_received(&mut f.secp, block.clone(), &f.peer)
+			.unwrap());
+
+		if reset {
+			// Losing the parent locally is retryable and must still reach the caller.
+			f.chain.reset_chain_head_to_genesis().unwrap();
+			assert!(matches!(
+				f.manager.sync_request(&f.peers),
+				Err(mwc_chain::Error::Orphan(_))
+			));
+		} else {
+			// Another path committed the same block before the sync poll.
+			f.chain
+				.process_block(&mut f.secp, block, Options::NONE, HashSet::new())
+				.unwrap();
+			f.manager.sync_request(&f.peers).unwrap();
+		}
+		assert!(f.peers.is_known(&f.peer.get_info().addr));
+		assert!(!f.peers.is_banned(&f.peer.get_info().addr).unwrap());
+	}
+}
+
 // An unrelated peer cannot fill another supplier's pending child slot.
 // Once the parent is applied, a bad direct extension implicates only its sender.
 #[test]

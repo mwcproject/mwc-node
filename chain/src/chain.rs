@@ -33,7 +33,7 @@ use crate::{
 use mwc_core::consensus;
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::merkle_proof::MerkleProof;
-use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
+use mwc_core::core::pmmr::{ReadablePMMR, ReadonlyPMMR, VecBackend, PMMR};
 use mwc_core::core::transaction_preflight::PreflightTransactionResult;
 use mwc_core::core::{
 	Block, BlockHeader, BlockSums, Committed, Inputs, KernelFeatures, Output, OutputIdentifier,
@@ -154,9 +154,24 @@ impl OutputReadSnapshot<'_> {
 
 	/// Return the earliest retained block tip from this snapshot.
 	pub fn get_tail_in_batch(&self) -> Result<Tip, Error> {
-		self.batch
-			.tail()
-			.map_err(|e| Error::StoreErr(e, "output snapshot get tail".to_owned()))
+		match self.batch.tail() {
+			Err(missing @ mwc_store::Error::NotFoundErr(_)) => {
+				// Genesis is retained before the first successor sets BODY_TAIL.
+				// A nonzero PIBD head without a tail has no retained archive body.
+				let head = self
+					.batch
+					.head()
+					.map_err(|e| Error::StoreErr(e, "output snapshot get body head".to_owned()))?;
+				let (_, head) =
+					canonical_tip_header("output snapshot body head", &head, self.batch)?;
+				if head.height == 0 {
+					return Ok(head);
+				}
+				Err(missing)
+			}
+			result => result,
+		}
+		.map_err(|e| Error::StoreErr(e, "output snapshot get tail".to_owned()))
 	}
 
 	/// Load a block header by hash from this snapshot and verify its store key.
@@ -200,21 +215,7 @@ impl OutputReadSnapshot<'_> {
 	/// The checks below intentionally provide inexpensive store/PMMR consistency
 	/// checks only; raw local database modification is outside this threat model.
 	pub fn get_header_by_height_in_batch(&self, height: u64) -> Result<BlockHeader, Error> {
-		let hash = self.header_pmmr.get_header_hash_by_height(height)?;
-		let header = self
-			.batch
-			.get_block_header(&hash)
-			.map_err(|e| Error::StoreErr(e, format!("output snapshot get header {}", hash)))?;
-		let actual_hash = header.hash(self.get_context_id())?;
-		if header.height != height || actual_hash != hash {
-			return Err(Error::InvalidPersistedChainState(format!(
-				"output snapshot header entry {} at height {} resolved to header {} at height {}",
-				hash, height, actual_hash, header.height
-			)));
-		}
-		self.header_pmmr
-			.authenticate_header_at_height(height, &header)?;
-		Ok(header)
+		Chain::indexed_header_at_height(self.header_pmmr, self.batch, height)
 	}
 
 	/// Return the header at `height` on the body chain ending at this snapshot's head.
@@ -721,9 +722,11 @@ impl Chain {
 				&persisted_header_head,
 				&read_batch,
 			)?;
-			let old_body_head = read_batch
+			let stored_body_head = read_batch
 				.head()
 				.map_err(|e| Error::StoreErr(e, "chain head".to_owned()))?;
+			let (old_body_header, old_body_head) =
+				canonical_tip_header("rewind_bad_block BODY_HEAD", &stored_body_head, &read_batch)?;
 
 			// Establish whether the initially loaded denied header is relevant
 			// before following its prev_hash. Canonical cleanup may retain an
@@ -736,8 +739,20 @@ impl Chain {
 				Tip::try_from_header(&header)?,
 				old_header_head.clone(),
 			)?;
-			let mut rewind_body =
-				self.check_body_chain_membership(&read_batch, &header, &old_body_head)?;
+			let body_header_at = |height| {
+				Self::body_chain_ancestor_with_pmmr(
+					&read_headers,
+					&read_batch,
+					old_body_header.clone(),
+					old_header_head.height,
+					height,
+				)
+			};
+			let on_body_chain = |candidate: &BlockHeader| -> Result<bool, Error> {
+				Ok(candidate.height <= old_body_head.height
+					&& body_header_at(candidate.height)? == *candidate)
+			};
+			let mut rewind_body = on_body_chain(&header)?;
 			if !rewind_headers && !rewind_body {
 				continue;
 			}
@@ -792,7 +807,7 @@ impl Chain {
 				if rewind_body {
 					break;
 				}
-				if self.check_body_chain_membership(&read_batch, denied_header, &old_body_head)? {
+				if on_body_chain(denied_header)? {
 					rewind_body = true;
 					break;
 				}
@@ -815,11 +830,7 @@ impl Chain {
 						body_tail.height, old_body_head.height
 					)));
 				}
-				let canonical_tail = self.body_chain_header_at_height(
-					&read_batch,
-					&old_body_head,
-					body_tail.height,
-				)?;
+				let canonical_tail = body_header_at(body_tail.height)?;
 				let canonical_tail_hash = canonical_tail.hash(context_id)?;
 				let body_tail_hash = body_tail.hash(context_id)?;
 				if canonical_tail_hash != body_tail_hash {
@@ -838,15 +849,7 @@ impl Chain {
 					)));
 				}
 
-				let old_body_hash = old_body_head.hash(context_id)?;
-				let mut current = read_batch.get_block_header(&old_body_hash)?;
-				let computed_body_hash = current.hash(context_id)?;
-				if computed_body_hash != old_body_hash {
-					return Err(Error::InvalidPersistedChainState(format!(
-						"rewind_bad_block BODY_HEAD selected {}, header hashes to {}",
-						old_body_hash, computed_body_hash
-					)));
-				}
+				let mut current = old_body_header;
 				let mut cleanup_visited = HashSet::new();
 				while current.height > new_head.height {
 					crate::checked_block_for_header(
@@ -1804,20 +1807,36 @@ impl Chain {
 	/// Verify we are not attempting to spend a coinbase output
 	/// that has not yet sufficiently matured.
 	pub fn verify_coinbase_maturity(&self, inputs: &Inputs) -> Result<(), Error> {
-		self.with_chain_read(|header_pmmr, txhashset| {
-			txhashset::utxo_view(header_pmmr, txhashset, |utxo, batch| {
-				let head = batch
-					.head()
-					.map_err(|e| Error::StoreErr(e, "coinbase maturity head".to_owned()))?;
-				let height = head.height.checked_add(1).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"Chain::verify_coinbase_maturity, head.height={}",
-						head.height
-					))
-				})?;
-				utxo.verify_coinbase_maturity(self.store.get_context_id(), inputs, height, batch)?;
-				Ok(())
-			})
+		self.with_output_read_snapshot(|snapshot| {
+			let batch = snapshot.batch;
+			let head = batch
+				.head()
+				.map_err(|e| Error::StoreErr(e, "coinbase maturity head".to_owned()))?;
+			let (body_head, _) = canonical_tip_header("coinbase maturity head", &head, batch)?;
+			let height = body_head.height.checked_add(1).ok_or_else(|| {
+				Error::DataOverflow(format!(
+					"Chain::verify_coinbase_maturity, head.height={}",
+					body_head.height
+				))
+			})?;
+			let headers = snapshot.header_pmmr;
+			let utxo = txhashset::utxo_view_in_batch(headers, snapshot.txhashset)?;
+			utxo.verify_coinbase_maturity_with_header(
+				batch.get_context_id(),
+				inputs,
+				height,
+				batch,
+				|cutoff| {
+					// Only the body head selects the branch. The PMMR size bounds
+					// indexed lookups even when a shorter header fork is selected.
+					let max_height = mwc_core::core::pmmr::n_leaves(headers.size()?)?
+						.checked_sub(1)
+						.ok_or(Error::EmptyMMR)?;
+					Self::body_chain_ancestor_with_pmmr(
+						headers, batch, body_head, max_height, cutoff,
+					)
+				},
+			)
 		})
 	}
 
@@ -2089,6 +2108,16 @@ impl Chain {
 	pub fn header_hashes_root(&self, header: &BlockHeader) -> Result<Hash, Error> {
 		let context_id = self.store.get_context_id();
 		let header_hash = header.hash(context_id)?;
+		// A warm segmenter already owns the sampled header tree. Release the
+		// cache lock before taking the chain lock, and skip busy builders.
+		let cached = [&self.pibd_segmenter_current, &self.pibd_segmenter_legacy]
+			.into_iter()
+			.find_map(|slot| {
+				slot.try_read()?
+					.as_ref()
+					.filter(|s| s.header() == header && s.is_current())
+					.cloned()
+			});
 		self.with_header_read(|header_pmmr, _| {
 			let current_header_hash = header_pmmr.get_header_hash_by_height(header.height)?;
 			if current_header_hash != header_hash {
@@ -2098,24 +2127,36 @@ impl Chain {
 				)));
 			}
 
-			let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
-			let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
-			let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
-			for i in 0..hash_num {
-				let data = header_pmmr
-					.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
-					.map_err(|e| {
-						Error::Other(format!(
-							"header_hashes_root internal error, header data is expected below horizon, {}",
-							e
-						))
-					})?;
-				segm_header_pmmr.push(&data).map_err(|s| {
-					Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
-				})?;
+			if let Some(segmenter) = cached.filter(Segmenter::is_current) {
+				return segmenter.headers_root();
 			}
-			Ok(segm_header_pmmr.root()?)
+			// Check the requested root before initializing a full segmenter.
+			let backend = Self::build_header_hashes_mmr(header_pmmr, context_id, header.height)?;
+			Ok(ReadonlyPMMR::at(&backend, backend.size()).root()?)
 		})
+	}
+
+	fn build_header_hashes_mmr(
+		header_pmmr: &HeaderPMMR<'_>,
+		context_id: u32,
+		height: u64,
+	) -> Result<VecBackend<Hash>, Error> {
+		let mut backend = VecBackend::new(context_id);
+		let mut hashes = PMMR::new(&mut backend);
+		for i in 0..txhashset::calc_header_hashes_from_target_height(height) {
+			let data = header_pmmr
+				.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
+				.map_err(|e| {
+					Error::Other(format!(
+						"Expected header data below archive height {}, {}",
+						height, e
+					))
+				})?;
+			hashes.push(&data).map_err(|s| {
+				Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
+			})?;
+		}
+		Ok(backend)
 	}
 
 	/// Build the cached archive bitmap and header hashes from one committed snapshot.
@@ -2195,26 +2236,8 @@ impl Chain {
 				)));
 			}
 
-			// Creating headers hashes PIBD data. With that we can download headers in parallel.
-			let mut segm_header_pmmr_backend: VecBackend<Hash> = VecBackend::new(context_id);
-			{
-				let mut segm_header_pmmr = PMMR::new(&mut segm_header_pmmr_backend);
-
-				let hash_num = txhashset::calc_header_hashes_from_target_height(header.height);
-				for i in 0..hash_num {
-					let data = header_pmmr
-						.get_header_hash_by_height(i * HEADERS_PER_BATCH as u64)
-						.map_err(|e| {
-							Error::Other(format!(
-								"init_segmenter internal error, header data is expected below horizon, {}",
-								e
-							))
-						})?;
-					segm_header_pmmr.push(&data).map_err(|s| {
-						Error::SyncError(format!("Unable to create Headers hash MMR, {}", s))
-					})?;
-				}
-			}
+			let segm_header_pmmr_backend =
+				Self::build_header_hashes_mmr(&header_pmmr, context_id, header.height)?;
 
 			let output_pmmr = txhashset.output_pmmr_at(header);
 			let output_pmmr_root = output_pmmr
@@ -2295,38 +2318,43 @@ impl Chain {
 
 	/// Resolve a supported snapshot against the canonical body head.
 	pub fn txhashset_archive_header(&self, archive: PibdArchive) -> Result<BlockHeader, Error> {
-		let context_id = self.store.get_context_id();
-		// Derive the archive period from the header selected by HEAD rather than
-		// trusting its redundant cached height. Keep the selector and selected
-		// header in one MDBX snapshot.
-		let body_head = {
-			let batch = self.store.batch_read()?;
+		self.with_header_read(|header_pmmr, batch| {
+			let context_id = batch.get_context_id();
+			// Derive the archive period from the header selected by HEAD. Keep
+			// both tips, the index and the ancestry check in this same snapshot.
 			let persisted_body_head = batch
 				.head()
 				.map_err(|e| Error::StoreErr(e, "txhashset archive HEAD".to_owned()))?;
-			let (_, canonical_body_head) =
-				canonical_tip_header("txhashset archive HEAD", &persisted_body_head, &batch)?;
-			canonical_body_head
-		};
-		let txhashset_height = archive.height(context_id, body_head.height);
+			let (body_header, body_head) =
+				canonical_tip_header("txhashset archive HEAD", &persisted_body_head, batch)?;
+			let height = archive.height(context_id, body_head.height);
 
-		debug!(
-			"txhashset_archive_header: body_head - {}, {}, txhashset height - {}",
-			body_head.last_block_h, body_head.height, txhashset_height,
-		);
+			debug!(
+				"txhashset_archive_header: body_head - {}, {}, txhashset height - {}",
+				body_head.last_block_h, body_head.height, height,
+			);
 
-		let archive_header = self.get_header_by_height(txhashset_height)?;
-		if !self.is_on_body_chain(&archive_header, body_head.clone())? {
-			return Err(Error::ChainInSyncing(format!(
-				"archive header {} at {} is not on body chain ending at {} at {}",
-				archive_header.hash(context_id)?,
-				archive_header.height,
-				body_head.last_block_h,
-				body_head.height,
-			)));
-		}
-
-		Ok(archive_header)
+			let archive_header = Self::indexed_header_at_height(header_pmmr, batch, height)?;
+			let anchor = Self::walk_to_height_or_shared_header(
+				header_pmmr,
+				batch,
+				body_header,
+				Self::canonical_header_head_height(batch)?,
+				height,
+			)?;
+			// A shared descendant proves the archive is on both chains. If we
+			// reached the archive first, compare the complete headers directly.
+			if anchor.height == height && anchor != archive_header {
+				return Err(Error::ChainInSyncing(format!(
+					"archive header {} at {} is not on body chain ending at {} at {}",
+					archive_header.hash(context_id)?,
+					height,
+					body_head.last_block_h,
+					body_head.height,
+				)));
+			}
+			Ok(archive_header)
+		})
 	}
 
 	/// Return the Block Header at the txhashset horizon, considering only the
@@ -2335,9 +2363,13 @@ impl Chain {
 		&self,
 		archive: PibdArchive,
 	) -> Result<BlockHeader, Error> {
-		let header_head = self.header_head()?;
-		let txhashset_height = archive.height(self.store.get_context_id(), header_head.height);
-		self.get_header_by_height(txhashset_height)
+		self.with_header_read(|header_pmmr, batch| {
+			let height = archive.height(
+				batch.get_context_id(),
+				Self::canonical_header_head_height(batch)?,
+			);
+			Self::indexed_header_at_height(header_pmmr, batch, height)
+		})
 	}
 
 	/// Finds the "fork point" where header chain diverges from full block chain.
@@ -2498,7 +2530,6 @@ impl Chain {
 				)));
 			}
 			let new_tail_on_current_chain = body_chain_ancestor_at_height(
-				self.store.get_context_id(),
 				&batch,
 				&current_tail_header,
 				new_tail.height,
@@ -2560,20 +2591,14 @@ impl Chain {
 	}
 
 	fn validate_compact_tail_ancestry(
-		context_id: u32,
 		batch: &Batch<'_>,
 		body_chain_anchor: &BlockHeader,
 		body_tail_header: &BlockHeader,
 		body_tail: &Tip,
 		operation: &str,
 	) -> Result<(), Error> {
-		let tail_on_body_chain = body_chain_ancestor_at_height(
-			context_id,
-			batch,
-			body_chain_anchor,
-			body_tail.height,
-			operation,
-		)?;
+		let tail_on_body_chain =
+			body_chain_ancestor_at_height(batch, body_chain_anchor, body_tail.height, operation)?;
 		if tail_on_body_chain != *body_tail_header {
 			return Err(Error::InvalidPersistedChainState(format!(
 				"{} BODY_TAIL {} at height {} is not on the durable body chain",
@@ -2614,11 +2639,10 @@ impl Chain {
 		let eligibility =
 			Self::compact_eligibility_for_heights(context_id, tail.height, head.height)?;
 		// If compaction is skipped, no later planning pass will authenticate the
-		// relationship between these individually valid selectors. The ineligible
-		// interval is bounded by the compact threshold, so this traversal is short.
+		// relationship between these individually valid selectors. This check
+		// runs regularly while synced, even when the tail has not moved.
 		if !eligibility.0 {
 			Self::validate_compact_tail_ancestry(
-				context_id,
 				&batch,
 				&head_header,
 				&tail_header,
@@ -2666,7 +2690,8 @@ impl Chain {
 			let (body_head_header, body_head) =
 				canonical_tip_header("compact HEAD", &stored_body_head, &batch)?;
 			let stored_header_head = batch.header_head()?;
-			canonical_tip_header("compact HEADER_HEAD", &stored_header_head, &batch)?;
+			let (_, header_head) =
+				canonical_tip_header("compact HEADER_HEAD", &stored_header_head, &batch)?;
 			let stored_body_tail = batch.tail()?;
 			let (body_tail_header, body_tail) =
 				canonical_tip_header("compact BODY_TAIL", &stored_body_tail, &batch)?;
@@ -2686,7 +2711,6 @@ impl Chain {
 			)?;
 			if !should_compact {
 				Self::validate_compact_tail_ancestry(
-					context_id,
 					&batch,
 					&body_head_header,
 					&body_tail_header,
@@ -2703,10 +2727,15 @@ impl Chain {
 			let horizon_height = body_head
 				.height
 				.saturating_sub(global::cut_through_horizon(context_id) as u64);
-			let horizon_header =
-				self.body_chain_header_at_height(&batch, &body_head, horizon_height)?;
-			let horizon_hash = horizon_header.hash(context_id)?;
 			let header_pmmr = HeaderPMMR::from_batch(&batch)?;
+			let horizon_header = Self::body_chain_ancestor_with_pmmr(
+				&header_pmmr,
+				&batch,
+				body_head_header,
+				header_head.height,
+				horizon_height,
+			)?;
+			let horizon_hash = horizon_header.hash(context_id)?;
 			let header_pmmr_hash = header_pmmr.get_header_hash_by_height(horizon_height)?;
 			if header_pmmr_hash != horizon_hash {
 				return Err(Error::ChainInSyncing(format!(
@@ -2730,11 +2759,9 @@ impl Chain {
 					target_body_tail.height, body_tail.height
 				)));
 			}
-			// The target is on the body chain and is now known to be at or above
-			// BODY_TAIL, so validate the current tail by traversing only the short
-			// interval between them instead of walking down from HEAD a second time.
+			// The verified horizon is at or above BODY_TAIL. Check that the
+			// current tail belongs to its ancestry before advancing the cutoff.
 			Self::validate_compact_tail_ancestry(
-				context_id,
 				&batch,
 				&horizon_header,
 				&body_tail_header,
@@ -2961,20 +2988,28 @@ impl Chain {
 	/// checks and trusts those validation boundaries.
 	pub fn get_header_by_height(&self, height: u64) -> Result<BlockHeader, Error> {
 		self.with_header_read(|header_pmmr, batch| {
-			let hash = header_pmmr.get_header_hash_by_height(height)?;
-			let header = batch
-				.get_block_header(&hash)
-				.map_err(|e| Error::StoreErr(e, format!("chain get header by height {}", hash)))?;
-			let actual_hash = header.hash(self.store.get_context_id())?;
-			if header.height != height || actual_hash != hash {
-				return Err(Error::InvalidPersistedChainState(format!(
-					"header PMMR entry {} at height {} resolved to header {} at height {}",
-					hash, height, actual_hash, header.height
-				)));
-			}
-			header_pmmr.authenticate_header_at_height(height, &header)?;
-			Ok(header)
+			Self::indexed_header_at_height(header_pmmr, batch, height)
 		})
+	}
+
+	fn indexed_header_at_height(
+		header_pmmr: &HeaderPMMR<'_>,
+		batch: &Batch<'_>,
+		height: u64,
+	) -> Result<BlockHeader, Error> {
+		let hash = header_pmmr.get_header_hash_by_height(height)?;
+		let header = batch
+			.get_block_header(&hash)
+			.map_err(|e| Error::StoreErr(e, format!("chain get header by height {}", hash)))?;
+		let actual_hash = header.hash(batch.get_context_id())?;
+		if header.height != height || actual_hash != hash {
+			return Err(Error::InvalidPersistedChainState(format!(
+				"header PMMR entry {} at height {} resolved to header {} at height {}",
+				hash, height, actual_hash, header.height
+			)));
+		}
+		header_pmmr.authenticate_header_at_height(height, &header)?;
+		Ok(header)
 	}
 
 	/// Gets the block header in which a given output appears in the txhashset.
@@ -3219,43 +3254,6 @@ impl Chain {
 		}
 	}
 
-	fn body_chain_header_at_height(
-		&self,
-		batch: &Batch<'_>,
-		body_head: &Tip,
-		height: u64,
-	) -> Result<BlockHeader, Error> {
-		// Treat last_block_h as the authoritative selector. Verify the header
-		// stored under it hashes back to that selector and rebuild the redundant
-		// Tip fields before consulting the cached height.
-		let (mut current, canonical_head) = canonical_tip_header("BODY_HEAD", body_head, batch)?;
-		if height > canonical_head.height {
-			return Err(Error::ChainInSyncing(format!(
-				"body chain head is at {}, below requested height {}",
-				canonical_head.height, height
-			)));
-		}
-
-		let context_id = self.store.get_context_id();
-		let mut visited = HashSet::new();
-		while current.height > height {
-			current = crate::checked_previous_header(
-				context_id,
-				&current,
-				&mut visited,
-				"body_chain_header_at_height ancestry",
-				|hash| batch.get_block_header(hash),
-			)?;
-		}
-		if current.height != height {
-			return Err(Error::Other(format!(
-				"body chain header traversal stopped at height {}, below requested height {}",
-				current.height, height
-			)));
-		}
-		Ok(current)
-	}
-
 	fn body_chain_header_at_height_maybe_fast(
 		header_pmmr: &HeaderPMMR<'_>,
 		batch: &Batch<'_>,
@@ -3264,7 +3262,7 @@ impl Chain {
 	) -> Result<BlockHeader, Error> {
 		// Canonicalize the body-chain anchor before using either its height or
 		// its selected header. This also protects the zero-step fast return.
-		let (mut current, canonical_head) = canonical_tip_header("BODY_HEAD", body_head, batch)?;
+		let (current, canonical_head) = canonical_tip_header("BODY_HEAD", body_head, batch)?;
 		if height > canonical_head.height {
 			return Err(Error::ChainInSyncing(format!(
 				"body chain head is at {}, below requested height {}",
@@ -3272,15 +3270,55 @@ impl Chain {
 			)));
 		}
 
-		let context_id = batch.get_context_id();
+		Self::body_chain_ancestor_with_pmmr(
+			header_pmmr,
+			batch,
+			current,
+			Self::canonical_header_head_height(batch)?,
+			height,
+		)
+	}
+
+	fn canonical_header_head_height(batch: &Batch<'_>) -> Result<u64, Error> {
 		let stored_header_head = batch.header_head().map_err(|e| {
 			Error::StoreErr(e, "body chain header fast path header head".to_owned())
 		})?;
-		// HEADER_HEAD.height is another redundant cache. Verify the selected
-		// header and derive the PMMR fast-path bound from that header instead.
-		let (_, canonical_header_head) =
-			canonical_tip_header("HEADER_HEAD", &stored_header_head, batch)?;
-		let header_head_height = canonical_header_head.height;
+		// HEADER_HEAD.height is a redundant cache. Derive the PMMR lookup
+		// bound from the verified header selected by HEADER_HEAD.
+		let (_, head) = canonical_tip_header("HEADER_HEAD", &stored_header_head, batch)?;
+		Ok(head.height)
+	}
+
+	fn body_chain_ancestor_with_pmmr(
+		header_pmmr: &HeaderPMMR<'_>,
+		batch: &Batch<'_>,
+		current: BlockHeader,
+		max_pmmr_height: u64,
+		height: u64,
+	) -> Result<BlockHeader, Error> {
+		let anchor = Self::walk_to_height_or_shared_header(
+			header_pmmr,
+			batch,
+			current,
+			max_pmmr_height,
+			height,
+		)?;
+		if anchor.height == height {
+			return Ok(anchor);
+		}
+		Self::indexed_header_at_height(header_pmmr, batch, height)
+	}
+
+	/// Stop at the requested body height or at a higher, authenticated header
+	/// shared with the header PMMR. Only the latter permits an indexed jump.
+	fn walk_to_height_or_shared_header(
+		header_pmmr: &HeaderPMMR<'_>,
+		batch: &Batch<'_>,
+		mut current: BlockHeader,
+		max_pmmr_height: u64,
+		height: u64,
+	) -> Result<BlockHeader, Error> {
+		let context_id = batch.get_context_id();
 		let mut visited = HashSet::new();
 
 		loop {
@@ -3294,25 +3332,11 @@ impl Chain {
 				)));
 			}
 
-			if current.height <= header_head_height {
+			if current.height <= max_pmmr_height {
 				let header_pmmr_hash = header_pmmr.get_header_hash_by_height(current.height)?;
 				if current.hash(context_id)? == header_pmmr_hash {
 					header_pmmr.authenticate_header_at_height(current.height, &current)?;
-					let hash = header_pmmr.get_header_hash_by_height(height)?;
-					let header = batch.get_block_header(&hash).map_err(|e| {
-						Error::StoreErr(e, "body chain header fast path get header".to_owned())
-					})?;
-					if header.height != height || header.hash(context_id)? != hash {
-						return Err(Error::InvalidPersistedChainState(format!(
-							"body chain header fast path entry {} at height {} resolved to header {} at height {}",
-							hash,
-							height,
-							header.hash(context_id)?,
-							header.height
-						)));
-					}
-					header_pmmr.authenticate_header_at_height(height, &header)?;
-					return Ok(header);
+					return Ok(current);
 				}
 			}
 
@@ -3346,27 +3370,6 @@ impl Chain {
 				Chain::body_chain_header_at_height_maybe_fast(header_pmmr, batch, &head, height)?;
 			Ok(header.total_difficulty() == difficulty)
 		})
-	}
-
-	fn is_on_body_chain(&self, header: &BlockHeader, body_head: Tip) -> Result<bool, Error> {
-		let batch = self.store.batch_read()?;
-		self.check_body_chain_membership(&batch, header, &body_head)
-	}
-
-	fn check_body_chain_membership(
-		&self,
-		batch: &Batch<'_>,
-		header: &BlockHeader,
-		body_head: &Tip,
-	) -> Result<bool, Error> {
-		let (_, canonical_head) = canonical_tip_header("BODY_HEAD", body_head, batch)?;
-		if header.height > canonical_head.height {
-			return Ok(false);
-		}
-
-		let current = self.body_chain_header_at_height(batch, &canonical_head, header.height)?;
-
-		Ok(current == *header)
 	}
 
 	/// Gets multiple headers at the provided heights.
@@ -3527,7 +3530,6 @@ fn record_preflight_check(
 }
 
 fn body_chain_ancestor_at_height(
-	context_id: u32,
 	batch: &store::Batch<'_>,
 	body_head: &BlockHeader,
 	height: u64,
@@ -3540,24 +3542,16 @@ fn body_chain_ancestor_at_height(
 		)));
 	}
 
-	let mut current = body_head.clone();
-	let mut visited = HashSet::new();
-	while current.height > height {
-		current = crate::checked_previous_header(
-			context_id,
-			&current,
-			&mut visited,
-			operation,
-			|hash| batch.get_block_header(hash),
-		)?;
+	if body_head.height == height {
+		return Ok(body_head.clone());
 	}
-	if current.height != height {
-		return Err(Error::InvalidPersistedChainState(format!(
-			"{} stopped at height {}, below requested height {}",
-			operation, current.height, height
-		)));
-	}
-	Ok(current)
+	Chain::body_chain_ancestor_with_pmmr(
+		&HeaderPMMR::from_batch(batch)?,
+		batch,
+		body_head.clone(),
+		Chain::canonical_header_head_height(batch)?,
+		height,
+	)
 }
 
 fn reset_chain_head_state(
@@ -3637,17 +3631,12 @@ fn reset_chain_head_state(
 				head.height, tail.height
 			)));
 		}
-		let mut target_at_tail = header.clone();
-		let mut visited = HashSet::new();
-		while target_at_tail.height > tail.height {
-			target_at_tail = crate::checked_previous_header(
-				context_id,
-				&target_at_tail,
-				&mut visited,
-				"reset_chain_head target ancestry",
-				|hash| batch.get_block_header(hash),
-			)?;
-		}
+		let target_at_tail = body_chain_ancestor_at_height(
+			&batch,
+			&header,
+			tail.height,
+			"reset_chain_head target ancestry",
+		)?;
 		if target_at_tail != tail_header {
 			return Err(Error::Other(format!(
 				"reset_chain_head target ancestry does not contain BODY_TAIL {} at height {}",
@@ -4723,6 +4712,10 @@ mod tests {
 		assert!(!active.get_bool_flag(store::PIBD_IN_PROGRESS).unwrap());
 		assert!(!active.block_exists(&hash).unwrap());
 		assert_eq!(active.head().unwrap().last_block_h, hash);
+		assert!(chain
+			.with_output_read_snapshot(|snapshot| snapshot.get_tail_in_batch())
+			.unwrap_err()
+			.is_not_found());
 		assert_eq!(kernel_index(&active), expected_kernels);
 		assert_eq!(
 			active.kernel_pos_count().unwrap(),
@@ -5489,6 +5482,11 @@ mod tests {
 		drop(batch);
 		drop(txhashset);
 		drop(corrupt_header_pmmr);
+		assert!(matches!(
+			chain.txhashset_archive_header(PibdArchive::Current),
+			Err(Error::InvalidPersistedChainState(msg))
+				if msg.contains("does not authenticate loaded header")
+		));
 		drop(chain);
 		clean_output_dir(&chain_dir);
 	}
@@ -6321,6 +6319,7 @@ mod tests {
 		{
 			let batch = chain.store.batch_write().unwrap();
 			batch.save_body_head(&stale_head).unwrap();
+			batch.save_header_head(&stale_head).unwrap();
 			batch.commit().unwrap();
 		}
 		assert_eq!(chain.head().unwrap(), stale_head);
@@ -6340,6 +6339,12 @@ mod tests {
 		assert_eq!(
 			chain
 				.txhashset_archive_header(PibdArchive::Current)
+				.unwrap(),
+			canonical_archive_header
+		);
+		assert_eq!(
+			chain
+				.txhashset_archive_header_header_only(PibdArchive::Current)
 				.unwrap(),
 			canonical_archive_header
 		);
@@ -7254,15 +7259,13 @@ mod tests {
 				.db
 				.set(mwc_store::Table::HEADERS, selected_hash.as_bytes(), &header)
 				.unwrap();
+			batch.save_body_head(&body_head).unwrap();
 			batch.commit().unwrap();
 		}
 
 		let header_pmmr_handle = chain.get_header_pmmr_for_test();
 		let header_pmmr = header_pmmr_handle.read();
 		let batch = store.batch_read().unwrap();
-		let slow_err = chain
-			.body_chain_header_at_height(&batch, &body_head, header.height)
-			.unwrap_err();
 		let fast_err = Chain::body_chain_header_at_height_maybe_fast(
 			&header_pmmr,
 			&batch,
@@ -7270,28 +7273,23 @@ mod tests {
 			header.height,
 		)
 		.unwrap_err();
-		let batched_membership_err = chain
-			.check_body_chain_membership(&batch, &header, &body_head)
-			.unwrap_err();
-
-		for err in [slow_err, fast_err, batched_membership_err] {
-			assert!(matches!(
-				err,
-				Error::InvalidPersistedChainState(msg)
-					if msg.contains("BODY_HEAD header key/hash mismatch")
-						&& msg.contains(&selected_hash.to_string())
-						&& msg.contains(&actual_hash.to_string())
-			));
-		}
+		assert!(matches!(
+			fast_err,
+			Error::InvalidPersistedChainState(msg)
+				if msg.contains("BODY_HEAD header key/hash mismatch")
+					&& msg.contains(&selected_hash.to_string())
+					&& msg.contains(&actual_hash.to_string())
+		));
 		drop(batch);
 		drop(header_pmmr);
 		drop(header_pmmr_handle);
 
-		let membership_err = chain.is_on_body_chain(&header, body_head).unwrap_err();
 		assert!(matches!(
-		membership_err,
-		Error::InvalidPersistedChainState(msg)
-			if msg.contains("BODY_HEAD header key/hash mismatch")
+			chain.txhashset_archive_header(PibdArchive::Current),
+			Err(Error::InvalidPersistedChainState(msg))
+				if msg.contains("txhashset archive HEAD header key/hash mismatch")
+					&& msg.contains(&selected_hash.to_string())
+					&& msg.contains(&actual_hash.to_string())
 		));
 
 		drop(chain);
@@ -7520,20 +7518,18 @@ mod tests {
 			let batch = store.batch_write().unwrap();
 			batch.save_block_header(&predecessor).unwrap();
 			batch.save_block_header(&header).unwrap();
+			batch.save_body_head(&stale_low).unwrap();
 			batch.commit().unwrap();
 		}
 
-		assert!(chain.is_on_body_chain(&header, stale_low).unwrap());
+		assert_eq!(
+			chain.get_body_header_by_height(header.height).unwrap(),
+			header
+		);
 
 		let header_pmmr_handle = chain.get_header_pmmr_for_test();
 		let header_pmmr = header_pmmr_handle.read();
 		let batch = store.batch_read().unwrap();
-		assert_eq!(
-			chain
-				.body_chain_header_at_height(&batch, &stale_low, header.height)
-				.unwrap(),
-			header
-		);
 		assert_eq!(
 			Chain::body_chain_header_at_height_maybe_fast(
 				&header_pmmr,
@@ -7544,9 +7540,6 @@ mod tests {
 			.unwrap(),
 			header
 		);
-		assert!(chain
-			.check_body_chain_membership(&batch, &header, &stale_low)
-			.unwrap());
 		assert_eq!(
 			Chain::body_chain_header_for_output_pos(
 				&header_pmmr,
@@ -7574,9 +7567,6 @@ mod tests {
 			None
 		);
 
-		let slow_err = chain
-			.body_chain_header_at_height(&batch, &stale_high, header.height + 1)
-			.unwrap_err();
 		let fast_err = Chain::body_chain_header_at_height_maybe_fast(
 			&header_pmmr,
 			&batch,
@@ -7584,13 +7574,11 @@ mod tests {
 			header.height + 1,
 		)
 		.unwrap_err();
-		for err in [slow_err, fast_err] {
-			assert!(matches!(
-				err,
-				Error::ChainInSyncing(msg)
-					if msg.contains("body chain head is at 5, below requested height 6")
-			));
-		}
+		assert!(matches!(
+			fast_err,
+			Error::ChainInSyncing(msg)
+				if msg.contains("body chain head is at 5, below requested height 6")
+		));
 
 		drop(batch);
 		drop(header_pmmr);

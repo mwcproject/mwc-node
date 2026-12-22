@@ -84,7 +84,12 @@ where
 		let mut result = self.inner.handle(method, params)?;
 		if let Some(Value::String(message)) = result.get_mut("Err") {
 			if let Some(Ok(params)) = log_params {
-				info!("{method}({params}): {message}");
+				// The logger preserves newlines for QR codes. JSON already escapes them in params.
+				info!(
+					"{}({params}): {}",
+					method.escape_debug(),
+					message.escape_debug()
+				);
 			}
 			*message = format!("{method}: {message}");
 		}

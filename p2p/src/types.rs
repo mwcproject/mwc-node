@@ -231,7 +231,7 @@ impl PeerAddr {
 				if !arti::is_valid_onion_v3(onion.as_str()) {
 					return Err(ser::Error::CorruptedData(format!(
 						"Invalid onion address string {}",
-						onion
+						onion.escape_default()
 					)));
 				}
 				writer.write_u8(2)?;
@@ -280,7 +280,7 @@ impl PeerAddr {
 				if !arti::is_valid_onion_v3(onion_address.as_str()) {
 					return Err(ser::Error::CorruptedData(format!(
 						"Invalid onion address string {}",
-						onion_address
+						onion_address.escape_default()
 					)));
 				}
 				if CString::new(onion_address.as_str()).is_err() {

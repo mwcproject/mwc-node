@@ -643,6 +643,75 @@ mod tests {
 	}
 
 	#[test]
+	fn listing_reads_genesis_before_first_full_block() {
+		use mwc_core::{global, pow};
+
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let genesis = global::get_genesis_block(&secp, 0).unwrap();
+		let hash = genesis.hash(0).unwrap();
+		let chain = Arc::new(
+			mwc_chain::Chain::init(
+				&secp,
+				0,
+				dir.path().to_str().unwrap().to_owned(),
+				Arc::new(mwc_chain::types::NoopAdapter {}),
+				genesis,
+				pow::verify_size,
+				true,
+				Default::default(),
+				None,
+				None,
+				false,
+			)
+			.unwrap(),
+		);
+		let handler = BlockHandler {
+			chain: Arc::downgrade(&chain),
+		};
+		assert!(chain.tail().unwrap_err().is_not_found());
+		let single = handler.get_block(&hash, false, false).unwrap();
+		assert_eq!(single.header.height, 0);
+		let page = handler.get_blocks(0, u64::MAX, 2, Some(true)).unwrap();
+		assert_eq!(page.blocks.len(), 1);
+		assert_eq!(page.blocks[0].header.hash, single.header.hash);
+		assert_eq!(page.last_retrieved_height, 0);
+		assert!(handler.get_blocks(1, 1, 1, None).unwrap().blocks.is_empty());
+		assert!(chain.tail().unwrap_err().is_not_found());
+		drop(chain);
+		mwc_chain::pipe::release_context_data(0);
+	}
+
+	#[test]
+	fn listing_propagates_decode_and_sync_errors() {
+		use mwc_core::{consensus, global};
+
+		with_listing_chain(true, |handler, _| {
+			// Allow the reward-only block at 4 but force a decode failure at 5.
+			let limit = consensus::BLOCK_OUTPUT_WEIGHT + consensus::BLOCK_KERNEL_WEIGHT + 1;
+			global::set_local_max_block_weight(Some(limit));
+			let first = handler.get_blocks(4, 4, 1, None);
+			let page = handler.get_blocks(4, 5, 2, None);
+			global::set_local_max_block_weight(None);
+			assert_eq!(first.unwrap().blocks.len(), 1);
+			assert!(matches!(
+				page,
+				Err(Error::Chain(mwc_chain::Error::StoreErr(..)))
+			));
+			assert_eq!(handler.get_blocks(4, 5, 2, None).unwrap().blocks.len(), 2);
+
+			let chain = handler.chain.upgrade().unwrap();
+			let _import = chain.init_desegmenter(1, Hash::default()).unwrap();
+			assert!(matches!(
+				handler.get_blocks(0, 1, 2, None),
+				Err(Error::Chain(mwc_chain::Error::ChainInSyncing(_)))
+			));
+		});
+	}
+
+	#[test]
 	fn listing_preserves_bounds_and_pagination() {
 		with_listing_chain(false, |handler, _| {
 			let first = handler.get_blocks(0, u64::MAX, u64::MAX, None).unwrap();

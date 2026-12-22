@@ -575,11 +575,12 @@ impl Peer {
 		)
 	}
 
-	/// Queue a full block request. The caller decides when to retry.
+	/// Queue a full block request and report send failures as NoResponse.
+	/// The caller decides when to retry.
 	pub fn send_block_request(&self, h: Hash) -> Result<(), Error> {
 		debug!("Requesting block {} from peer {}.", h, self.get_info().addr);
 		if let Err(e) = self.send(&h, msg::Type::GetBlock, Some(TrackerMessage::Block(h))) {
-			self.report_event(crate::EventType::Error(format!(
+			self.report_event(crate::EventType::NoResponse(format!(
 				"Failed to request block {}: {}",
 				h, e
 			)));

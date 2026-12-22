@@ -1465,7 +1465,7 @@ impl NetworkReadable for TorAddress {
 				Some(address) => Ok(TorAddress { address }),
 				None => Err(ser::Error::CorruptedData(format!(
 					"Invalid onion address string {}",
-					address
+					address.escape_default()
 				))),
 			},
 			Err(e) => Err(ser::Error::Utf8Conversion(e.to_string())),

@@ -528,7 +528,7 @@ impl HeaderPibdSync {
 					} else {
 						SyncRequestResponses::Syncing
 					},
-					Capabilities::HEADER_HIST,
+					Capabilities::HEADERS_HASH | Capabilities::HEADER_HIST,
 					"Downloading checkpoint headers".into(),
 				));
 			}

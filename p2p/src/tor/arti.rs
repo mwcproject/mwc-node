@@ -446,6 +446,10 @@ pub fn start_arti(
 		return Err(Error::Interrupted);
 	}
 
+	// The host configures Arti once for all node and wallet contexts in this
+	// process. The monitor reuses the original bridge and proxy settings and
+	// base directory across restarts. While it is running, repeated calls
+	// intentionally ignore their arguments and return success.
 	if is_arti_monitor_running() {
 		return Ok(());
 	}

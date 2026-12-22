@@ -937,6 +937,12 @@ impl Server {
 		Self::wait_for_result_thread(self.api_monitor_thread, "api_monitor_thread");
 		Self::wait_for_thread(self.api_thread, "api_thread");
 
+		// Outbound connects and peer maintenance can still enqueue stopped
+		// peers after the first drain. All producers have now exited.
+		if let Err(e) = self.p2p.peers.stop() {
+			error!("failed to finish peer cleanup: {}", e);
+		}
+
 		if let Err(e) = FileExt::unlock(&*self.lock_file) {
 			error!("failed to unlock server lock file: {}", e);
 		}
@@ -998,6 +1004,57 @@ fn build_tls_config(config: &ServerConfig) -> Result<Option<TLSConfig>, Error> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn stop_releases_peers_registered_after_the_first_drain() {
+		use mwc_core::pow::Difficulty;
+		use mwc_p2p::types::PeerLiveInfo;
+		use mwc_p2p::{Direction, Peer, PeerAddr, PeerInfo};
+		use std::time::Duration;
+
+		global::set_local_chain_type(global::ChainTypes::Floonet);
+		global::set_local_nrd_enabled(false);
+		let secp = Secp256k1::with_caps(mwc_crates::secp::ContextFlag::Commit).unwrap();
+		let dir = mwc_crates::tempfile::TempDir::new().unwrap();
+		let config = ServerConfig {
+			db_root: dir.path().join("chain_data").to_str().unwrap().to_owned(),
+			chain_type: global::ChainTypes::Floonet,
+			tor_config: mwc_p2p::TorConfig::no_tor_config(),
+			..ServerConfig::default()
+		};
+		let mut server =
+			Server::create_server(&secp, 0, config, Arc::new(StopState::new()), false).unwrap();
+		let peers = server.p2p.peers.clone();
+		let weak_peers = Arc::downgrade(&peers);
+		let info = PeerInfo {
+			capabilities: Capabilities::BLOCK_EXTRA,
+			user_agent: "shutdown-test".into(),
+			version: ProtocolVersion::local(),
+			addr: PeerAddr::Ip("127.0.0.1:3414".parse().unwrap()),
+			direction: Direction::Outbound,
+			live_info: Arc::new(RecursiveRwLock::new(PeerLiveInfo::new(Difficulty::min()))),
+			tx_base_fee: 1,
+		};
+		let (first, first_rx) = Peer::connected_for_test(info.clone(), 0, peers.clone());
+		peers.add_connected(Arc::new(first)).unwrap();
+
+		// The first peer's sender is dropped by Peer::wait after the live
+		// map has been drained. A pending connect can still register then.
+		let (registered_tx, registered_rx) = mpsc::channel();
+		server.connect_and_monitor_thread = Some(thread::spawn(move || {
+			assert!(matches!(
+				first_rx.recv_timeout(Duration::from_secs(5)),
+				Err(mwc_crates::crossbeam::channel::RecvTimeoutError::Disconnected)
+			));
+			let (late, _) = Peer::connected_for_test(info, 0, peers.clone());
+			peers.add_connected(Arc::new(late)).unwrap();
+			registered_tx.send(()).unwrap();
+		}));
+
+		server.stop();
+		registered_rx.try_recv().unwrap();
+		assert!(weak_peers.upgrade().is_none());
+	}
 
 	// A competing startup must leave the old data alone. The first successful
 	// startup removes only legacy directories, and later starts skip cleanup.

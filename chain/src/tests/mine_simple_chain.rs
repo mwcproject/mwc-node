@@ -603,6 +603,55 @@ fn block_height_range_to_pmmr_indices_uses_body_chain_on_header_fork() {
 }
 
 #[test]
+fn coinbase_maturity_uses_body_chain_on_header_fork() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let chain_dir = test_chain_dir("coinbase_maturity_header_fork");
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
+		.unwrap();
+	let chain = init_chain(
+		&secp,
+		&chain_dir,
+		global::get_genesis_block(&secp, 0).unwrap(),
+	);
+
+	// At the next block, only the first reward has reached test-chain maturity.
+	let first = prepare_block(&mut secp, &kc, &chain.genesis(), &chain, 1);
+	process_block(&mut secp, &chain, &first);
+	let second = prepare_block(&mut secp, &kc, &first.header, &chain, 2);
+	process_block(&mut secp, &chain, &second);
+	let third = prepare_block(&mut secp, &kc, &second.header, &chain, 3);
+	process_block(&mut secp, &chain, &third);
+
+	// A shorter, higher-work header fork has two outputs at the cutoff height.
+	// Its output MMR size would incorrectly cover the second body-chain reward.
+	let mut fork = prepare_block(&mut secp, &kc, &chain.genesis(), &chain, 10).header;
+	fork.output_mmr_size = second.header.output_mmr_size;
+	process_header(&chain, &fork);
+	assert_eq!(
+		chain.head().unwrap(),
+		Tip::try_from_header(&third.header).unwrap()
+	);
+	assert_eq!(
+		chain.header_head().unwrap(),
+		Tip::try_from_header(&fork).unwrap()
+	);
+
+	let mature = Inputs::CommitOnly(vec![first.outputs()[0].commitment().into()]);
+	let immature = Inputs::CommitOnly(vec![second.outputs()[0].commitment().into()]);
+	chain.verify_coinbase_maturity(&mature).unwrap();
+	assert!(matches!(
+		chain.verify_coinbase_maturity(&immature),
+		Err(mwc_chain::Error::ImmatureCoinbase)
+	));
+
+	mwc_chain::pipe::release_context_data(chain.get_context_id());
+	drop(chain);
+	clean_output_dir(&chain_dir);
+}
+
+#[test]
 fn block_height_range_to_pmmr_indices_rejects_body_chain_predecessor_skip() {
 	let chain_dir = ".mwc.pmmr_height_range_body_prev_skip";
 	clean_output_dir(chain_dir);
@@ -2535,6 +2584,62 @@ fn longer_fork() {
 }
 
 #[test]
+fn archive_lookup_checks_the_body_branch_before_reusing_a_snapshot() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &[42; 32], false).unwrap();
+	let dir = mwc_crates::tempfile::tempdir().unwrap();
+	let chain = init_chain(
+		&secp,
+		dir.path().to_str().unwrap(),
+		global::get_genesis_block(&secp, 0).unwrap(),
+	);
+	let tip = global::TESTING_TXHASHSET_ARCHIVE_INTERVAL
+		+ u64::from(global::TESTING_STATE_SYNC_THRESHOLD);
+	for height in 1..=tip {
+		let parent = chain.head_header().unwrap();
+		let block = prepare_block(&mut secp, &kc, &parent, &chain, height);
+		process_block(&mut secp, &chain, &block);
+	}
+
+	let current = chain
+		.txhashset_archive_header(PibdArchive::Current)
+		.unwrap();
+	let cached = chain.segmenter(PibdArchive::Legacy).unwrap();
+	let legacy = cached.header();
+	assert!(current.height < legacy.height);
+
+	// Give the header chain a shorter, higher-work branch that diverges
+	// exactly at the legacy snapshot. The current snapshot is still shared.
+	let parent = chain.get_header_by_height(legacy.height - 1).unwrap();
+	let work = chain.head().unwrap().total_difficulty.to_num();
+	let fork = prepare_block(&mut secp, &kc, &parent, &chain, work).header;
+	process_header(&chain, &fork);
+	assert_eq!(chain.head().unwrap().height, tip);
+	assert_eq!(chain.get_header_by_height(legacy.height).unwrap(), fork);
+	assert_ne!(*legacy, fork);
+	assert!(matches!(
+		chain.header_hashes_root(legacy),
+		Err(mwc_chain::Error::ChainInSyncing(_))
+	));
+	assert_eq!(
+		chain
+			.txhashset_archive_header(PibdArchive::Current)
+			.unwrap(),
+		current
+	);
+	assert!(matches!(
+		chain.txhashset_archive_header(PibdArchive::Legacy),
+		Err(mwc_chain::Error::ChainInSyncing(_))
+	));
+	assert!(matches!(
+		chain.segmenter(PibdArchive::Legacy),
+		Err(mwc_chain::Error::ChainInSyncing(_))
+	));
+}
+
+#[test]
 fn archive_bitmap_matches_rewind_across_spends() {
 	global::set_local_chain_type(ChainTypes::AutomatedTesting);
 	global::set_local_nrd_enabled(false);
@@ -2630,13 +2735,12 @@ fn archive_bitmap_matches_rewind_across_spends() {
 			},
 		)
 		.unwrap();
+		let expected_headers = chain.header_hashes_root(&header).unwrap();
 		let segmenter = chain.segmenter(archive).unwrap();
 		assert_eq!(segmenter.header(), &header);
 		assert_eq!(segmenter.bitmap_root().unwrap(), expected);
-		assert_eq!(
-			segmenter.headers_root().unwrap(),
-			chain.header_hashes_root(&header).unwrap()
-		);
+		assert_eq!(segmenter.headers_root().unwrap(), expected_headers);
+		assert_eq!(chain.header_hashes_root(&header).unwrap(), expected_headers);
 	}
 }
 

@@ -1017,8 +1017,9 @@ impl StratumHandler {
 				Some(login) => login.clone(),
 			};
 
+			// The shared log encoder preserves newlines, so escape the miner's login here.
 			info!(
-				"(Server ID: {}) Got share at height {}, hash {}, edge_bits {}, nonce {}, job_id {}, difficulty {}/{}, submitted by {}",
+				"(Server ID: {}) Got share at height {}, hash {}, edge_bits {}, nonce {}, job_id {}, difficulty {}/{}, submitted by {:?}",
 				self.id,
 				b.header.height,
 				block_hash,

@@ -28,9 +28,7 @@ use mwc_crates::log::{error, info, warn};
 use mwc_crates::parking_lot::RecursiveRwLock;
 use mwc_crates::rand;
 use mwc_crates::rand::prelude::IteratorRandom;
-use mwc_p2p::RequestType;
-use mwc_p2p::{self, Capabilities, Peer};
-use mwc_p2p::{PeerAddr, ReasonForBan};
+use mwc_p2p::{self, Capabilities, Peer, PeerAddr, RequestType};
 
 use std::cmp;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -219,6 +217,10 @@ impl HeadersPibdHashSync {
 		}
 	}
 
+	fn required_root_responses(peer_count: usize) -> usize {
+		cmp::max(MIN_HEADERS_HASH_ROOT_RESPONSES, peer_count / 2 + 1)
+	}
+
 	fn select_headers_root_from_peers(
 		&self,
 		headers_hash_peers: &[Arc<Peer>],
@@ -297,32 +299,35 @@ impl HeadersPibdHashSync {
 		self.responded_headers_hash_from.clear();
 	}
 
-	// Ban only peers that committed to the failed root, then restart the election.
-	pub fn ban_commited_to_root_hash(&mut self, peers: &Arc<mwc_p2p::Peers>) {
-		debug_assert!(self.headers_hash_desegmenter.is_some());
-
-		if let Some(headers_hash_desegmenter) = self.headers_hash_desegmenter.as_ref() {
-			let root_hash = *headers_hash_desegmenter.read().get_headers_root_hash();
-
-			// A store failure can leave a peer disconnected without persisting
-			// its ban. Log the failure and continue resetting the download.
-			for (peer, (hash, _)) in &self.responded_headers_hash_from {
-				if *hash == root_hash {
-					if let Err(e) = peers.ban_peer(
-						peer,
-						ReasonForBan::HeadersHashFailure,
-						"ban as commited to header hash",
-					) {
-						error!(
-							"failed to ban peer {} committed to failed headers hash {}: {}",
-							peer, root_hash, e
-						);
-					}
-				}
-			}
+	// Keep the completed hashes while replacements answer. Only reopen the
+	// election if a different root has a quorum and a usable header supplier.
+	pub(super) fn reconsider_unavailable_root(&mut self, peers: &Arc<mwc_p2p::Peers>) {
+		let Some(selected) = self.headers_hash_desegmenter.as_ref() else {
+			return;
+		};
+		let current = *selected.read().get_headers_root_hash();
+		let voters = sync_utils::get_qualify_peers(
+			peers,
+			self.target_archive_height,
+			Capabilities::HEADERS_HASH,
+		);
+		let required = Self::required_root_responses(voters.len());
+		let HeadersPibdRootSelection::Selected(next) =
+			self.select_headers_root_from_peers(&voters, required)
+		else {
+			return;
+		};
+		let has_supplier = |root| {
+			voters.iter().any(|peer| {
+				let info = peer.get_info();
+				info.capabilities.contains(Capabilities::HEADER_HIST)
+					&& self.agrees_on_headers_root(&info.addr, root)
+			})
+		};
+		if next != current && !has_supplier(current) && has_supplier(next) {
+			// Retain the votes for the normal election on the next sync pass.
+			self.reset_selected_headers_root();
 		}
-
-		self.reset();
 	}
 
 	// Lightweight request processing for non active case. Immutable method
@@ -432,10 +437,7 @@ impl HeadersPibdHashSync {
 					&& self.responded_headers_hash_from.len() > 1)
 					|| first_response.elapsed() > root_selection_timeout)
 			{
-				let required_responses = cmp::max(
-					MIN_HEADERS_HASH_ROOT_RESPONSES,
-					headers_hash_peers.len() / 2 + 1,
-				);
+				let required_responses = Self::required_root_responses(headers_hash_peers.len());
 				match self.select_headers_root_from_peers(&headers_hash_peers, required_responses) {
 					HeadersPibdRootSelection::Selected(best_root_hash) => {
 						let genesis_hash = self.chain.genesis().hash(context_id)?;
@@ -1072,10 +1074,15 @@ mod task_tests {
 			}
 		}
 
-		fn peer(&mut self, id: u8, commitment: Hash) -> (PeerAddr, Receiver<Msg>) {
+		fn peer(
+			&mut self,
+			id: u8,
+			commitment: Hash,
+			capabilities: Capabilities,
+		) -> (PeerAddr, Receiver<Msg>) {
 			let addr = PeerAddr::Ip(([10, 2, 0, id], 3414).into());
 			let info = PeerInfo {
-				capabilities: Capabilities::HEADERS_HASH,
+				capabilities,
 				user_agent: "checkpoint-task-test".into(),
 				version: ProtocolVersion::local(),
 				addr: addr.clone(),
@@ -1121,14 +1128,48 @@ mod task_tests {
 	}
 
 	#[test]
+	fn unavailable_root_requires_a_quorum_with_a_header_supplier_to_reopen_election() {
+		let mut f = HeaderHashesSyncFixture::new(4);
+		let other = crate::mwc::sync::test_hash(99);
+		let caps = Capabilities::HEADERS_HASH | Capabilities::HEADER_HIST;
+		let old = f.sync.get_headers_hash_desegmenter().unwrap();
+		let id = old.read().next_segments(0, 1).unwrap()[0];
+		let segment = old.read().validate_segment(f.segment(id)).unwrap();
+		old.write().apply_segment(&segment).unwrap();
+		assert!(old.read().is_complete());
+
+		// A single vote cannot replace the root, nor can a quorum that
+		// cannot supply headers. Retain the completed hashes in both cases.
+		let (_, _first) = f.peer(1, other, Capabilities::HEADERS_HASH);
+		f.sync.reconsider_unavailable_root(&f.peers);
+		assert!(Arc::ptr_eq(
+			&old,
+			&f.sync.get_headers_hash_desegmenter().unwrap()
+		));
+		let (_, _second) = f.peer(2, other, Capabilities::HEADERS_HASH);
+		f.sync.reconsider_unavailable_root(&f.peers);
+		assert!(Arc::ptr_eq(
+			&old,
+			&f.sync.get_headers_hash_desegmenter().unwrap()
+		));
+
+		let (_, _third) = f.peer(3, other, caps);
+		f.sync.reconsider_unavailable_root(&f.peers);
+		f.schedule();
+		let selected = f.sync.get_headers_hash_desegmenter().unwrap();
+		assert_eq!(*selected.read().get_headers_root_hash(), other);
+		assert!(!selected.read().is_complete());
+	}
+
+	#[test]
 	fn adjacent_archive_keeps_the_original_timeout_and_quorum() {
 		let mut f = HeaderHashesSyncFixture::new(4);
 		f.sync.reset_selected_headers_root();
 		let target = f.sync.target_archive_height;
-		let (_, _first) = f.peer(1, f.root);
-		let (_, _second) = f.peer(2, f.root);
-		let (addr, messages) = f.peer(3, f.root);
-		let (fourth, _fourth) = f.peer(4, f.root);
+		let (_, _first) = f.peer(1, f.root, Capabilities::HEADERS_HASH);
+		let (_, _second) = f.peer(2, f.root, Capabilities::HEADERS_HASH);
+		let (addr, messages) = f.peer(3, f.root, Capabilities::HEADERS_HASH);
+		let (fourth, _fourth) = f.peer(4, f.root, Capabilities::HEADERS_HASH);
 		f.sync.responded_headers_hash_from.remove(&addr);
 		f.sync.responded_headers_hash_from.remove(&fourth);
 		f.schedule();
@@ -1159,8 +1200,8 @@ mod task_tests {
 	#[test]
 	fn out_of_order_responses_wait_for_the_prefix_and_duplicates_are_ignored() {
 		let mut f = HeaderHashesSyncFixture::new(8193);
-		let (first, _first_messages) = f.peer(1, f.root);
-		let (second, _second_messages) = f.peer(2, f.root);
+		let (first, _first_messages) = f.peer(1, f.root, Capabilities::HEADERS_HASH);
+		let (second, _second_messages) = f.peer(2, f.root, Capabilities::HEADERS_HASH);
 		f.schedule();
 		let ids: Vec<_> = f.sync.tasks.iter().map(|task| task.id).collect();
 		assert!(ids.len() > 1);
@@ -1238,9 +1279,9 @@ mod task_tests {
 		f.sync.headers_hash_desegmenter = Some(Arc::new(RecursiveRwLock::new(
 			HeaderHashesDesegmenter::new(0, f.hashes[0], target, f.root).unwrap(),
 		)));
-		let (first, first_messages) = f.peer(1, f.root);
-		let (second, second_messages) = f.peer(2, f.root);
-		let (other, other_messages) = f.peer(3, Hash::default());
+		let (first, first_messages) = f.peer(1, f.root, Capabilities::HEADERS_HASH);
+		let (second, second_messages) = f.peer(2, f.root, Capabilities::HEADERS_HASH);
+		let (other, other_messages) = f.peer(3, Hash::default(), Capabilities::HEADERS_HASH);
 		f.peers
 			.get_connected_peer(&first)
 			.unwrap()
@@ -1317,7 +1358,7 @@ mod task_tests {
 	#[test]
 	fn reconnect_cancels_checkpoint_requests_but_keeps_root_commitments() {
 		let mut f = HeaderHashesSyncFixture::new(1);
-		let (peer, messages) = f.peer(1, f.root);
+		let (peer, messages) = f.peer(1, f.root, Capabilities::HEADERS_HASH);
 		let supplier = f.peers.get_connected_peer(&peer).unwrap();
 		let height = supplier.get_info().get_height_and_difficulty().0;
 		// The shared selector gates both root queries and checkpoint segments.
@@ -1369,7 +1410,7 @@ mod task_tests {
 	#[test]
 	fn repeated_timeouts_mark_the_supplier_defunct() {
 		let mut f = HeaderHashesSyncFixture::new(1);
-		let (peer, messages) = f.peer(1, f.root);
+		let (peer, messages) = f.peer(1, f.root, Capabilities::HEADERS_HASH);
 		f.schedule();
 		assert_eq!(messages.try_iter().count(), 1);
 		// The first four whole-request timeouts are fines, with the same task

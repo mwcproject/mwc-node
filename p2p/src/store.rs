@@ -381,7 +381,10 @@ impl PeerDataStore {
 			candidates
 		);
 
-		// Delete peers in single batch
+		// Expiration cleanup can erase a new ban if a selected peer is banned
+		// between the read snapshot and this write transaction. We accept this
+		// risk because the overlap is extremely unlikely and the peer cannot
+		// control which rows the node randomly selects for deletion.
 		if !to_remove.is_empty() {
 			let batch = self.db.batch_write()?;
 			for x in to_remove {

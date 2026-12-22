@@ -493,6 +493,19 @@ impl PreflightTransaction {
 		Ok(())
 	}
 
+	// Use the same offset decoder as validation so equivalent hex encodings match.
+	// Malformed offsets never match and validation_transaction reports the error.
+	fn same_offset(&self, other: &Self) -> bool {
+		match (&self.offset, &other.offset) {
+			(None, None) => true,
+			(Some(a), Some(b)) => matches!(
+				(BlindingFactor::from_hex(a), BlindingFactor::from_hex(b)),
+				(Ok(left), Ok(right)) if left == right
+			),
+			_ => false,
+		}
+	}
+
 	/// Equality of the public transaction description, ignoring an optional
 	/// signature hash and the caller's validation scope.
 	/// The wallet must sort inputs and outputs in public-pool order before
@@ -505,7 +518,7 @@ impl PreflightTransaction {
 				.zip(&other.inputs)
 				.all(|(a, b)| a.commitment == b.commitment)
 			&& self.outputs == other.outputs
-			&& self.offset == other.offset
+			&& self.same_offset(other)
 			&& self.kernels.len() == other.kernels.len()
 			&& self
 				.kernels

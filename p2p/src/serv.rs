@@ -51,7 +51,8 @@ use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -69,44 +70,9 @@ pub struct P2PServer {
 	genesis: Hash,
 	db_root: String,
 	handshake: Arc<RecursiveRwLock<Option<Arc<Handshake>>>>,
+	inbound_handshakes: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 	request_scheduler: Arc<RecursiveRwLock<RequestScheduler>>,
 	context_id: u32,
-}
-
-struct InboundHandshakeGuard {
-	in_flight: Arc<AtomicU32>,
-}
-
-impl InboundHandshakeGuard {
-	fn try_acquire(
-		in_flight: Arc<AtomicU32>,
-		max_inbound_count: usize,
-		established_inbound_count: usize,
-	) -> Option<Self> {
-		if in_flight
-			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-				if established_inbound_count
-					.saturating_add(usize::try_from(current).unwrap_or(usize::MAX))
-					< max_inbound_count
-				{
-					current.checked_add(1)
-				} else {
-					None
-				}
-			})
-			.is_ok()
-		{
-			Some(InboundHandshakeGuard { in_flight })
-		} else {
-			None
-		}
-	}
-}
-
-impl Drop for InboundHandshakeGuard {
-	fn drop(&mut self) {
-		self.in_flight.fetch_sub(1, Ordering::AcqRel);
-	}
 }
 
 // TODO TLS
@@ -138,6 +104,7 @@ impl P2PServer {
 			genesis,
 			db_root: String::from(db_root),
 			handshake: Arc::new(RecursiveRwLock::new(None)),
+			inbound_handshakes: Arc::new(Mutex::new(Vec::new())),
 			context_id,
 			request_scheduler: Arc::new(RecursiveRwLock::new(RequestScheduler::new())),
 		})
@@ -195,7 +162,6 @@ impl P2PServer {
 		};
 
 		let is_global_listener = !self.tor_config.is_tor_enabled();
-		let inbound_handshakes = Arc::new(AtomicU32::new(0));
 		let max_inbound_count = usize::try_from(
 			self.config
 				.peer_max_inbound_count
@@ -210,17 +176,15 @@ impl P2PServer {
 			)
 			.unwrap_or(usize::MAX),
 		);
-		let server = self.clone();
-
 		let handle_new_connection_callback =
-			move |stream: TcpDataStream, peer_address: Option<PeerAddr>| {
+			|stream: TcpDataStream, peer_address: Option<PeerAddr>| {
 				let peer_address = if is_global_listener {
 					peer_address
 				} else {
 					None
 				};
 
-				if server.check_undesirable(peer_address.as_ref()) {
+				if self.stop_state.is_stopped() || self.check_undesirable(peer_address.as_ref()) {
 					// Shutdown the incoming TCP connection if it is not desired
 					if let Err(e) = stream.shutdown() {
 						debug!("Error shutting down conn: {:?}", e);
@@ -228,12 +192,27 @@ impl P2PServer {
 					return;
 				}
 
-				let established_inbound_count = server.peers.iter().inbound().connected().count();
-				let Some(guard) = InboundHandshakeGuard::try_acquire(
-					inbound_handshakes.clone(),
-					max_inbound_count,
-					established_inbound_count,
-				) else {
+				// Reuse finished slots without waiting for active handshakes or
+				// holding the registry lock across a join.
+				let finished: Vec<_> = self
+					.inbound_handshakes
+					.lock()
+					.extract_if(.., |worker| worker.is_finished())
+					.collect();
+				for worker in finished {
+					if let Err(e) = Self::join_inbound_handshake(worker) {
+						error!("{}", e);
+					}
+				}
+				let established_inbound_count = self.peers.iter().inbound().connected().count();
+				// Serialize the stop check, spawn and registration with stop() taking
+				// the handles, even when listener startup is still pending.
+				let mut workers = self.inbound_handshakes.lock();
+				if self.stop_state.is_stopped() {
+					return;
+				}
+				if established_inbound_count.saturating_add(workers.len()) >= max_inbound_count {
+					drop(workers);
 					debug!(
 						"Too many inbound peers or handshakes in progress, refusing connection."
 					);
@@ -241,20 +220,19 @@ impl P2PServer {
 						debug!("Error shutting down conn: {:?}", e);
 					}
 					return;
-				};
+				}
 
-				let server = server.clone();
-				if let Err(e) = thread::Builder::new()
+				let server = self.clone();
+				match thread::Builder::new()
 					.name(format!("p2p_inbound_handshake_{}", server.context_id))
-					.spawn(move || {
-						let _guard = guard;
-						server.handle_new_connection(stream, peer_address);
-					}) {
-					debug!("Unable to start inbound handshake thread: {}", e);
+					.spawn(move || server.handle_new_connection(stream, peer_address))
+				{
+					Ok(worker) => workers.push(worker),
+					Err(e) => debug!("Unable to start inbound handshake thread: {}", e),
 				}
 			};
 
-		let result = crate::listen::listen(
+		crate::listen::listen(
 			self.context_id,
 			self.stop_state.clone(),
 			Some(self.tor_config.clone()),
@@ -267,8 +245,19 @@ impl P2PServer {
 			Some(service_failed_callback),
 			None::<Box<dyn Fn(bool) + Send + Sync + 'static>>,
 			handle_new_connection_callback,
-		);
-		result
+		)
+	}
+
+	fn join_inbound_handshake(worker: thread::JoinHandle<()>) -> Result<(), Error> {
+		let id = worker.thread().id();
+		worker.join().map_err(|payload| {
+			let reason = payload
+				.downcast_ref::<&str>()
+				.copied()
+				.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+				.unwrap_or("unknown panic payload");
+			Error::PeerThreadPanic(format!("inbound handshake {:?}: {}", id, reason))
+		})
 	}
 
 	pub fn request_scheduler(
@@ -608,6 +597,9 @@ impl P2PServer {
 	}
 
 	fn add_connected_peer(&self, peer: Peer, stream: TcpDataStream) -> Result<Arc<Peer>, Error> {
+		if self.stop_state.is_stopped() {
+			return Err(Error::ConnectionClose("Server is stopping".into()));
+		}
 		let peer = Arc::new(peer);
 		if let Err(e) = self.peers.add_connected(peer.clone()) {
 			self.peers.stop_and_reap_peer(peer);
@@ -806,7 +798,25 @@ impl P2PServer {
 		if self.tor_config.is_tor_enabled() {
 			arti::release_arti_cancelling(self.context_id);
 		}
-		self.peers.stop()
+		let workers = std::mem::take(&mut *self.inbound_handshakes.lock());
+		let mut first_error = None;
+		if !workers.is_empty() {
+			// Stop traffic immediately while in-flight handshakes finish. A
+			// worker can still queue a peer for cleanup until it has exited.
+			for peer in self.peers.iter() {
+				peer.stop();
+			}
+			for worker in workers {
+				if let Err(e) = Self::join_inbound_handshake(worker) {
+					error!("{}", e);
+					first_error.get_or_insert(e);
+				}
+			}
+		}
+		if let Err(e) = self.peers.stop() {
+			first_error.get_or_insert(e);
+		}
+		first_error.map_or(Ok(()), Err)
 	}
 
 	/// Pause means: stop all the current peers connection, only for tests.
@@ -1141,6 +1151,59 @@ impl NetAdapter for DummyAdapter {
 	) -> Result<(), Error> {
 		Ok(())
 	}
+}
+
+#[test]
+fn stop_waits_for_an_inbound_handshake_before_returning() {
+	use std::net::{TcpListener, TcpStream};
+	use std::sync::mpsc;
+
+	let context_id = 252;
+	global::init_global_chain_type(context_id, global::ChainTypes::AutomatedTesting).unwrap();
+	global::init_global_accept_fee_base(context_id, 1000).unwrap();
+	mwc_util::init_global_runtime().unwrap();
+	let addr = TcpListener::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap();
+	let mut config = P2PConfig::default();
+	config.port = addr.port();
+	let dir = mwc_crates::tempfile::TempDir::new().unwrap();
+	let server = P2PServer::new(
+		context_id,
+		dir.path().to_str().unwrap(),
+		Capabilities::UNKNOWN,
+		&config,
+		&TorConfig::no_tor_config(),
+		Arc::new(DummyAdapter {}),
+		Hash::default(),
+		Arc::new(NodeSyncStatus::new(false)),
+		Arc::new(StopState::new()),
+	)
+	.unwrap();
+	let listener = server.clone();
+	let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+	let listener = thread::spawn(move || listener.listen(Some(ready_tx)));
+	ready_rx
+		.recv_timeout(Duration::from_secs(5))
+		.unwrap()
+		.unwrap();
+
+	// Wait until the worker has borrowed the handshake and is waiting for
+	// the first message. Keep the socket open until shutdown is underway.
+	let client = TcpStream::connect(addr).unwrap();
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while Arc::strong_count(server.handshake.read().as_ref().unwrap()) == 1 {
+		assert!(Instant::now() < deadline);
+		thread::sleep(Duration::from_millis(5));
+	}
+	let stopping = thread::spawn(move || server.stop());
+	// The listener exits once the stop flag is set. The worker must still
+	// be joined even when the listener has already released its socket.
+	listener.join().unwrap().unwrap();
+	assert!(!stopping.is_finished());
+	drop(client);
+	stopping.join().unwrap().unwrap();
 }
 
 #[test]

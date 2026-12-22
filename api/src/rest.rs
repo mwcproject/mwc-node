@@ -130,57 +130,43 @@ impl TLSConfig {
 				self.certificate, e
 			))
 		})?;
-		let mut reader = io::BufReader::new(certfile);
+		let mut pem = certfile
+			.metadata()
+			.and_then(|metadata| read_pem_bytes(certfile, metadata.len()))
+			.map_err(|e| {
+				Error::Internal(format!(
+					"load_certs failed to read file {}, {}",
+					self.certificate, e
+				))
+			})?;
 
+		mask_non_certificate_pem(&mut pem);
 		// Keep full PEM diagnostics even for combined certificate and key
 		// bundles, for the same reason as in load_private_key.
-		rustls_pemfile::certs(&mut reader)
+		rustls_pemfile::certs(&mut pem.as_slice())
 			.collect::<Result<Vec<_>, _>>()
 			.map_err(|e| Error::Internal(format!("failed to load certificate, {}", e)))
 	}
 
 	fn load_private_key(&self) -> Result<PrivateKeyDer<'static>, Error> {
-		let mut keyfile = File::open(&self.private_key).map_err(|e| {
+		let keyfile = File::open(&self.private_key).map_err(|e| {
 			Error::Internal(format!(
 				"load_private_key failed to open file {}, {}",
 				self.private_key, e
 			))
 		})?;
-		let keyfile_len = usize::try_from(validate_private_key_file(&keyfile, &self.private_key)?)
-			.map_err(|_| {
-				Error::Internal(format!(
-					"private key file {} is too large to load",
-					self.private_key
-				))
-			})?;
-
-		let mut key_pem = Zeroizing::new(vec![0; keyfile_len]);
-		keyfile.read_exact(&mut key_pem[..]).map_err(|e| {
+		let keyfile_len = validate_private_key_file(&keyfile, &self.private_key)?;
+		let key_pem = read_pem_bytes(keyfile, keyfile_len).map_err(|e| {
 			Error::Internal(format!(
 				"load_private_key failed to read file {}, {}",
 				self.private_key, e
 			))
 		})?;
-		let mut extra = [0u8; 1];
-		let extra_bytes = keyfile.read(&mut extra).map_err(|e| {
-			Error::Internal(format!(
-				"load_private_key failed to verify file size {}, {}",
-				self.private_key, e
-			))
-		})?;
-		extra.zeroize();
-		if extra_bytes != 0 {
-			return Err(Error::Internal(format!(
-				"private key file {} changed while reading",
-				self.private_key
-			)));
-		}
-		let mut reader = io::Cursor::new(key_pem.as_slice());
 
 		// We give detailed diagnostics for TLS startup failures higher priority
 		// than the risk of exposing malformed input in logs. If PEM line breaks
 		// are lost, the parser can quote the entire private key in its error.
-		rustls_pemfile::private_key(&mut reader)
+		rustls_pemfile::private_key(&mut key_pem.as_slice())
 			.map_err(|e| Error::Internal(format!("failed to load private key, {}", e)))?
 			.ok_or_else(|| Error::Internal("no private key found".to_string()))
 	}
@@ -192,6 +178,44 @@ impl TLSConfig {
 		let cfg = server_config_with_single_cert_zeroized(certs, key)
 			.map_err(|e| Error::Internal(format!("set single certificate failed, {}", e)))?;
 		Ok(Arc::new(cfg))
+	}
+}
+
+// Both paths can point to a combined PEM bundle. Read directly into the final
+// allocation so growing a buffer cannot leave copies of key bytes behind.
+fn read_pem_bytes(mut file: File, len: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+	let len = usize::try_from(len)
+		.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "PEM file is too large to load"))?;
+	let mut pem = Zeroizing::new(vec![0; len]);
+	file.read_exact(&mut pem)?;
+	let mut extra = Zeroizing::new([0u8; 1]);
+	if file.read(&mut extra[..])? != 0 {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"PEM file changed while reading",
+		));
+	}
+	Ok(pem)
+}
+
+// certs() copies and decodes other PEM sections before discarding them.
+// Mask their payloads in place so even the parser's scratch buffers contain
+// no key data. Base64 'A' decodes to zero bits, and keeping delimiters,
+// padding, whitespace and invalid bytes lets the parser report errors.
+fn mask_non_certificate_pem(pem: &mut [u8]) {
+	let mut in_certificate = false;
+	for line in pem.split_mut(|&b| b == b'\r' || b == b'\n') {
+		if let Some(label) = line.strip_prefix(b"-----BEGIN ") {
+			in_certificate = label.starts_with(b"CERTIFICATE-");
+		} else if line.starts_with(b"-----END ") {
+			in_certificate = false;
+		} else if !in_certificate {
+			for byte in line {
+				if byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'/') {
+					*byte = b'A';
+				}
+			}
+		}
 	}
 }
 
@@ -795,6 +819,56 @@ impl Handler for LoggingMiddleware {
 mod tests {
 	use super::*;
 	use mwc_crates::futures::executor::block_on;
+	use mwc_crates::tempfile::NamedTempFile;
+
+	#[test]
+	fn certificate_parser_only_sees_zeroes_for_private_keys() {
+		for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+			let mut pem =
+				format!("-----BEGIN {label}-----\r\nWxyz\r\n+/8=\r\n-----END {label}-----")
+					.into_bytes();
+			mask_non_certificate_pem(&mut pem);
+			let key = rustls_pemfile::private_key(&mut pem.as_slice())
+				.unwrap()
+				.unwrap();
+			assert_eq!(key.secret_der(), &[0; 5]);
+		}
+	}
+
+	#[test]
+	fn combined_pem_preserves_certificate_order_and_original_key() {
+		let file = NamedTempFile::new().unwrap();
+		let path = file.path().to_str().unwrap();
+		std::fs::write(
+			path,
+			b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+			  -----BEGIN PRIVATE KEY-----\nBAUG\n-----END PRIVATE KEY-----\n\
+			  -----BEGIN CERTIFICATE-----\nBwg=\n-----END CERTIFICATE-----\n",
+		)
+		.unwrap();
+		let config = TLSConfig::new(path.into(), path.into());
+		let certs = config.load_certs().unwrap();
+		assert_eq!(certs.len(), 2);
+		assert_eq!(certs[0].as_ref(), &[1, 2, 3]);
+		assert_eq!(certs[1].as_ref(), &[7, 8]);
+		let key = Zeroizing::new(config.load_private_key().unwrap());
+		assert_eq!(key.secret_der(), &[4, 5, 6]);
+	}
+
+	#[test]
+	fn load_certs_propagates_malformed_key_errors_after_a_certificate() {
+		let file = NamedTempFile::new().unwrap();
+		let path = file.path().to_str().unwrap();
+		std::fs::write(
+			path,
+			b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+			  -----BEGIN PRIVATE KEY-----\nBA!G\n-----END PRIVATE KEY-----\n",
+		)
+		.unwrap();
+		let config = TLSConfig::new(path.into(), path.into());
+		let err = config.load_certs().unwrap_err();
+		assert!(matches!(err, Error::Internal(msg) if msg.contains("failed to load certificate")));
+	}
 
 	#[test]
 	fn collect_limited_body_rejects_over_limit() {

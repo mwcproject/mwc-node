@@ -230,6 +230,22 @@ impl<'a> UTXOView<'a> {
 		height: u64,
 		batch: &Batch<'_>,
 	) -> Result<(), Error> {
+		self.verify_coinbase_maturity_with_header(context_id, inputs, height, batch, |cutoff| {
+			self.get_header_by_height(cutoff, batch)
+		})
+	}
+
+	/// Resolve the cutoff on the same branch as the outputs being spent.
+	/// Block validation has an aligned header extension, while a committed
+	/// body snapshot may need to follow a different branch.
+	pub(crate) fn verify_coinbase_maturity_with_header(
+		&self,
+		context_id: u32,
+		inputs: &Inputs,
+		height: u64,
+		batch: &Batch<'_>,
+		header_at: impl FnOnce(u64) -> Result<BlockHeader, Error>,
+	) -> Result<(), Error> {
 		let inputs = inputs.to_commit_wrappers(context_id)?;
 
 		// Lookup the outputs being spent.
@@ -251,22 +267,10 @@ impl<'a> UTXOView<'a> {
 			.max();
 
 		if let Some(pos) = pos {
-			// If we have not yet reached 1440 blocks then
-			// we can fail immediately as coinbase cannot be mature.
-			if height < global::coinbase_maturity(context_id) {
-				return Err(Error::ImmatureCoinbase);
-			}
-
-			// Find the "cutoff" pos in the output MMR based on the
-			// header from 1,000 blocks ago.
-			// Safe: height was checked against coinbase_maturity above.
-			let cutoff_height = height - global::coinbase_maturity(context_id);
-			let cutoff_header = self.get_header_by_height(cutoff_height, batch)?;
-			let cutoff_pos = cutoff_header.output_mmr_size;
-
-			// If any output pos exceed the cutoff_pos
-			// we know they have not yet sufficiently matured.
-			if pos > cutoff_pos {
+			let cutoff_height = height
+				.checked_sub(global::coinbase_maturity(context_id))
+				.ok_or(Error::ImmatureCoinbase)?;
+			if pos > header_at(cutoff_height)?.output_mmr_size {
 				return Err(Error::ImmatureCoinbase);
 			}
 		}

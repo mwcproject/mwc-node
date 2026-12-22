@@ -2274,6 +2274,35 @@ mod tests {
 	}
 
 	#[test]
+	fn preflight_recognizes_equivalent_offset_encodings() {
+		use mwc_core::core::transaction_preflight::PreflightTransaction;
+
+		let (pool, _, txs, _, secp) = populated_test_pool();
+		let mut request = PreflightTransaction::from_transaction(0, &txs[0], true).unwrap();
+		let offset = request.offset.clone().unwrap();
+		for encoded in [
+			format!("0x{offset}"),
+			offset.to_ascii_uppercase(),
+			format!("  {offset}  "),
+		] {
+			request.offset = Some(encoded);
+			let tx = request.validation_transaction(0, &secp).unwrap();
+			assert_eq!(tx.offset, txs[0].offset);
+			let state = pool.preflight_state(&request).unwrap();
+			assert!(state.already_known && state.conflicts.is_empty());
+		}
+
+		// A different, valid offset must still conflict with the stored transaction.
+		request.offset = Some(if txs[0].offset.is_zero() {
+			"01".repeat(32)
+		} else {
+			"00".repeat(32)
+		});
+		let state = pool.preflight_state(&request).unwrap();
+		assert!(!state.already_known && !state.conflicts.is_empty());
+	}
+
+	#[test]
 	fn preflight_public_pool_conflicts_parents_and_known_transaction_are_read_only() {
 		use mwc_core::core::transaction_preflight::{PreflightInput, PreflightTransaction};
 		let (pool, _, transactions, _, _) = populated_test_pool();
