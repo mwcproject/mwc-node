@@ -9,7 +9,7 @@ jobs:
       matrix:
         job_args: [servers, chain, core, keychain, pool, p2p, src, api, util, store]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Test ${{ matrix.job_args }}
         working-directory: ${{ matrix.job_args }}
         run: |
@@ -27,7 +27,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Tests
         run: cargo test --release --all --features test-support
 
@@ -38,6 +38,6 @@ jobs:
       ROARING_ARCH: x86-64-v2
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Tests
         run: cargo test --release --all --features test-support

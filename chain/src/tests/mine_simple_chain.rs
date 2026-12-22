@@ -37,8 +37,6 @@ use mwc_keychain::{
 use mwc_util::StopState;
 use std::collections::HashSet;
 use std::convert::TryInto;
-#[cfg(unix)]
-#[cfg(unix)]
 use std::sync::Arc;
 
 // Use a fixed proof construction height below so recreated outputs keep the same proof.
@@ -1904,7 +1902,6 @@ fn invalid_header_prev_root_leaves_chain_unchanged() {
 	clean_output_dir(chain_dir);
 }
 
-#[cfg(unix)]
 #[test]
 fn header_only_validation_rejects_wrong_height_as_bad_data() {
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();

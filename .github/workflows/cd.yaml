@@ -10,7 +10,7 @@ jobs:
         name: Linux Release
         runs-on: ubuntu-latest
         steps:
-          - uses: actions/checkout@v3
+          - uses: actions/checkout@v7
           - name: Build
             run: cargo build --release
           - name: Archive
@@ -32,7 +32,7 @@ jobs:
         runs-on: macos-latest
         steps:
           - name: Checkout
-            uses: actions/checkout@v3
+            uses: actions/checkout@v7
           - name: Build
             run: cargo build --release
           - name: Archive
@@ -55,7 +55,7 @@ jobs:
           ROARING_ARCH: x86-64-v2
         steps:
           - name: Checkout
-            uses: actions/checkout@v3
+            uses: actions/checkout@v7
           - name: Build
             run: cargo build --release
           - name: Archive

@@ -1486,28 +1486,41 @@ fn parse_transaction_arg(
 	easy_jsonrpc_mwc::serde_json::from_value::<Transaction>(value).map_err(|_| parsing_error())
 }
 
+/// `push_transaction` accepts three forms of `tx`, either as the first positional
+/// argument or as the named `tx` parameter.
+///
+/// - `"<hex>"` encodes a protocol v1 transaction.
+/// - `{"tx_hex": "<hex>"}` wraps the same encoding in a JSON object.
+/// - `{"offset": "...", "body": {...}}` is a structured transaction. Return
+///   `Ok(None)` so the caller can parse current or legacy JSON.
+///
+/// Reject invalid `tx_hex` values and objects that combine `tx_hex` with `body`
+/// or `offset` so the parser never silently chooses between two transactions.
 fn parse_transaction_hex_arg(
 	value: &Value,
 	context_id: u32,
 ) -> Result<Option<Transaction>, easy_jsonrpc_mwc::Error> {
-	let tx_hex = match value {
-		Value::String(tx_hex) => Some(tx_hex.as_str()),
-		Value::Object(args) => args.get("tx_hex").and_then(Value::as_str),
-		_ => None,
-	};
-
-	let Some(tx_hex) = tx_hex else {
-		return Ok(None);
-	};
-
-	let tx_bin = mwc_util::from_hex(tx_hex).map_err(|_| -> easy_jsonrpc_mwc::Error {
+	let parsing_error = || -> easy_jsonrpc_mwc::Error {
 		InvalidArgs::invalid_arg_structure("tx", 0, "parsing error".to_string()).into()
-	})?;
+	};
+	let tx_hex = match value {
+		Value::String(hex) => hex.as_str(),
+		Value::Object(args) => {
+			let Some(hex) = args.get("tx_hex") else {
+				return Ok(None);
+			};
+			if args.contains_key("body") || args.contains_key("offset") {
+				return Err(parsing_error());
+			}
+			hex.as_str().ok_or_else(parsing_error)?
+		}
+		_ => return Ok(None),
+	};
+
+	let tx_bin = mwc_util::from_hex(tx_hex).map_err(|_| parsing_error())?;
 	let tx: Transaction =
 		ser::deserialize_network_strict(&mut &tx_bin[..], ProtocolVersion(1), context_id, true)
-			.map_err(|_| -> easy_jsonrpc_mwc::Error {
-				InvalidArgs::invalid_arg_structure("tx", 0, "parsing error".to_string()).into()
-			})?;
+			.map_err(|_| parsing_error())?;
 	Ok(Some(tx))
 }
 
@@ -2025,6 +2038,135 @@ mod tests {
 
 		parsed.kernels()[0].verify(0, &secp).unwrap();
 		assert_eq!(parsed.kernels()[0].excess_sig, tx.kernels()[0].excess_sig);
+	}
+
+	fn hex_test_tx(fee: u64) -> Transaction {
+		mwc_core::global::set_local_chain_type(mwc_core::global::ChainTypes::AutomatedTesting);
+		mwc_core::global::set_local_nrd_enabled(false);
+		transaction_with_kernel(KernelFeatures::Plain {
+			fee: FeeFields::new(fee).unwrap(),
+		})
+	}
+
+	fn tx_v1(tx: &Transaction) -> Vec<u8> {
+		ser::serialize_network_vec(0, tx, ProtocolVersion(1), true).unwrap()
+	}
+
+	#[test]
+	fn hex_arg_supported_forms_roundtrip() {
+		let tx = hex_test_tx(42);
+		let bytes = tx_v1(&tx);
+		let hex = bytes.to_hex();
+		for value in [
+			json!(hex),
+			json!({"tx_hex": hex}),
+			json!(format!(" 0x{}\n", hex.to_uppercase())),
+		] {
+			let parsed = parse_transaction_hex_arg(&value, 0).unwrap().unwrap();
+			assert_eq!(tx_v1(&parsed), bytes);
+			let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+			parsed
+				.validate(
+					0,
+					mwc_core::core::transaction::Weighting::AsTransaction,
+					&mut secp,
+				)
+				.unwrap();
+		}
+		let obj = serde_json::to_value(&tx).unwrap();
+		assert!(parse_transaction_hex_arg(&obj, 0).unwrap().is_none());
+		assert_eq!(
+			tx_v1(&parse_transaction_arg(obj, "tx", 0, 0).unwrap()),
+			bytes
+		);
+	}
+
+	#[test]
+	fn hex_arg_invalid_text_or_framing_returns_invalid_params() {
+		let bytes = tx_v1(&hex_test_tx(42));
+		for invalid in [
+			String::new(),
+			"0x".into(),
+			"a".into(),
+			"0g".into(),
+			"é".into(),
+			(&bytes[..bytes.len() - 1]).to_hex(),
+			format!("{}00", bytes.to_hex()),
+		] {
+			for value in [json!(invalid), json!({"tx_hex": invalid})] {
+				let error = parse_transaction_hex_arg(&value, 0).unwrap_err();
+				assert_eq!(error.code.code(), -32602);
+				assert_eq!(
+					error.message,
+					"InvalidArgStructure tx at position 0. parsing error"
+				);
+				assert!(error.data.is_none());
+			}
+		}
+	}
+
+	#[test]
+	fn hex_arg_invalid_counts_or_fields_return_invalid_params() {
+		let bytes = tx_v1(&hex_test_tx(42));
+		// Version 1 with one input, one output and one plain kernel.
+		let proof_len = 32 + 3 * 8 + 2 * (1 + 33);
+		let kernel = bytes.len() - mwc_core::core::transaction::TxKernel::DATA_SIZE;
+		for (start, len, fill) in [
+			(0, 32, 255),
+			(32, 8, 255),
+			(40, 8, 255),
+			(48, 8, 255),
+			(56, 1, 255),
+			(57, 33, 0),
+			(proof_len, 8, 255),
+			(kernel, 1, 255),
+			(kernel + 1, 8, 0),
+			(kernel + 1, 8, 255),
+			(kernel + 9, 8, 1),
+			(kernel + 17, 33, 0),
+			(kernel + 50, 64, 255),
+		] {
+			let mut raw = bytes.clone();
+			raw[start..start + len].fill(fill);
+			let error = parse_transaction_hex_arg(&json!(raw.to_hex()), 0).unwrap_err();
+			assert_eq!(error.code.code(), -32602, "field at {start}");
+		}
+	}
+
+	#[test]
+	fn hex_arg_rejects_non_string_tx_hex() {
+		let mut object = serde_json::to_value(hex_test_tx(42)).unwrap();
+		for wrong in [Value::Null, json!(false), json!(123), json!([]), json!({})] {
+			let wrapper = json!({"tx_hex": wrong});
+			let err = parse_transaction_hex_arg(&wrapper, 0).expect_err("invalid tx_hex type");
+			assert_eq!(err.code.code(), -32602);
+
+			object["tx_hex"] = wrong;
+			let params = Params::Positional(vec![object.clone()]);
+			assert_eq!(
+				parse_push_transaction_args(params, 0)
+					.unwrap_err()
+					.code
+					.code(),
+				-32602
+			);
+		}
+	}
+
+	#[test]
+	fn hex_arg_rejects_mixed_transaction_encodings() {
+		let mut object = serde_json::to_value(hex_test_tx(42)).unwrap();
+		let hex = tx_v1(&hex_test_tx(84)).to_hex();
+		object["tx_hex"] = json!(hex);
+		for value in [
+			json!({"tx_hex": hex, "body": object["body"]}),
+			json!({"tx_hex": hex, "offset": object["offset"]}),
+			object,
+		] {
+			let params = Params::Named([("tx".to_owned(), value)].into_iter().collect());
+			let err = parse_push_transaction_args(params, 0).expect_err("mixed encodings");
+			assert_eq!(err.code.code(), -32602);
+		}
 	}
 
 	fn transaction_with_kernel(features: KernelFeatures) -> Transaction {
